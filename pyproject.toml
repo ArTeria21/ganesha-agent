@@ -1,0 +1,44 @@
+[project]
+name = "ganesha-agent"
+version = "0.1.0"
+description = "Личный собеседник для исследований и повседневных дел"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pydantic>=2.14.4,<3",
+    "pydantic-settings>=2.16.4,<3",
+]
+
+[project.scripts]
+ganesha = "ganesha.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.16,<0.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ganesha"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.18",
+    "pytest>=9",
+    "pytest-asyncio>=1.2",
+    "ruff>=0.14",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "ASYNC"]
+
+[tool.mypy]
+python_version = "3.13"
+files = ["src", "tests"]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers"
