@@ -10,22 +10,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-SCHEMA = """
-CREATE TABLE inbox (
-    id INTEGER PRIMARY KEY,
-    source TEXT NOT NULL,
-    external_id TEXT NOT NULL,
-    route TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',
-    received INTEGER NOT NULL DEFAULT (unixepoch()),
-    UNIQUE(source,external_id)
-);
-CREATE INDEX pending ON inbox(status,route,id);
-CREATE TABLE offsets (source TEXT PRIMARY KEY, position INTEGER NOT NULL);
-"""
-VERSION = 1
+from .schema import MIGRATIONS, VERSION
+
 APP_ID = 0x47414E45
 
 
@@ -58,21 +44,27 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute("PRAGMA foreign_keys=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         app = db.execute("PRAGMA application_id").fetchone()[0]
-        if (
-            create
-            and not version
-            and not app
-            and not db.execute("SELECT 1 FROM sqlite_schema").fetchone()
-        ):
-            db.executescript(
-                f"BEGIN;{SCHEMA} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION}; COMMIT;"
-            )
-        elif app != APP_ID or version != VERSION:
+        empty = not version and not app and not db.execute("SELECT 1 FROM sqlite_schema").fetchone()
+        if not (empty and create or app == APP_ID and 1 <= version <= VERSION):
             raise RuntimeError(f"Чужая база или несовместимая версия схемы {version}")
+        if version < VERSION:
+            if not create:
+                raise RuntimeError("Для обновления схемы выполните ganesha init")
+            sql = "\n".join(MIGRATIONS[version:])
+            db.executescript(
+                f"BEGIN;{sql} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION};"
+            )
         db.execute(
-            "SELECT id,source,external_id,route,actor,payload,status,received FROM inbox LIMIT 0"
+            "SELECT id,source,external_id,route,actor,payload,status,received,session,answer,stop,task FROM inbox LIMIT 0"
         )
         db.execute("SELECT source,position FROM offsets LIMIT 0")
+        db.execute(
+            "SELECT id,job,model,response,digest,provider_id,replayed,interrupted,consumed,problem FROM turns LIMIT 0"
+        )
+        db.execute(
+            "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution FROM calls LIMIT 0"
+        )
+        db.execute("SELECT job,part,route,body,state,message_id FROM outbox LIMIT 0")
         with db:
             check_fts(db)
         return db
@@ -85,6 +77,8 @@ class Database:
     def __init__(self, path: Path, *, create: bool = False):
         self.path = path
         self.create = create
+        self.changed = asyncio.Event()
+        self.writes = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
 
     def _start(self) -> None:
@@ -128,9 +122,26 @@ class Database:
     async def run[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
         """Все чтения и записи операции выполняются в одной транзакции."""
 
+        loop = asyncio.get_running_loop()
+
         def execute() -> T:
+            before = self._db.total_changes
             with self._db:
                 self._db.execute("BEGIN")
-                return operation(self._db)
+                result = operation(self._db)
+            if self._db.total_changes != before:
+                loop.call_soon_threadsafe(self._notify)
+            return result
 
-        return await asyncio.get_running_loop().run_in_executor(self._pool, execute)
+        return await loop.run_in_executor(self._pool, execute)
+
+    def _notify(self) -> None:
+        # Каждый наблюдатель берёт событие до чтения БД, пока его никто не сбросил.
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def execute(self, sql: str, *params: object) -> int:
+        return await self.run(lambda db: db.execute(sql, params).rowcount)
+
+    async def rows(self, sql: str, *params: object) -> list[sqlite3.Row]:
+        return await self.run(lambda db: db.execute(sql, params).fetchall())

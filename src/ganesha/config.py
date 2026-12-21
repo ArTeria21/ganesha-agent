@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     )
 
     home: Path = Path("~/.ganesha")
+    model: str = "openai-codex:gpt-6.3-astra"
     timezone: str = "Europe/Vienna"
 
     @field_validator("home")
@@ -48,6 +49,10 @@ class Settings(BaseSettings):
                 or not os.access(folder, os.R_OK | os.W_OK | os.X_OK)
             ):
                 raise PermissionError(f"Нужен приватный каталог с правами 700: {folder}")
+
+    @property
+    def workspace(self) -> Path:
+        return self.home / "workspace"
 
     @property
     def database(self) -> Path:

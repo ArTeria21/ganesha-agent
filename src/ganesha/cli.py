@@ -2,11 +2,15 @@ import argparse
 import asyncio
 import sqlite3
 from importlib.metadata import version
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 from .config import Settings
-from .db import VERSION, Database
+from .db import Database
+from .inbox import Input, accept
+from .schema import VERSION
+from .work import recover, resolve
 
 
 def status(db: sqlite3.Connection) -> str:
@@ -14,33 +18,121 @@ def status(db: sqlite3.Connection) -> str:
         raise RuntimeError("Ошибка проверки SQLite")
     counts = db.execute("SELECT status,count(*) FROM inbox GROUP BY status")
     jobs = ", ".join(f"{key}={count}" for key, count in counts) or "нет"
+    pending = db.execute(
+        "SELECT count(*) FROM outbox WHERE state NOT IN ('sent','cancelled')"
+    ).fetchone()[0]
+    unknown = [
+        str(r[0])
+        for r in db.execute(
+            "SELECT job FROM calls JOIN turns ON turns.id=calls.turn WHERE state='unknown' AND resolution IS NULL"
+        )
+    ]
     return (
         f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
-        f"схема {VERSION} · FTS5 OK\nЗадания: {jobs}"
+        f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
+        + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
     )
 
 
-async def run(command: str, settings: Settings) -> None:
+async def show_local(store: Database) -> bool:
+    rows = await store.rows(
+        """SELECT o.*,i.status FROM outbox o JOIN inbox i ON o.job=i.id
+           WHERE o.route='local' AND o.state='pending' ORDER BY job,part"""
+    )
+    for row in rows:
+        print(row["body"], flush=True)
+        await store.execute(
+            "UPDATE outbox SET state='sent' WHERE job=? AND part=?", row["job"], row["part"]
+        )
+    return all(r["status"] == "done" for r in rows)
+
+
+async def local_chat(store: Database, settings: Settings, text: str | None) -> None:
+    from .direct import connect
+    from .engine import Engine
+
+    if text is not None and not text.strip():
+        raise ValueError("Пустая реплика")
+    await store.run(recover)
+    if text is not None:
+        item = Input(external_id=uuid4().hex, route="local", actor="owner", text=text)
+        await accept(store, "terminal", [item])
+    previous_ok = await show_local(store)
+    jobs = await store.rows(
+        "SELECT id FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
+    )
+    if jobs:
+        async with connect(settings) as model:
+            engine = Engine(settings, store, model)
+            for row in jobs:
+                await engine.run(row["id"])
+    if not await show_local(store) or (text is None and not previous_ok):
+        raise SystemExit(1)
+
+
+async def run(args: argparse.Namespace, settings: Settings) -> None:
+    command = args.command
     create = command == "init"
     await asyncio.to_thread(settings.prepare, create=create)
     async with Database(settings.database, create=create) as store:
-        print(await store.run(status))
-        print(f"Рабочая папка: {settings.home / 'workspace'}")
+        if command in {"chat", "continue"}:
+            await local_chat(store, settings, getattr(args, "text", None))
+        elif command in {"inspect", "resolve"}:
+            from .turns import arguments, decode
+
+            await store.run(recover)
+            if command == "resolve":
+                await store.run(lambda c: resolve(c, args.job, args.outcome))
+                print("Результат сверки сохранён. Никаких действий не выполнялось.")
+                return
+            rows = await store.rows(
+                """SELECT t.*,c.ordinal,c.resolution FROM calls c JOIN turns t ON t.id=c.turn
+                    WHERE job=? AND state='unknown'""",
+                args.job,
+            )
+            if not rows:
+                raise RuntimeError("У задания нет действий с неизвестным результатом")
+            for row in rows:
+                call = decode(row).tool_calls[row["ordinal"]]
+                print(call.tool_name, repr(arguments(call)), row["resolution"] or "нужна сверка")
+        elif command == "login":
+            from .direct import login
+
+            await login(settings, print)
+            print("Профиль Codex сохранён.")
+        else:
+            print(await store.run(status))
+            print(f"Рабочая папка: {settings.workspace}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ganesha")
-    parser.add_argument("command", choices=["init", "status"])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("init", "status", "login", "continue"):
+        commands.add_parser(command)
+    commands.add_parser("chat").add_argument("text")
+    commands.add_parser("inspect").add_argument("job", type=int)
+    mark = commands.add_parser("resolve")
+    mark.add_argument("job", type=int)
+    mark.add_argument("outcome", choices=("applied", "absent"))
     args = parser.parse_args()
+    if args.command == "chat" and not args.text.strip():
+        parser.error("Нужна непустая реплика. Для продолжения выполните ganesha continue.")
     try:
-        asyncio.run(run(args.command, Settings()))
+        asyncio.run(run(args, Settings()))
     except BlockingIOError:
         parser.exit(1, "База занята действующим процессом Ganesha.\n")
     except ValidationError as error:
         fields = ", ".join(str(item["loc"][0]) for item in error.errors() if item["loc"])
         parser.exit(2, f"Проверьте настройки Ganesha ({fields}).\n")
     except (OSError, sqlite3.Error, RuntimeError) as error:
-        parser.exit(1, f"Не удалось открыть хранилище Ganesha: {error}\n")
+        parser.exit(1, f"Ошибка Ganesha: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "Прервано. Для продолжения локальной работы выполните ganesha continue.\n")
+    except Exception as error:  # noqa: BLE001 — сервис может включить токен в текст ошибки
+        parser.exit(
+            1, f"Ошибка подключения ({type(error).__name__}). Проверьте профиль и модель.\n"
+        )
 
 
 if __name__ == "__main__":

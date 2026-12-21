@@ -1,0 +1,230 @@
+"""Журнал целых ответов модели и результатов инструментов."""
+
+import json
+import sqlite3
+from hashlib import sha256
+from typing import Any
+
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+
+from .inbox import Input
+from .tools import Tool
+from .work import active, finish
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Повторяющийся ключ в аргументах")
+    return values
+
+
+def arguments(call: ToolCallPart) -> dict[str, Any]:
+    raw = call.args
+    value = json.loads(raw, object_pairs_hook=_unique_pairs) if isinstance(raw, str) else raw
+    if not isinstance(value, dict):
+        raise TypeError("Аргументы вызова должны быть объектом JSON")
+    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+    return value
+
+
+def problem(response: ModelResponse) -> str | None:
+    if response.state != "complete" or response.finish_reason not in ("stop", "tool_call"):
+        return f"Незавершённый ответ модели ({response.state}, {response.finish_reason})"
+    if any(not isinstance(p, (TextPart, ThinkingPart, ToolCallPart)) for p in response.parts):
+        return "Неизвестный тип части ответа"
+    calls = response.tool_calls
+    if not calls:
+        if response.finish_reason != "stop" or not (response.text or "").strip():
+            return "Пустой ответ модели"
+        return None
+    if any(not c.tool_name.strip() for c in calls):
+        return "Неизвестное имя вызова"
+    ids = {c.tool_call_id for c in calls}
+    if len(ids) != len(calls) or any(not key.strip() for key in ids):
+        return "Неоднозначные ID вызовов"
+    try:
+        for call in calls:
+            arguments(call)
+    except (ValueError, TypeError, RecursionError):
+        return "Некорректная группа вызовов"
+    return None
+
+
+def signature(call: ToolCallPart) -> tuple[str, str, str]:
+    # Обычное сравнение объектов Python не различает true, 1 и 1.0.
+    return call.tool_call_id, call.tool_name, json.dumps(arguments(call), sort_keys=True)
+
+
+def replay(
+    db: sqlite3.Connection, job: int, model: str, response: ModelResponse, consumed: int | None
+) -> bool:
+    """Тот же ответ повторно использует уже закрытую группу в истории."""
+    calls = response.tool_calls
+    ids = json.dumps([c.tool_call_id for c in calls])
+    seen = db.execute(
+        """SELECT * FROM turns WHERE job IN
+                    (SELECT id FROM inbox WHERE task=(SELECT task FROM inbox WHERE id=?))
+                    AND model=? AND problem IS NULL AND
+                       (provider_id=? OR id IN (SELECT turn FROM calls WHERE call_id IN
+                       (SELECT value FROM json_each(?)))) LIMIT 2""",
+        (job, model, response.provider_response_id, ids),
+    ).fetchall()
+    if not seen:
+        return False
+    if len(seen) != 1:
+        raise ValueError("В ответе ID разных групп")
+    prior = seen[0]
+    saved = decode(prior)
+    if (
+        not calls
+        or prior["id"] != consumed
+        or prior["provider_id"] != response.provider_response_id
+        or not saved.tool_calls
+        or prior["replayed"]
+        or [signature(c) for c in calls] != [signature(c) for c in saved.tool_calls]
+    ):
+        raise ValueError("Повтор ID с неоднозначным содержимым")
+    db.execute("UPDATE turns SET replayed=1 WHERE id=?", (prior["id"],))
+    return True
+
+
+def record(
+    db: sqlite3.Connection,
+    job: int,
+    model: str,
+    response: ModelResponse,
+    tools: dict[str, type[Tool]],
+    consumed: int | None,
+) -> None:
+    if not active(db, job):
+        return
+    error = problem(response)
+    if not error:
+        try:
+            if replay(db, job, model, response, consumed):
+                return
+        except ValueError:
+            error = "Повтор ID с неоднозначным содержимым"
+    body = ModelMessagesTypeAdapter.dump_json([response])
+    digest = sha256(body).hexdigest()
+    turn = db.execute(
+        "INSERT INTO turns(job,model,response,digest,provider_id,consumed,problem) VALUES (?,?,?,?,?,?,?)",
+        (
+            job,
+            model,
+            body,
+            digest,
+            response.provider_response_id,
+            None if error else consumed,
+            error,
+        ),
+    ).lastrowid
+    calls = response.tool_calls
+    if len({c.tool_call_id for c in calls}) == len(calls) and all(
+        c.tool_call_id.strip() for c in calls
+    ):
+        for i, call in enumerate(calls):
+            tool = tools.get(call.tool_name)
+            refusal = error or ("Инструмент недоступен" if not tool else None)
+            db.execute(
+                "INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result) VALUES (?,?,?,?,?,?,?)",
+                (
+                    turn,
+                    i,
+                    call.tool_call_id,
+                    call.tool_name,
+                    tool.effect if tool else "denied",
+                    "denied" if refusal else "pending",
+                    refusal,
+                ),
+            )
+    if error:
+        finish(db, job, "failed", error + ". Действия из этого ответа не выполнялись.")
+    elif not calls:
+        finish(db, job, "done", response.text)
+
+
+def decode(row: sqlite3.Row) -> ModelResponse:
+    if sha256(row["response"]).hexdigest() != row["digest"]:
+        raise ValueError("Повреждён ответ модели")
+    (response,) = ModelMessagesTypeAdapter.validate_json(row["response"])
+    if not isinstance(response, ModelResponse):
+        raise TypeError("Нарушена структура ответа")
+    return response
+
+
+def portable(response: ModelResponse) -> ModelResponse:
+    """Только текст и обычные вызовы. Служебные части остаются у исходного маршрута."""
+    return ModelResponse(
+        [
+            TextPart(p.content)
+            if isinstance(p, TextPart)
+            else ToolCallPart(p.tool_name, arguments(p), p.tool_call_id)
+            for p in response.parts
+            if isinstance(p, (TextPart, ToolCallPart))
+        ],
+        timestamp=response.timestamp,
+        finish_reason=response.finish_reason,
+    )
+
+
+def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMessage], int | None]:
+    messages: list[ModelMessage] = []
+    consumed = None
+    rows = db.execute(
+        """SELECT id,payload,status,answer FROM inbox WHERE id<=? AND (route,session,actor)=
+           (SELECT route,session,actor FROM inbox WHERE id=?) ORDER BY id""",
+        (job, job),
+    )
+    for item in rows:
+        prompt = Input.model_validate_json(item["payload"])
+        messages.append(ModelRequest([UserPromptPart(prompt.text)]))
+        for row in db.execute(
+            "SELECT * FROM turns WHERE job=? AND problem IS NULL ORDER BY id", (item["id"],)
+        ):
+            response = decode(row)
+            results = db.execute(
+                "SELECT * FROM calls WHERE turn=? ORDER BY ordinal", (row["id"],)
+            ).fetchall()
+            if [r["call_id"] for r in results] != [
+                c.tool_call_id for c in response.tool_calls
+            ] or any(r["result"] is None for r in results):
+                raise ValueError("Не все вызовы получили результат")
+            native = model == row["model"]
+            messages.append(response if native else portable(response))
+            if results:
+                messages.append(
+                    ModelRequest(
+                        [
+                            ToolReturnPart(
+                                r["name"],
+                                r["result"],
+                                r["call_id"],
+                                outcome="success" if r["state"] == "done" else "failed",
+                            )
+                            for r in results
+                        ]
+                    )
+                )
+                if (
+                    native
+                    and not db.execute(
+                        "SELECT 1 FROM turns WHERE consumed=? AND model=?", (row["id"], model)
+                    ).fetchone()
+                ):
+                    consumed = row["id"]
+        if item["status"] in {"cancelled", "failed", "uncertain", "resolved"}:
+            note = item["answer"] or "Задание отменено."
+            messages.append(ModelResponse([TextPart(note)], finish_reason="stop"))
+    return messages, consumed

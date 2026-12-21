@@ -9,8 +9,9 @@ from pydantic import ValidationError
 
 from ganesha.cli import main
 from ganesha.config import Settings
-from ganesha.db import VERSION, Database
+from ganesha.db import Database
 from ganesha.inbox import Input, accept, position
+from ganesha.schema import VERSION
 
 
 def message(number: int, text: str = "Привет") -> Input:
@@ -174,3 +175,25 @@ def test_read_only_storage(
             assert path.stat().st_mode & 0o200 == 0
     finally:
         path.chmod(mode)
+
+
+async def test_migrate_old_inbox_without_losing_offset(tmp_path: Path) -> None:
+    from ganesha.db import APP_ID
+    from ganesha.schema import MIGRATIONS
+
+    path = tmp_path / "v1"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(MIGRATIONS[0] + f"PRAGMA application_id={APP_ID};PRAGMA user_version=1;")
+        db.execute("INSERT INTO offsets VALUES ('bot',52)")
+        db.execute(
+            "INSERT INTO inbox(source, external_id, route, actor, payload) VALUES ('bot','51','topic1','owner',?)",
+            (message(51).model_dump_json(),),
+        )
+        db.commit()
+    with pytest.raises(RuntimeError, match="ganesha init"):
+        async with Database(path):
+            pytest.fail()
+    async with Database(path, create=True) as store:
+        assert await position(store, "bot") == 52
+        assert await accept(store, "bot", [message(51)]) == [1]
+        assert len(await store.rows("SELECT * FROM inbox WHERE status='queued'")) == 1

@@ -1,0 +1,142 @@
+"""Переходы работы внутри транзакции SQLite. Никакого сетевого ожидания."""
+
+import sqlite3
+
+UNCERTAIN = "Результат действия неизвестен. Сверьте его перед повтором."
+
+
+def active(db: sqlite3.Connection, job: int) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM inbox WHERE id=? AND status='running' AND stop IS NULL", (job,)
+        ).fetchone()
+        is not None
+    )
+
+
+def finish(db: sqlite3.Connection, job: int, state: str, answer: str | None = None) -> None:
+    if (
+        state in ("cancelled", "superseded")
+        and db.execute(
+            "UPDATE inbox SET stop=coalesce(stop,?) WHERE id=? AND status='running'", (state, job)
+        ).rowcount
+    ):
+        # Веткой владеет исполнитель до выхода из текущего шага.
+        return
+    row = db.execute(
+        "SELECT stop FROM inbox WHERE id=? AND status IN ('queued','running')", (job,)
+    ).fetchone()
+    if row and row["stop"] is None:
+        _close(db, job, state, answer)
+
+
+def settle(db: sqlite3.Connection, job: int) -> None:
+    """Вызывать после завершения всех задач исполнителя или при восстановлении."""
+    row = db.execute("SELECT stop FROM inbox WHERE id=? AND status='running'", (job,)).fetchone()
+    if row and row["stop"]:
+        _close(db, job, row["stop"])
+    elif row:
+        _close(db, job, "failed", "Исполнитель прерван.")
+
+
+def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = None) -> None:
+    db.execute(
+        """UPDATE calls SET
+           result=CASE WHEN state='started' AND effect='write' THEN ? ELSE 'Вызов отменён' END,
+           state=CASE WHEN state='started' AND effect='write' THEN 'unknown' ELSE 'cancelled' END
+           WHERE turn IN (SELECT id FROM turns WHERE job=?) AND result IS NULL""",
+        (UNCERTAIN, job),
+    )
+    unknown = db.execute(
+        """SELECT name FROM calls JOIN turns ON turns.id=calls.turn
+            WHERE job=? AND state='unknown' AND resolution IS NULL""",
+        (job,),
+    ).fetchone()
+    if unknown:
+        state = "uncertain"
+        answer = f"Задание {job}, инструмент {unknown['name']}. {UNCERTAIN} Подробности в ganesha inspect {job}."
+    row = db.execute(
+        """UPDATE inbox SET status=?,answer=? WHERE id=? RETURNING route,actor""",
+        (state, answer, job),
+    ).fetchone()
+    if answer and row["actor"] == "owner":
+        db.execute(
+            "INSERT INTO outbox(job,part,route,body) VALUES (?,0,?,?)", (job, row["route"], answer)
+        )
+
+
+def resolve(db: sqlite3.Connection, job: int, outcome: str) -> None:
+    if (
+        outcome not in ("applied", "absent")
+        or not db.execute(
+            """UPDATE calls SET resolution=? WHERE state='unknown' AND resolution IS NULL
+           AND turn IN (SELECT id FROM turns WHERE job=?)""",
+            (outcome, job),
+        ).rowcount
+    ):
+        raise RuntimeError("У задания нет ожидающего сверки действия")
+    verdict = "выполнено" if outcome == "applied" else "не выполнено"
+    db.execute(
+        "UPDATE inbox SET status='resolved',answer=? WHERE id=?",
+        (f"Владелец сверил результат: {verdict}.", job),
+    )
+    db.execute("UPDATE outbox SET state='cancelled' WHERE job=? AND state='pending'", (job,))
+
+
+def interrupt(db: sqlite3.Connection, route: str) -> None:
+    db.execute(
+        """UPDATE inbox SET stop='superseded' WHERE route=? AND status='running'
+               AND actor='owner' AND stop IS NULL""",
+        (route,),
+    )
+
+
+def claim(db: sqlite3.Connection, job: int) -> str | None:
+    row = db.execute(
+        "SELECT route,actor,payload FROM inbox WHERE id=? AND status='queued'", (job,)
+    ).fetchone()
+    if not row:
+        return None
+    if (
+        row["actor"] == "owner"
+        and db.execute(
+            "SELECT 1 FROM inbox WHERE route=? AND actor='owner' AND id>?",
+            (row["route"], job),
+        ).fetchone()
+    ):
+        finish(db, job, "superseded")
+        return None
+    if db.execute(
+        """SELECT 1 FROM inbox WHERE route=? AND (status='running' OR (status='queued' AND id<?))""",
+        (row["route"], job),
+    ).fetchone():
+        return None
+    db.execute("UPDATE inbox SET status='running' WHERE id=?", (job,))
+    return str(row["payload"])
+
+
+def recover(db: sqlite3.Connection) -> None:
+    """Вызывать при старте под блокировкой, до запуска обработчиков."""
+    db.execute("UPDATE outbox SET state='unknown' WHERE state='sending'")
+    for row in db.execute("SELECT id,stop FROM inbox WHERE status='running'").fetchall():
+        job = row["id"]
+        if row["stop"]:
+            settle(db, job)
+        elif db.execute(
+            """SELECT 1 FROM calls JOIN turns ON turns.id=calls.turn
+               WHERE job=? AND state='started' AND effect='write'""",
+            (job,),
+        ).fetchone():
+            finish(db, job, "uncertain", UNCERTAIN)
+        else:
+            db.execute(
+                """UPDATE calls SET state='pending' WHERE state='started' AND effect='read'
+                   AND turn IN (SELECT id FROM turns WHERE job=?)""",
+                (job,),
+            )
+            db.execute(
+                """UPDATE turns SET interrupted=1 WHERE id=(
+                    SELECT max(id) FROM turns WHERE job=? AND problem IS NULL)""",
+                (job,),
+            )
+            db.execute("UPDATE inbox SET status='queued' WHERE id=?", (job,))

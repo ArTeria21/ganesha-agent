@@ -1,0 +1,69 @@
+"""Порядок добавочных миграций совпадает с PRAGMA user_version."""
+
+MIGRATIONS = (
+    """
+CREATE TABLE inbox (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    route TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    received INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE(source,external_id)
+);
+CREATE INDEX pending ON inbox(status,route,id);
+CREATE TABLE offsets (source TEXT PRIMARY KEY, position INTEGER NOT NULL);
+""",
+    """
+ALTER TABLE inbox ADD COLUMN session INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inbox ADD COLUMN answer TEXT;
+ALTER TABLE inbox ADD COLUMN stop TEXT;
+ALTER TABLE inbox ADD COLUMN task INTEGER REFERENCES inbox;
+UPDATE inbox SET task=id;
+CREATE INDEX task_jobs ON inbox(task,id);
+CREATE UNIQUE INDEX one_per_route ON inbox(route) WHERE status='running';
+CREATE INDEX history ON inbox(route,session,id);
+CREATE TABLE turns (
+    id INTEGER PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES inbox,
+    model TEXT NOT NULL,
+    response BLOB NOT NULL,
+    digest TEXT NOT NULL,
+    provider_id TEXT,
+    replayed INTEGER NOT NULL DEFAULT 0,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    consumed INTEGER REFERENCES turns,
+    problem TEXT
+);
+CREATE UNIQUE INDEX replies ON turns(job,model,provider_id) WHERE problem IS NULL;
+CREATE INDEX job_turns ON turns(job,id);
+CREATE INDEX receipts ON turns(model,consumed) WHERE consumed IS NOT NULL;
+CREATE TABLE calls (
+    turn INTEGER NOT NULL REFERENCES turns,
+    ordinal INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    effect TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result TEXT,
+    action TEXT,
+    resolution TEXT,
+    PRIMARY KEY(turn,ordinal),
+    UNIQUE(turn,call_id)
+);
+CREATE INDEX call_ids ON calls(call_id);
+CREATE INDEX action_keys ON calls(action) WHERE action IS NOT NULL;
+CREATE TABLE outbox (
+    job INTEGER NOT NULL REFERENCES inbox,
+    part INTEGER NOT NULL,
+    route TEXT NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    message_id TEXT,
+    PRIMARY KEY(job,part)
+);
+""",
+)
+VERSION = len(MIGRATIONS)

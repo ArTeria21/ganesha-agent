@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from .db import Database
+from .work import interrupt
 
 Id = Annotated[str, StringConstraints(min_length=1)]
 
@@ -31,11 +32,24 @@ async def accept(
         ids = []
         for item in packet:
             key = source, item.external_id
-            db.execute(
+            inserted = db.execute(
                 """INSERT INTO inbox(source,external_id,route,actor,payload)
                    VALUES (?,?,?,?,?) ON CONFLICT(source,external_id) DO NOTHING""",
                 (*key, item.route, item.actor, item.model_dump_json()),
             )
+            if inserted.rowcount:
+                job = inserted.lastrowid
+                task = job
+                if item.actor == "owner":
+                    prior = db.execute(
+                        """SELECT status,stop,task FROM inbox
+                        WHERE route=? AND actor='owner' AND id<? ORDER BY id DESC LIMIT 1""",
+                        (item.route, job),
+                    ).fetchone()
+                    if prior and prior["status"] in ("running", "queued") and not prior["stop"]:
+                        task = prior["task"]
+                    interrupt(db, item.route)
+                db.execute("UPDATE inbox SET task=? WHERE id=?", (task, job))
             ids.append(
                 db.execute("SELECT id FROM inbox WHERE source=? AND external_id=?", key).fetchone()[
                     0
