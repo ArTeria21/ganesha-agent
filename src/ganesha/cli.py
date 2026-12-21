@@ -4,6 +4,7 @@ import json
 import sqlite3
 from decimal import Decimal
 from importlib.metadata import version
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -245,7 +246,11 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ganesha")
+    parser.add_argument("--home", type=Path, help="отдельная установка без файла .env проекта")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup", help="мастер установки и входа").add_argument(
+        "--check", action="store_true", help="проверка без записи и сети"
+    )
     for command in ("init", "status", "login", "continue", "pair", "serve"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
@@ -279,7 +284,15 @@ def main() -> None:
     if args.command == "chat" and not args.text.strip():
         parser.error("Нужна непустая реплика. Для продолжения выполните ganesha continue.")
     try:
-        asyncio.run(run(args, Settings()))
+        from .installation import Installation
+
+        config = Installation.load(args.home)
+        if args.command == "setup":
+            from .setup import setup
+
+            setup(config, args.check)
+        else:
+            asyncio.run(run(args, config.settings()))
     except BlockingIOError:
         parser.exit(1, "База занята действующим процессом Ganesha.\n")
     except ValidationError as error:
@@ -287,7 +300,12 @@ def main() -> None:
         parser.exit(2, f"Проверьте настройки Ganesha ({fields}).\n")
     except (OSError, sqlite3.Error, RuntimeError) as error:
         parser.exit(1, f"Ошибка Ganesha: {error}\n")
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        if args.command == "setup":
+            parser.exit(
+                130,
+                "Настройка прервана. Применённые изменения сохранены.\n",
+            )
         parser.exit(130, "Прервано. Для продолжения локальной работы выполните ganesha continue.\n")
     except Exception as error:  # noqa: BLE001 — сервис может включить токен в текст ошибки
         parser.exit(

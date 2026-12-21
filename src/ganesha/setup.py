@@ -1,0 +1,496 @@
+"""Интерактивная установка и повторная настройка без запуска рабочего бота."""
+
+import asyncio
+import os
+import platform
+import shlex
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+
+from .config import Settings
+from .costs import Unavailable
+from .db import Database, check_fts
+from .installation import (
+    KEYS,
+    Choices,
+    Installation,
+    check_bot,
+    exported,
+    install,
+    preview,
+    variable,
+)
+from .json_data import json_object
+from .routing import payment, split_model
+from .terminal import Terminal, printable
+
+LABELS = KEYS | {
+    "timezone": "Часовой пояс",
+    "voice_mode": "Голос",
+    "native_audio_models": "Модели для звука",
+    "telegram_owner_id": "ID владельца",
+    "background_budget_usd": "Лимит фона за сутки, USD",
+    "parallel_rates": "Тарифы Parallel",
+    "parallel_region": "Регион Parallel",
+    "tariffs": "Тарифы моделей",
+    "image_model": "Создание изображений",
+    "chat": "Беседа",
+    "background": "Фон",
+}
+
+
+def environment(home: Path) -> list[str]:
+    with closing(sqlite3.connect(":memory:")) as db:
+        check_fts(db)
+    parent = home
+    while not parent.exists():
+        parent = parent.parent
+    free = shutil.disk_usage(parent).free / 2**30
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise PermissionError("Нет доступа к каталогу установки")
+    if home.is_symlink() or home.exists() and (not home.is_dir() or home.stat().st_mode & 0o077):
+        raise PermissionError("Укажите отдельную папку с правами 700")
+    found: list[str] = []
+    missing: list[str] = []
+    for command in ("uv", "ffmpeg", "git", "codex", "claude", "systemctl"):
+        (found if shutil.which(command) else missing).append(command)
+    return [
+        f"Ganesha {version('ganesha-agent')} · {platform.system()} {platform.machine()} · Python {platform.python_version()}",
+        f"SQLite {sqlite3.sqlite_version} · FTS5 OK · свободно {free:.1f} ГиБ",
+        f"Данные · {home}",
+        "Есть в PATH · " + (", ".join(found) or "нет"),
+        "Не найдены · " + (", ".join(missing) or "всё установлено"),
+    ]
+
+
+def connected(settings: Settings, choices: Choices) -> list[str]:
+    from .google_auth import accounts
+
+    codex = settings.home / "codex.json"
+    try:
+        labels = [a.access() for a in accounts(settings.home).values()]
+        google = ", ".join(labels) or "нет профиля"
+    except (OSError, ValueError):
+        google = "проверьте файлы и права"
+    return [
+        "Codex · "
+        + ("профиль есть" if codex.is_file() and not codex.is_symlink() else "нет профиля"),
+        "Telegram · " + ("владелец привязан" if choices.owner else "нет привязки"),
+        "Google · " + google,
+    ]
+
+
+async def connect(
+    action: int, settings: Settings, source: Path | None = None, *, confirmed: str
+) -> str:
+    """Общий замок с работающей службой, без запуска обработчика сообщений."""
+    settings.prepare(create=False)
+    async with Database(settings.database) as store:
+        if action == 0:
+            from .direct import login
+
+            await login(settings, lambda text: print(text, flush=True))
+            return "Профиль Codex сохранён."
+        if action == 1:
+            from .service import telegram
+
+            await telegram(store, settings, pair=True)
+            return "Владелец Telegram привязан."
+        if action == 2:
+            from .google_auth import desktop_login
+
+            account = await desktop_login(settings.home, source, lambda url: print(url, flush=True))
+            return f"Подключено для чтения · {account.access()} · {account.email}"
+        from .direct import Router, probe
+        from .routing import selected
+
+        route = await store.run(lambda db: selected(db, settings, "chat"))
+        if route != confirmed:
+            raise Unavailable("Модель беседы изменилась. Подтвердите пробу заново.")
+        async with Router(settings, store) as router:
+            return await probe(router, route)
+
+
+class Wizard:
+    def __init__(self, screen: Terminal, config: Installation):
+        self.screen = screen
+        self.changes: dict[str, Any] = {}
+        self.routes: dict[str, str] = {}
+        self.open(config)
+
+    def open(self, config: Installation) -> None:
+        lines = environment(config.home)
+        settings = config.settings()
+        choices = preview(settings)
+        self.lines, self.settings, self.choices, self.config = lines, settings, choices, config
+        self.changes.clear()
+        self.routes.clear()
+
+    def model(self, profile: str) -> str:
+        default = self.settings.model if profile == "chat" else self.settings.background_model
+        return self.routes.get(profile, self.choices.models.get(profile, default or ""))
+
+    def edit(self, name: str, *hints: str) -> None:
+        secret = name in KEYS
+        if secret:
+            hints = (*hints, "Минус отключит ключ. Enter сохранит прежний.")
+        value = self.screen.field(LABELS[name], *hints, secret=secret)
+        if not value:
+            return
+        new: Any = value
+        if value == "-" and (secret or name in {"telegram_owner_id", "image_model"}):
+            new = None
+        elif name in ("tariffs", "parallel_rates"):
+            new = json_object(value)
+        elif name == "image_model":
+            provider, model = split_model(value)
+            if provider != "openrouter" or "/" not in model:
+                raise Unavailable("Нужен ID изображения в OpenRouter.")
+        self.change(**{name: new})
+
+    def change(self, **updates: Any) -> None:
+        for key in updates:
+            if exported(key):
+                raise Unavailable(f"Параметр {variable(key)} задан в окружении.")
+        settings = self.config.settings(self.changes | updates)
+        check_bot(self.choices, settings)
+        self.settings = settings
+        self.changes.update(updates)
+
+    def choose_model(self, profile: str) -> None:
+        value = self.screen.field(
+            LABELS[profile],
+            "Выбрано · " + (self.model(profile) or "выключено"),
+            "Пример · openai-codex:gpt-6.3-astra",
+            "Для API введите провайдера и ID. Для OpenRouter укажите также автора модели.",
+            "Беседа будет передаваться выбранному поставщику. API платный.",
+            "Чтобы отключить фон, введите off." if profile == "background" else "",
+        )
+        if not value:
+            return
+        if profile == "background" and value == "off":
+            value = ""
+        else:
+            provider, name = split_model(value)
+            if provider == "openrouter" and "/" not in name:
+                raise Unavailable("Укажите полный ID модели OpenRouter.")
+        self.routes[profile] = value
+
+    def voice(self) -> None:
+        n = self.screen.menu(
+            "Голосовые сообщения",
+            [
+                "Выключить",
+                "Передать звук модели беседы",
+                f"OpenAI STT · {self.settings.stt_model} · платная расшифровка",
+            ],
+            "Для проверки записи нужен ffmpeg. Скрытого перехода на STT нет.",
+        )
+        if n == 1:
+            current = self.settings.native_audio_models or self.model("chat")
+            value = self.screen.field(
+                "Нативный звук",
+                "Полные маршруты через запятую.",
+                "Enter выберет " + current,
+                "Оригинал получит выбранная модель.",
+            )
+            if value is not None:
+                models = [m.strip() for m in (value or current).split(",")]
+                if any(split_model(m)[0] == "anthropic" for m in models):
+                    raise Unavailable("Этот адаптер не передаёт звук в Anthropic.")
+                self.change(voice_mode="native", native_audio_models=",".join(models))
+        elif n is not None:
+            self.change(voice_mode="stt" if n == 2 else "off")
+
+    def options(self) -> None:
+        names = [
+            "chat",
+            "background",
+            "background_budget_usd",
+            "voice_mode",
+            "image_model",
+            "parallel_region",
+            "parallel_rates",
+            "tariffs",
+            "timezone",
+        ]
+        index = 0
+        while True:
+            items = []
+            for name in names:
+                value = (
+                    self.model(name)
+                    if name in ("chat", "background")
+                    else getattr(self.settings, name)
+                )
+                if isinstance(value, dict):
+                    value = f"{len(value)} записей"
+                items.append(
+                    f"{LABELS[name]}  ·  {value if value is not None and value != '' else 'выкл.'}"
+                )
+            choice = self.screen.menu(
+                "Разговор и возможности",
+                items,
+                "Запросы к платным API разрешаются выбором маршрута.",
+                "Платный фон требует тарифа и отдельного лимита.",
+                start=index,
+            )
+            if choice is None:
+                return
+            index = choice
+            name = names[choice]
+            if name in ("chat", "background"):
+                self.choose_model(name)
+            elif name == "voice_mode":
+                self.voice()
+            elif name == "parallel_region":
+                region = self.screen.menu("Регион Parallel", ["США", "Европа · без advanced"])
+                if region is not None:
+                    self.change(parallel_region="eu" if region else "us")
+            else:
+                hints = {
+                    "timezone": "Зона IANA, например Europe/Vienna.",
+                    "image_model": "Полный платный маршрут openrouter:автор/модель. Минус выключит.",
+                    "background_budget_usd": "USD за 24 часа. Ноль запрещает платный фон.",
+                    "tariffs": 'Заменит таблицу. JSON по образцу {"openai:ID":{"context":64000,"input":1,"output":5}}. Укажите проверенные пределы и ставки за миллион токенов.',
+                    "parallel_rates": 'Заменит таблицу. Укажите верхние ставки USD за запрос Search и страницу Extract. Формат JSON, например {"search:fast":"0.02","extract:fast":"0.01"}.',
+                }
+                self.edit(name, hints[name])
+
+    def credentials(self) -> None:
+        names = [*KEYS, "telegram_owner_id"]
+        index = 0
+        while True:
+            items = [
+                LABELS[k] + ("  ·  задано" if getattr(self.settings, k) else "  ·  —")
+                for k in names
+            ]
+            choice = self.screen.menu(
+                "Ключи API и Telegram",
+                items,
+                "Ключи необязательны. Наличие ключа не подтверждает доступ.",
+                "Используйте отдельного бота. Для Codex по подписке ключ не нужен.",
+                start=index,
+            )
+            if choice is None:
+                return
+            index = choice
+            name = names[choice]
+            self.edit(name, "Введите " + variable(name) + ".")
+
+    def summary(self) -> list[str]:
+        s = self.settings
+        chat = self.model("chat")
+        background = self.model("background")
+        names = [LABELS[k] for k in self.changes | self.routes]
+        lines = [
+            str(s.home),
+            f"Часовой пояс · {s.timezone}",
+            f"Беседа · {chat} · {payment(chat)}",
+            "Фон · " + (f"{background} · {payment(background)}" if background else "выключен"),
+            f"Фон за сутки · {s.background_budget_usd} USD",
+            "Голос · "
+            + {
+                "off": "выключен",
+                "native": s.native_audio_models,
+                "stt": f"платный STT OpenAI · {s.stt_model}",
+            }[s.voice_mode],
+            "Поиск · "
+            + (
+                f"Parallel {s.parallel_region.upper()}"
+                if s.parallel_api_key
+                else "без ключа Parallel"
+            ),
+            "Изменения · " + (", ".join(names) or "только проверка и инициализация"),
+        ]
+        for key in KEYS:
+            if key in self.changes:
+                lines.append(
+                    LABELS[key]
+                    + (" · сохранить ключ" if self.changes[key] else " · отключить ключ")
+                )
+        if s.voice_mode == "native" and chat not in {
+            m.strip() for m in s.native_audio_models.split(",")
+        }:
+            lines.append("Для текущей модели звук не разрешён. Выберите её в настройках голоса.")
+        if s.voice_mode == "stt" and not s.openai_api_key:
+            lines.append("Для STT нужен ключ OpenAI.")
+        if s.voice_mode != "off" and not shutil.which("ffmpeg"):
+            lines.append("Для голоса установите ffmpeg.")
+        for name in ("telegram_owner_id", "image_model", "parallel_region"):
+            if name in self.changes:
+                lines.append(f"{LABELS[name]} · {getattr(s, name) or 'выкл.'}")
+        for name in ("tariffs", "parallel_rates"):
+            if name in self.changes:
+                lines.append(f"{LABELS[name]} · {self.changes[name]}")
+        if s.database.exists():
+            lines.append("Существующая база. Перед обновлением схемы сохраните копию данных.")
+        else:
+            lines.append("Будут созданы приватные папки, база и стартовые заметки.")
+        return lines
+
+    def integrations(self) -> None:
+        if self.changes or self.routes or not self.settings.database.exists():
+            self.screen.pause("Сначала примените локальные настройки.")
+            return
+        current = self.settings
+        route = self.model("chat")
+        n = self.screen.menu(
+            "Подключения",
+            [
+                "Войти в Codex по подписке",
+                "Привязать Telegram",
+                "Войти в Google · чтение",
+                "Проба беседы · " + payment(route),
+            ],
+            *connected(current, self.choices),
+            "Для входа нужен приватный терминал.",
+        )
+        if n is None:
+            return
+        source = None
+        if n == 2 and not (current.home / "google" / "client.json").exists():
+            path = self.screen.field(
+                "Приложение Google Desktop",
+                "Создайте личное приложение в Google Cloud, скачайте JSON Desktop.",
+                "Укажите путь к файлу на этой машине. Его содержимое вводить не нужно.",
+            )
+            if not path:
+                return
+            source = Path(path)
+        prompt = [
+            "Вход по коду устройства заменит прежний профиль Ganesha. Настройки Codex CLI сохранятся.",
+            "Для привязки будут получены обновления отдельного бота. Понадобится код из терминала.",
+            "Вход запишет клиент и профиль Google для чтения Gmail и календаря. Для ссылки на VPS нужен SSH-туннель до указанного порта на 127.0.0.1.",
+            f"{route} · {payment(route)}. Два запроса с искусственным словом, без личных данных. Требуется GANESHA_LIVE_TESTS и для API лимит с тарифом.",
+        ][n]
+        if not self.screen.confirm("Подтверждение подключения", prompt, action="Начать"):
+            return
+        try:
+            print("  Подключение…", flush=True)
+            result = asyncio.run(connect(n, current, source, confirmed=route))
+        except Unavailable as issue:
+            result = str(issue)
+        except Exception as exc:  # noqa: BLE001 — SDK может включить токен и URL в текст
+            result = f"Вход не завершён ({type(exc).__name__}). Проверьте сеть и профиль."
+        self.choices = preview(current)
+        self.screen.pause(result)
+
+    def run(self) -> None:
+        index = 0
+        while True:
+            items = [
+                "Проверка системы      ·  SQLite и FTS5 готовы",
+                "Папка и часовой пояс  ·  " + self.settings.timezone,
+                "Модели, голос и поиск ·  " + self.settings.voice_mode,
+                "Ключи и бот           ·  "
+                + str(sum(bool(getattr(self.settings, k)) for k in KEYS))
+                + " задано",
+                "Применить настройки",
+                "Входы и проверка доступа",
+                "Завершить",
+            ]
+            dirty = self.routes or self.changes
+            state = (
+                "Правки ожидают подтверждения"
+                if dirty
+                else ("Установка найдена" if self.settings.database.exists() else "Новая установка")
+            )
+            n = self.screen.menu(
+                state,
+                items,
+                str(self.settings.home),
+                "Беседа · " + self.model("chat"),
+                mark=True,
+                start=index,
+                back="Выход",
+            )
+            if n in (None, 6):
+                if not dirty or self.screen.confirm(
+                    "Есть несохранённые изменения",
+                    "Они будут потеряны.",
+                    action="Выйти без сохранения",
+                ):
+                    return
+                continue
+            assert n is not None
+            index = n
+            try:
+                if n == 0:
+                    self.screen.intro(
+                        "Проверка без сети", self.lines + connected(self.settings, self.choices)
+                    )
+                    self.screen.pause("Для входов и привязки используйте пункт 6.")
+                elif n == 1:
+                    if dirty:
+                        self.screen.pause("Сначала примените правки в этой установке.")
+                        continue
+                    path = self.screen.field(
+                        "Папка данных",
+                        str(self.settings.home),
+                        "Укажите отдельный абсолютный путь. Для нового пути .env проекта отключается.",
+                    )
+                    if path is None:
+                        continue
+                    if path:
+                        self.open(Installation.load(Path(path)))
+                    self.edit("timezone", "Сейчас · " + self.settings.timezone)
+                elif n == 2:
+                    self.options()
+                elif n == 3:
+                    self.credentials()
+                elif n == 4:
+                    if self.screen.confirm(
+                        "Проверка настроек", *self.summary(), action="Применить"
+                    ):
+                        asyncio.run(install(self.config, self.choices, self.changes, self.routes))
+                        self.open(
+                            Installation.load(self.config.home if self.config.standalone else None)
+                        )
+                        self.screen.pause(
+                            "База готова, настройки применены. Служба ещё не запущена."
+                        )
+                        index = 5
+                else:
+                    self.integrations()
+            except Unavailable as issue:
+                self.screen.pause(str(issue))
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
+                why = (
+                    "некорректное значение"
+                    if isinstance(exc, (ValueError, TypeError))
+                    else type(exc).__name__
+                )
+                self.screen.pause(
+                    f"Настройка не завершена ({why}). Проверьте ввод, права и состояние службы."
+                )
+
+
+def setup(config: Installation, check: bool) -> None:
+    if check:
+        settings = config.settings()
+        for line in environment(settings.home) + connected(settings, preview(settings)):
+            print(printable(line))
+        return
+    wizard = Wizard(Terminal(), config)
+
+    def command() -> str:
+        args = [sys.executable, "-m", "ganesha.cli"]
+        if wizard.config.standalone:
+            args.extend(["--home", str(wizard.settings.home)])
+        return shlex.join(args)
+
+    try:
+        wizard.run()
+    except (KeyboardInterrupt, EOFError):
+        print(printable(f"Вернуться · {command()} setup"), flush=True)
+        raise
+    if wizard.settings.database.exists():
+        base = command()
+        print(printable(f"Диагностика · {base} status"))
+        print(printable(f"Запуск · {base} serve"))

@@ -177,6 +177,7 @@ def api(
 
 
 def stt(settings: Settings) -> None:
+    settings.stt_model = "gpt-4o-mini-transcribe"
     settings.voice_mode = "stt"
     settings.openai_api_key = SecretStr("test-key")
     settings.tariffs["openai:" + settings.stt_model] = Tariff.model_validate(
@@ -624,3 +625,24 @@ async def test_audio_file_is_not_dictation(
     ctx.calls.append(ToolCallPart("open_media", {"number": 1}))
     await ctx.engine(store).run(2)
     assert ctx.inputs() == [voice]
+
+
+async def test_stt_priced_by_duration(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch, voice: bytes
+) -> None:
+    settings.voice_mode = "stt"
+    settings.openai_api_key = SecretStr("test-key")
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        assert b"gpt-transcribe" in req.content
+        return httpx2.Response(
+            200, json={"text": SPEECH, "usage": {"type": "duration", "seconds": 13}}
+        )
+
+    api(monkeypatch, reply)
+    ctx = Conversation(settings, {"secret-handle": voice})
+    await bind(store, update(2, "", TOPIC, voice=VOICE))
+    await ctx.engine(store).run(1)
+    assert SPEECH in repr(ctx.requests[0])
+    rows = await store.rows("SELECT model,state,amount FROM costs")
+    assert [tuple(row) for row in rows] == [("openai:gpt-transcribe", "estimated", 975)]

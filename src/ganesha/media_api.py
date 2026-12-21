@@ -61,6 +61,9 @@ async def transcribe(ctx: Context, job: int, mime: str, file: Artifact) -> None:
             incoming, outgoing = usage.input_tokens, usage.output_tokens
             if rates := settings.tariffs.get(model):
                 amount = price(rates, incoming, outgoing)
+        elif usage and usage.type == "duration" and settings.stt_model == "gpt-transcribe":
+            # OpenAI, 21.12.2026, цена за минуту. Берём длительность из квитанции.
+            amount = micros(Decimal(str(usage.seconds)) * Decimal("0.0045") / 60)
     except (Exception, asyncio.CancelledError) as exc:
         denied = getattr(exc, "status_code", None) in (400, 401, 403, 404, 413, 422, 429)
         await ctx.store.run(

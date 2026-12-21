@@ -118,6 +118,10 @@ def project_path(settings: Settings, name: str, *, source: FileSource | None = N
             break
         if parent.samefile(settings.home) or parent.samefile(release):
             raise PermissionError("Служебные файлы и профили недоступны")
+        if (parent / "state" / "ganesha.sqlite3").is_file() and not path.is_relative_to(
+            parent / "workspace"
+        ):
+            raise PermissionError("Служебные файлы другой установки недоступны")
     if path.is_file() and path.stat().st_nlink > 1:
         raise PermissionError("Жёсткая ссылка не гарантирует отдельный файл")
     return path

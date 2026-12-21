@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     chromium: Path | None = None
     codex_cli: str = "codex"
     voice_mode: Literal["off", "stt", "native"] = "off"
-    stt_model: str = "gpt-4o-mini-transcribe"
+    stt_model: str = "gpt-transcribe"
     native_audio_models: str = ""
     album_wait: float = Field(default=0.8, ge=0, le=10)
     image_model: str | None = None
@@ -85,6 +85,9 @@ class Settings(BaseSettings):
         home = path.expanduser()
         if not home.is_absolute() or home in (Path.home(), home.parent) or ".." in home.parts:
             raise ValueError("Укажите отдельный абсолютный путь к данным Ganesha")
+        destination = home.resolve()
+        if any((folder / ".git").exists() for folder in (destination, *destination.parents)):
+            raise ValueError("Выберите папку данных вне репозитория Git")
         return home
 
     @field_validator("timezone")
@@ -97,6 +100,7 @@ class Settings(BaseSettings):
         return name
 
     def prepare(self, *, create: bool = True) -> None:
+        self.absolute(self.home)
         for folder in (self.home, self.home / "state", self.home / "workspace"):
             if create:
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)

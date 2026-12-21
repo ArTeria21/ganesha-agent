@@ -378,6 +378,8 @@ async def identify(
     me = await bot.get_me()
     if not me.is_bot or me.id != bot.id or not me.username:
         raise RuntimeError("Не удалось проверить бота Telegram")
+    if pair:
+        print("Темы в личке включены." if me.has_topics_enabled else "Одна личка. Темы выключены.")
     rows = await store.rows("SELECT bot,owner FROM telegram")
     if rows:
         address = Address(rows[0]["bot"], rows[0]["owner"])
