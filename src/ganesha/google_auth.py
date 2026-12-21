@@ -25,6 +25,14 @@ GMAIL = SCOPE + "gmail.readonly"
 CALENDARS = SCOPE + "calendar.calendarlist.readonly"
 EVENTS = SCOPE + "calendar.events.readonly"
 READ = BASIC | {GMAIL, CALENDARS, EVENTS}
+SEND = SCOPE + "gmail.send"
+COMPOSE = SCOPE + "gmail.compose"
+EDIT = SCOPE + "calendar.events"
+RIGHTS = {
+    SEND: "отправка писем",
+    COMPOSE: "черновики и отправка писем",
+    EDIT: "изменение событий",
+}
 CALLBACK = "/oauth/google"
 
 
@@ -36,7 +44,14 @@ class Account(BaseModel):
     refresh_token: str = Field(min_length=1, repr=False)
     access_token: str = Field(min_length=1, repr=False)
     expires_at: int
+    access_since: float = Field(default=0, ge=0)
     client_id: str = Field(min_length=1, repr=False)
+
+    def granted(self) -> set[str]:
+        scopes = set(self.scope)
+        if COMPOSE in scopes:
+            scopes.add(SEND)
+        return scopes
 
     def access(self) -> str:
         items = []
@@ -44,7 +59,8 @@ class Account(BaseModel):
             items.append("Gmail")
         if CALENDARS in self.scope and EVENTS in self.scope:
             items.append("Календарь")
-        return " и ".join(items) or "нет доступа для чтения"
+        items.extend(label for scope, label in RIGHTS.items() if scope in self.scope)
+        return (" и " if len(items) == 2 else ", ").join(items) or "нет доступа для чтения"
 
 
 def accounts(home: Path) -> dict[Path, Account]:
@@ -73,12 +89,19 @@ def save(
         atomic_write(target, json.dumps(client).encode())
     for path, existing in accounts(home).items():
         if existing.sub == account.sub:
-            if (not replace_client and existing.client_id != account.client_id) or set(
-                existing.scope
-            ) - set(account.scope):
+            if (
+                not replace_client and existing.client_id != account.client_id
+            ) or existing.granted() - account.granted():
                 raise ValueError("Другой клиент или потеря прав. Существующий профиль сохранён.")
+            same = (
+                existing.granted() == account.granted()
+                and existing.client_id == account.client_id
+                and existing.email == account.email
+            )
+            account.access_since = existing.access_since if same else time.time()
             atomic_write(path, account.model_dump_json().encode(), previous=checksum(path))
             return
+    account.access_since = time.time()
     path = home / "google" / f"profile-{secrets.token_hex(12)}.json"
     atomic_write(path, account.model_dump_json().encode())
 
@@ -159,8 +182,13 @@ def exchange(flow: Flow, code: str, scopes: set[str]) -> Account:
     )
 
 
-async def desktop_login(home: Path, source: Path | None, show: Callable[[str], None]) -> Account:
+async def desktop_login(
+    home: Path, source: Path | None, show: Callable[[str], None], *, extra: set[str] | None = None
+) -> Account:
     """Однократная локальная ссылка. Никаких кодов в командной строке и журнале."""
+    scopes = READ | (extra or set())
+    if not scopes.issubset(READ | RIGHTS.keys()):
+        raise ValueError("Неизвестные разрешения Google")
     config = await asyncio.to_thread(desktop, home, source)
     code = asyncio.get_running_loop().create_future()
     start = "/login/" + secrets.token_urlsafe(24)
@@ -190,7 +218,7 @@ async def desktop_login(home: Path, source: Path | None, show: Callable[[str], N
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         host = f"127.0.0.1:{runner.addresses[0][1]}"
         base = f"http://{host}"
-        flow, url, state = authorize(config, base + CALLBACK, READ)
+        flow, url, state = authorize(config, base + CALLBACK, scopes)
         show(base + start)
         async with asyncio.timeout(600):
             value = await code
@@ -198,6 +226,6 @@ async def desktop_login(home: Path, source: Path | None, show: Callable[[str], N
         await runner.cleanup()
     if not value:
         raise PermissionError("Вход отменён")
-    account = await asyncio.to_thread(exchange, flow, value, READ)
+    account = await asyncio.to_thread(exchange, flow, value, scopes)
     await asyncio.to_thread(save, home, account, client=config)
     return account

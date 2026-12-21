@@ -114,12 +114,12 @@ class ApiError(ToolFailure):
         super().__init__(f"Google HTTP {status}. {detail}")
 
 
-async def check_connected(store: Database, profile: str) -> None:
-    if await store.rows(
+def check_connected(db: sqlite3.Connection, profile: str) -> None:
+    if db.execute(
         """SELECT 1 FROM inbox WHERE actor='control' AND status='queued'
            AND json_extract(payload,'$.text')=? LIMIT 1""",
-        "/disconnect " + profile,
-    ):
+        ("/disconnect " + profile,),
+    ).fetchone():
         raise ToolFailure("Владелец отключает этот профиль Google.")
 
 
@@ -133,7 +133,7 @@ class Session:
     async def get(self, url: str, **params: str | int) -> Data:
         if not url.startswith((GMAIL, CALENDAR)):
             raise ValueError
-        await check_connected(self.store, self.profile)
+        await self.store.run(lambda db: check_connected(db, self.profile))
         headers = {"Authorization": "Bearer " + self.account.access_token}
         response = await self.http.get(url, params=params, headers=headers)
         if response.status_code != 200:
@@ -153,11 +153,11 @@ async def session(
         # Отключение, перевход или обновление могли закончиться во время ожидания.
         key = profile_id(path)
         _, account = await asyncio.to_thread(choose, settings.home, key)
-        if account.sub != known.sub or not scopes.issubset(account.scope):
+        if account.sub != known.sub or not scopes.issubset(account.granted()):
             raise ToolFailure("Не хватает прав Google. Объясни нужный доступ и предложи вход.")
         async with transport() as http:
             if check or account.expires_at <= time.time() + 60:
-                await check_connected(store, key)
+                await store.run(lambda db: check_connected(db, key))
                 account = await refresh(http, settings, account)
                 await store.run(lambda db: auth.save(settings.home, account))
             yield Session(store, http, key, account)

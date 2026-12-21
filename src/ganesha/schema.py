@@ -283,5 +283,29 @@ CREATE TABLE continuations (
     digest TEXT NOT NULL
 );
 """,
+    """
+ALTER TABLE outbox ADD COLUMN delivered REAL;
+CREATE TABLE decisions (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    shown INTEGER NOT NULL UNIQUE REFERENCES inbox,
+    kind TEXT NOT NULL,
+    choice INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    expires REAL NOT NULL
+);
+CREATE TABLE actions (
+    job INTEGER NOT NULL REFERENCES decisions,
+    position INTEGER NOT NULL,
+    turn INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    marker TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL DEFAULT 'ready',
+    receipt TEXT,
+    PRIMARY KEY(job, position),
+    FOREIGN KEY(turn,ordinal) REFERENCES calls
+);
+""",
 )
 VERSION = len(MIGRATIONS)

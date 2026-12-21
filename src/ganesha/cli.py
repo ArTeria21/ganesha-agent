@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import sqlite3
+import time
 from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
@@ -57,7 +58,10 @@ async def show_local(store: Database) -> bool:
     for row in rows:
         print(row["body"], flush=True)
         await store.execute(
-            "UPDATE outbox SET state='sent' WHERE job=? AND part=?", row["job"], row["part"]
+            "UPDATE outbox SET state='sent', delivered=? WHERE job=? AND part=?",
+            time.time(),
+            row["job"],
+            row["part"],
         )
     return all(r["status"] == "done" for r in rows)
 
@@ -86,7 +90,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
                 settings,
                 store,
                 model,
-                (*LOCAL_TOOLS, *MEMORY_TOOLS, *office.READ_TOOLS, *research.tools(settings)),
+                (*LOCAL_TOOLS, *MEMORY_TOOLS, *office.owner_tools(), *research.tools(settings)),
             )
             for row in jobs:
                 await engine.run(row["id"])
@@ -184,6 +188,14 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     WHERE job=? AND state='unknown'""",
                 args.job,
             )
+            changes = await store.rows(
+                """SELECT position,state,receipt,marker FROM actions WHERE job=? ORDER BY position""",
+                args.job,
+            )
+            for change in changes:
+                print(
+                    f"Операция {change['position'] + 1} · {change['state']} · {change['marker']} · {change['receipt'] or '—'}"
+                )
             parts = await store.rows(
                 """SELECT part,kind,state,message_id,error,body FROM outbox
                 WHERE job=? AND route LIKE 'telegram:%' ORDER BY part""",
@@ -204,7 +216,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 )
                 if changes:
                     print("Короткие формы", ", ".join(f"{step} {key}" for step, key in changes))
-            if not rows and not parts and not views:
+            if not rows and not parts and not views and not changes:
                 raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
                 if not row["response"]:

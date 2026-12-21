@@ -699,3 +699,48 @@ def test_alternative_and_inline_file() -> None:
     assert data["body"] == "Встреча в 15 (https://example.org/a?b=1&c=2)!\nПодпись"
     assert data["verify_recipient"] and data["reply_addresses"] == ["other@example.org"]
     assert data["attachments"][0]["body"] == "Короткое вложение"
+
+
+async def test_google_port_message(
+    settings: Settings, store: Database, unused_tcp_port: int
+) -> None:
+    import socket
+
+    setup(settings, unused_tcp_port)
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", unused_tcp_port))
+        busy.listen()
+        with pytest.raises(login.GoogleConfigError, match="GANESHA_GOOGLE_PORT"):
+            async with login.web_login(settings, store):
+                pytest.fail("Запуск на занятом порте")
+    assert not await store.run(login.pending)
+
+
+@pytest.mark.parametrize("access", ["send", "drafts", "events"])
+async def test_explicit_extra_rights(
+    settings: Settings, store: Database, unused_tcp_port: int, access: str
+) -> None:
+    setup(settings, unused_tcp_port)
+    await bind(store, update(2, "Дай доступ", TOPIC))
+    profile(settings, scope=auth.READ | {auth.SEND})
+    async with login.web_login(settings, store):
+        planned = login.Connect.model_validate(
+            {"service": "both", "email": EMAIL, "access": access}
+        )
+        raw = await store.run(lambda db: claim(db, 1))
+        assert raw
+        await planned.execute(Context(settings, store, 1, Input.model_validate_json(raw)))
+        scopes = (
+            auth.READ
+            | {"drafts": {auth.COMPOSE}, "send": {auth.SEND}, "events": {auth.SEND, auth.EDIT}}[
+                access
+            ]
+        )
+        body = (await store.rows("SELECT body FROM outbox WHERE kind='google'"))[0][0]
+        if access == "drafts":
+            assert "черновики и отправка" in body
+        url = await store.run(lambda db: login.link(db, 1))
+        assert url and set(parse_qs(urlsplit(url).query)["scope"][0].split()) == scopes
+        assert not await store.rows("SELECT * FROM decisions")
+        assert not await store.rows("SELECT * FROM actions")
+        assert profile(settings, scope=scopes)

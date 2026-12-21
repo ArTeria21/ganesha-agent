@@ -105,6 +105,7 @@ def receive(
     *,
     is_reply: bool,
     to_menu: bool,
+    unquoted: bool = True,
     settings: Settings | None = None,
     upload: Upload | None = None,
 ) -> None:
@@ -141,6 +142,10 @@ def receive(
             (job, upload.kind, upload.file_id, upload.name, upload.size, upload.album),
         )
     if item.actor == "owner":
+        if unquoted and not upload and (not is_reply or item.reply_to):
+            from .consent import capture
+
+            capture(db, job, item)
         return
     from .google_api import DISCONNECT
 

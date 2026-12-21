@@ -114,7 +114,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                 tools: tuple[type[Tool], ...] = (
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
-                    *office.READ_TOOLS,
+                    *office.owner_tools(),
                     AttachFile,
                     OpenMedia,
                     RememberVoice,

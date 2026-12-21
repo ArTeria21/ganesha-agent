@@ -267,6 +267,11 @@ def history(
                     body = f"Документ {file.name!r} · {file.size} Б · SHA-256 {file.digest}"
                 messages.append(ModelResponse([TextPart(f"{quote}\n{body}")], finish_reason="stop"))
         text = prompt.text
+        if item["id"] == job and prompt.actor == "owner":
+            from .consent import guidance
+
+            if approved := guidance(db, job):
+                text += "\n\n" + approved
         if prompt.reply_media:
             text = f"В ответ на вложение №{prompt.reply_media}\n{text}"
         extra = media.get(item["id"]) if media else None

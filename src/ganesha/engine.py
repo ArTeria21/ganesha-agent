@@ -32,7 +32,7 @@ from .tools import (
     folded,
 )
 from .turns import arguments, decode
-from .work import UNCERTAIN, active, claim, finish, settle
+from .work import CONFIRMED, UNCERTAIN, active, claim, finish, settle
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -56,7 +56,7 @@ def following_actions(
     keys = []
     for call in calls:
         tool = tools.get(call.tool_name)
-        if tool and tool.effect == "write":
+        if tool and tool.effect == "write" and tool.name not in CONFIRMED:
             try:
                 keys.append(tool.model_validate(arguments(call)).action_key(settings))
             except (ValueError, OSError, RuntimeError):
@@ -157,6 +157,13 @@ def complete(
     result: str,
     source: FileSource | None = None,
 ) -> None:
+    if (
+        state != "done"
+        and db.execute(
+            "SELECT 1 FROM actions WHERE turn=? AND ordinal=? AND state='started'", (turn, index)
+        ).fetchone()
+    ):
+        state, result = "unknown", UNCERTAIN
     requested, target = (source.requested, source.target) if source else (None, None)
     if requested and target is None:
         # При недоступном workspace не следуем через подменённый каталог.
@@ -235,7 +242,7 @@ async def invoke(
         else:
             action = (
                 await asyncio.to_thread(tool.action_key, ctx.settings)
-                if effect == "write"
+                if effect == "write" and tool.name not in CONFIRMED
                 else None
             )
             following = (
@@ -276,7 +283,7 @@ async def invoke(
             except ToolFailure as exc:
                 result = str(exc)
             except Exception as exc:  # noqa: BLE001 — граница исполнения стороннего инструмента
-                if effect == "write":
+                if action:
                     state, result = "unknown", UNCERTAIN
                 else:
                     result = f"Ошибка чтения ({type(exc).__name__})"
@@ -347,6 +354,16 @@ class Engine:
             from .office import GUIDE
 
             instructions = (instructions + "\n\n" + GUIDE).strip()
+        if "apply_mail" in tools or "apply_event" in tools:
+            from .office import APPROVAL_GUIDE
+
+            instructions += "\n\n" + APPROVAL_GUIDE
+            decision = await self.store.rows("SELECT kind FROM decisions WHERE job=?", job)
+            kind = decision[0][0] if decision else None
+            if kind not in ("send", "draft"):
+                tools.pop("apply_mail", None)
+            if kind not in ("event", "create", "delete", "accept", "decline", "move", "edit"):
+                tools.pop("apply_event", None)
         now = datetime.now(ZoneInfo(self.settings.timezone))
         worker = asyncio.current_task()
         while (

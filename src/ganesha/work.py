@@ -2,6 +2,7 @@
 
 import sqlite3
 
+CONFIRMED = ("apply_mail", "apply_event")
 UNCERTAIN = "Результат действия неизвестен. Сверьте его перед повтором."
 
 
@@ -40,11 +41,25 @@ def settle(db: sqlite3.Connection, job: int) -> None:
 
 
 def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = None) -> None:
+    # Сам вызов может лишь читать данные. Ниже учитываем фактический старт записи.
+    db.execute(
+        """UPDATE calls SET state='cancelled',result='Вызов отменён' WHERE state='started'
+           AND name IN (?,?) AND turn IN (SELECT id FROM turns WHERE job=?)""",
+        (*CONFIRMED, job),
+    )
     db.execute(
         """UPDATE calls SET
            result=CASE WHEN state='started' AND effect='write' THEN ? ELSE 'Вызов отменён' END,
            state=CASE WHEN state='started' AND effect='write' THEN 'unknown' ELSE 'cancelled' END
            WHERE turn IN (SELECT id FROM turns WHERE job=?) AND result IS NULL""",
+        (UNCERTAIN, job),
+    )
+    # При истёкшем решении или утрате доступа после рестарта начатая
+    # сетевая операция по-прежнему требует сверки.
+    db.execute(
+        """UPDATE calls SET state='unknown',result=?
+              WHERE (turn,ordinal) IN (SELECT turn,ordinal FROM actions WHERE job=? AND state='started')
+                AND resolution IS NULL""",
         (UNCERTAIN, job),
     )
     unknown = db.execute(
@@ -55,6 +70,10 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
     if unknown:
         state = "uncertain"
         answer = f"Задание {job}, инструмент {unknown['name']}. {UNCERTAIN} Подробности в ganesha inspect {job}."
+    if answer and db.execute("SELECT 1 FROM decisions WHERE job=?", (job,)).fetchone():
+        from .consent import with_receipts
+
+        answer = with_receipts(db, job, answer, state)
     row = db.execute(
         """UPDATE inbox SET status=?,answer=? WHERE id=? RETURNING route,actor""",
         (state, answer, job),
@@ -120,6 +139,15 @@ def recover(db: sqlite3.Connection) -> None:
     db.execute("UPDATE context_views SET state='unknown' WHERE state='sending'")
     db.execute("UPDATE costs SET state='unknown',error='Запрос прерван' WHERE state='reserved'")
     db.execute("UPDATE web SET state='unknown',error='Запрос прерван' WHERE state='started'")
+    # Подтверждённое действие возобновляется по журналу отдельных попыток.
+    # До первой записи в журнале сетевых изменений быть не могло.
+    db.execute(
+        """UPDATE calls SET state='pending' WHERE state='started'
+                  AND name IN (?,?) AND turn IN (
+                    SELECT t.id FROM turns t JOIN inbox i ON t.job=i.id
+                    JOIN decisions d ON d.job=i.id WHERE i.status='running' AND i.stop IS NULL)""",
+        CONFIRMED,
+    )
     # Повтор правки по номеру не создаёт нового сообщения.
     db.execute("""UPDATE outbox SET state='pending' WHERE state='sending'
                   AND message_id IS NOT NULL AND kind IN ('progress','summary')""")

@@ -89,7 +89,12 @@ def connected(settings: Settings, choices: Choices) -> list[str]:
 
 
 async def connect(
-    action: int, settings: Settings, source: Path | None = None, *, confirmed: str
+    action: int,
+    settings: Settings,
+    source: Path | None = None,
+    *,
+    confirmed: str,
+    extra: set[str] | None = None,
 ) -> str:
     """Общий замок с работающей службой, без запуска обработчика сообщений."""
     settings.prepare(create=False)
@@ -107,8 +112,10 @@ async def connect(
         if action == 2:
             from .google_auth import desktop_login
 
-            account = await desktop_login(settings.home, source, lambda url: print(url, flush=True))
-            return f"Подключено для чтения · {account.access()} · {account.email}"
+            account = await desktop_login(
+                settings.home, source, lambda url: print(url, flush=True), extra=extra
+            )
+            return f"Подключено · {account.access()} · {account.email}"
         from .direct import Router, probe
         from .routing import selected
 
@@ -381,7 +388,7 @@ class Wizard:
             [
                 "Войти в Codex по подписке",
                 "Привязать Telegram",
-                "Войти в Google · чтение",
+                "Войти в Google · выбрать права",
                 "Проба беседы · " + payment(route),
             ],
             *connected(current, self.choices),
@@ -390,6 +397,32 @@ class Wizard:
         if n is None:
             return
         source = None
+        extra: set[str] = set()
+        rights = "только чтение"
+        if n == 2:
+            from . import google_auth as google
+
+            profile = self.screen.menu(
+                "Права Google для этого входа",
+                ["Только чтение", "Отправка писем", "Черновики и отправка писем"],
+                "Во всех случаях подключается чтение почты и календаря.",
+                "Если уже были выданы дополнительные права, выберите их повторно.",
+            )
+            if profile is None:
+                return
+            if profile:
+                extra.add(google.SEND if profile == 1 else google.COMPOSE)
+            events = self.screen.menu(
+                "Календарь Google", ["Только чтение", "Чтение и изменение событий"]
+            )
+            if events is None:
+                return
+            if events:
+                extra.add(google.EDIT)
+            if extra:
+                rights = ", ".join(
+                    label for scope, label in google.RIGHTS.items() if scope in extra
+                )
         if n == 2 and not (current.home / "google" / "client.json").exists():
             path = self.screen.field(
                 "Приложение Google Desktop",
@@ -402,14 +435,14 @@ class Wizard:
         prompt = [
             "Вход по коду устройства заменит прежний профиль Ganesha. Настройки Codex CLI сохранятся.",
             "Для привязки будут получены обновления отдельного бота. Понадобится код из терминала.",
-            "Вход запишет клиент и профиль Google для чтения Gmail и календаря. Для ссылки на VPS нужен SSH-туннель до указанного порта на 127.0.0.1.",
+            f"Google · чтение Gmail и календаря. Выбор · {rights}. Любое действие требует согласия в чате. На VPS нужен SSH-туннель до порта на 127.0.0.1.",
             f"{route} · {payment(route)}. Два запроса с искусственным словом, без личных данных. Требуется GANESHA_LIVE_TESTS и для API лимит с тарифом.",
         ][n]
         if not self.screen.confirm("Подтверждение подключения", prompt, action="Начать"):
             return
         try:
             print("  Подключение…", flush=True)
-            result = asyncio.run(connect(n, current, source, confirmed=route))
+            result = asyncio.run(connect(n, current, source, confirmed=route, extra=extra))
         except Unavailable as issue:
             result = str(issue)
         except Exception as exc:  # noqa: BLE001 — SDK может включить токен и URL в текст

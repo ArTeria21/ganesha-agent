@@ -68,13 +68,14 @@ def link(db: sqlite3.Connection, job: int) -> str | None:
 
 
 class Connect(TransactionTool):
-    """Дать владельцу в Telegram ссылку для чтения Gmail или календаря. Для перевхода укажи email."""
+    """Дать ссылку Google. По умолчанию чтение. По явной просьбе добавь send, drafts (включает отправку) или events для изменения событий. Для перевхода укажи email."""
 
     name = "connect_google"
     # Ссылка живёт только до отмены задания. Её нельзя перенести в новое.
     effect: ClassVar[Literal["read", "write"]] = "read"
     service: Literal["gmail", "calendar", "both"]
     email: str = ""
+    access: Literal["read", "send", "drafts", "events"] = "read"
 
     def apply(self, db: sqlite3.Connection, ctx: Context) -> str:
         if ctx.message.actor != "owner":
@@ -100,6 +101,14 @@ class Connect(TransactionTool):
             scopes.add(auth.GMAIL)
         if self.service != "gmail":
             scopes.update({auth.CALENDARS, auth.EVENTS})
+        if self.access in ("send", "drafts"):
+            if auth.GMAIL not in scopes:
+                raise ToolFailure("Запрошено почтовое разрешение без Gmail.")
+            scopes.add(auth.SEND if self.access == "send" else auth.COMPOSE)
+        if self.access == "events":
+            if auth.EVENTS not in scopes:
+                raise ToolFailure("Запрошено изменение событий без календаря.")
+            scopes.add(auth.EDIT)
         try:
             known = auth.accounts(ctx.settings.home)
         except (OSError, ValueError):
@@ -107,6 +116,8 @@ class Connect(TransactionTool):
         for account in known.values():
             if account.email.casefold() == email:
                 scopes.update(account.scope)
+        if auth.COMPOSE in scopes:
+            scopes.discard(auth.SEND)
         if db.execute("SELECT 1 FROM outbox WHERE job=? AND kind='google'", (ctx.job,)).fetchone():
             raise ToolFailure("Для следующего подключения дождись отдельного запроса владельца.")
         flow, url, state = auth.authorize(config, redirect, scopes)
@@ -120,6 +131,7 @@ class Connect(TransactionTool):
             granted.append("чтение Gmail")
         if auth.EVENTS in scopes:
             granted.append("чтение календарей и событий")
+        granted.extend(label for scope, label in auth.RIGHTS.items() if scope in scopes)
         body = (
             f"Вход Google · {email or 'выберите новый аккаунт'}\n"
             f"Разрешения · проверка адреса, {', '.join(granted)}. "
@@ -251,7 +263,12 @@ async def web_login(settings: Settings, store: Database) -> AsyncIterator[None]:
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", settings.google_port).start()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", settings.google_port).start()
+        except OSError:
+            raise GoogleConfigError(
+                f"Не удалось открыть порт Google {settings.google_port}. Проверьте GANESHA_GOOGLE_PORT."
+            ) from None
         yield
     finally:
         await runner.cleanup()

@@ -23,6 +23,7 @@ from aiogram.types import (
 )
 
 from .artifacts import AttachFile, document_info
+from .consent import BUTTONS, button
 from .db import Database
 from .formatting import formatted, markup
 from .progress import EDIT_INTERVAL, Card, take_card
@@ -38,6 +39,7 @@ class Outgoing:
     kind: str
     formatting: str | None = None
     login: str | None = field(default=None, repr=False)
+    decision: str | None = None
 
 
 def mark(
@@ -64,6 +66,7 @@ def mark(
         message_id = file_id = None
     changed = db.execute(
         """UPDATE outbox SET state=?,error=?,message_id=coalesce(?,message_id),retry_at=?,file_id=?,
+                  delivered=?,
                   kind=CASE WHEN ? THEN 'plain' ELSE kind END
                   WHERE job=? AND part=? AND (state='sending' OR (state='pending' AND ?='failed'))""",
         (
@@ -72,6 +75,7 @@ def mark(
             message_id,
             time.time() + retry if retry else 0,
             file_id,
+            time.time() if state == "sent" else None,
             plain,
             job,
             part,
@@ -104,7 +108,11 @@ def prepare_parts(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, str | 
     """Сохранить порядок и исходный текст каждой части перед первой передачей."""
     job = row["job"]
     try:
-        parts = [(row["kind"], value, data) for value, data in formatted(row["body"])]
+        # Сводка сверяется дословно. Разметка в названии или описании — часть события.
+        parts = [
+            (row["kind"], value, data)
+            for value, data in formatted(row["body"], plain=button(row["body"]) == "event")
+        ]
     except ValueError:
         parts = [
             ("text", "Длинный фрагмент не помещается в сообщение. Полный ответ в файле.", None),
@@ -177,7 +185,14 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
             return 0
     if row["actor"] != "owner" or row["status"] != "done":
         kind = "plain"
-    return Outgoing(job, part, body, topic, kind, style)
+    decision = None
+    if (
+        row["actor"] == "owner"
+        and row["status"] == "done"
+        and not db.execute("SELECT 1 FROM outbox WHERE job=? AND part>?", (job, part)).fetchone()
+    ):
+        decision = button(markup.validate_json(style)[0] if style and kind == "text" else body)
+    return Outgoing(job, part, body, topic, kind, style, decision=decision)
 
 
 async def show_card(bot: Bot, store: Database, address: Address, route: str, card: Card) -> int:
@@ -287,6 +302,14 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
             body = outgoing.text
             if outgoing.kind == "text" and outgoing.formatting:
                 body, entities = markup.validate_json(outgoing.formatting)
+            key = None
+            if outgoing.login:
+                key = InlineKeyboardButton(text="Войти в Google", url=outgoing.login)
+            elif outgoing.decision:
+                key = InlineKeyboardButton(
+                    text=BUTTONS[outgoing.decision][1],
+                    callback_data=f"confirm:{outgoing.job}:{outgoing.decision}",
+                )
             result = await bot.send_message(
                 chat_id=address.owner,
                 message_thread_id=outgoing.topic,
@@ -294,13 +317,7 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
                 entities=entities or None,
                 parse_mode=None,
                 disable_web_page_preview=True,
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text="Войти в Google", url=outgoing.login)]
-                    ]
-                )
-                if outgoing.login
-                else None,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[key]]) if key else None,
             )
         if (
             result.chat.id != address.owner

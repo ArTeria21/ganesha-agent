@@ -73,7 +73,14 @@ async def accept(
         raise ValueError("Некорректный источник или позиция")
 
     def save(db: sqlite3.Connection) -> list[int]:
-        ids = [insert(db, source, item)[0] for item in packet]
+        ids = []
+        for item in packet:
+            job, fresh = insert(db, source, item)
+            if fresh and source == "terminal" and item.route == "local":
+                from .consent import capture
+
+                capture(db, job, item)
+            ids.append(job)
         if offset is not None:
             db.execute(
                 """INSERT INTO offsets VALUES (?,?) ON CONFLICT(source)

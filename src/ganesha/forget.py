@@ -55,6 +55,8 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
         join(f"event:{task}", f"event:{job}")
         join(f"media:{job}", f"event:{job}")
         join(f"artifacts:{job}", f"event:{job}")
+    for job, shown in db.execute("SELECT job,shown FROM decisions"):
+        graph[f"event:{shown}"].add(f"event:{job}")
     for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
         join(f"source:{source}", f"event:{job}")
     for rev, prior, job, refs in db.execute(
@@ -234,6 +236,7 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
                     answer=NULL,status='forgotten' WHERE id=?""",
             (job,),
         )
+        db.execute("UPDATE actions SET receipt=NULL WHERE job=?", (job,))
         db.execute(
             """UPDATE calls SET result='',target=NULL,requested=NULL
                       WHERE turn IN (SELECT id FROM turns WHERE job=?)""",

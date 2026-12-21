@@ -123,9 +123,9 @@ def render(
     return "".join(segments), entities
 
 
-def formatted(text: str) -> Iterator[tuple[str, str | None]]:
+def formatted(text: str, *, plain: bool = False) -> Iterator[tuple[str, str | None]]:
     """Распознать разметку один раз в контексте всего ответа, сохранить исходник и вид."""
-    spans = list(matches(text))
+    spans = [] if plain else list(matches(text))
     base = index = 0
     for part in split_text(text, spans=spans):
         end = base + len(part)

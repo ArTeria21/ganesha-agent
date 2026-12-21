@@ -128,9 +128,11 @@ def client(tmp_path: Path) -> Path:
     return source
 
 
+@pytest.mark.parametrize("extra", [set(), {google.SEND}, {google.COMPOSE, google.EDIT}])
 async def test_google_desktop(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: set[str]
 ) -> None:
+    scopes = google.READ | extra
     hits = []
     challenge = ""
 
@@ -154,7 +156,7 @@ async def test_google_desktop(
                 "refresh_token": "refresh-only",
                 "token_type": "Bearer",
                 "expires_in": 3600,
-                "scope": " ".join(sorted(google.READ)),
+                "scope": " ".join(sorted(scopes)),
             }
         else:
             assert request.url == google.IDENTITY
@@ -168,7 +170,7 @@ async def test_google_desktop(
     result: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
         login = tasks.create_task(
-            google.desktop_login(settings.home, client(tmp_path), result.set_result)
+            google.desktop_login(settings.home, client(tmp_path), result.set_result, extra=extra)
         )
         start = await result
         assert start.startswith("http://127.0.0.1:")
@@ -183,7 +185,7 @@ async def test_google_desktop(
                 info = parse_qs(urlsplit(url).query)
                 assert info["code_challenge_method"] == ["S256"] and "code_verifier" not in info
                 challenge = info["code_challenge"][0]
-                assert set(info["scope"][0].split()) == google.READ
+                assert set(info["scope"][0].split()) == scopes
                 callback = info["redirect_uri"][0]
             async with session.get(
                 callback, params={"state": "other", "code": "unexpected"}
@@ -197,7 +199,11 @@ async def test_google_desktop(
     assert hits == [google.TOKEN, google.IDENTITY]
     account = login.result()
     assert "sensitive" not in repr(account) and "refresh-only" not in repr(account)
-    assert account.access() == "Gmail и Календарь"
+    assert set(account.scope) == scopes
+    if not extra:
+        assert account.access() == "Gmail и Календарь"
+    for scope in extra:
+        assert google.RIGHTS[scope] in account.access()
     saved = google.accounts(settings.home)
     assert list(saved.values()) == [account]
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in (settings.home / "google").iterdir())

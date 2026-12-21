@@ -24,6 +24,7 @@ from aiogram.exceptions import (
 from aiogram.types import Message, Update
 
 from .config import Settings
+from .consent import click
 from .costs import Unavailable
 from .db import Database
 from .inbox import Input
@@ -92,6 +93,7 @@ class Text:
     upload: Upload | None = None
     owner_reply: int | None = None
     sent_at: int | None = None
+    unquoted: bool = True
 
 
 def attachment(message: Message) -> Upload | None:
@@ -185,6 +187,10 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         previous,
         upload=upload,
         sent_at=int(message.date.timestamp()),
+        unquoted=not any(
+            e.type in ("blockquote", "expandable_blockquote", "code", "pre")
+            for e in message.entities or ()
+        ),
         owner_reply=reply.message_id
         if reply and personal(reply) and reply.chat.id == message.chat.id
         else None,
@@ -215,6 +221,16 @@ def save_packet(
     for event in events:
         if event.query:
             if address and address.owner == event.owner:
+                if click(
+                    db,
+                    source,
+                    address.route(event.topic),
+                    event.update,
+                    event.query,
+                    event.message,
+                    event.text,
+                ):
+                    continue
                 save_click(
                     db,
                     source,
@@ -280,6 +296,7 @@ def save_packet(
             zone,
             settings=settings,
             upload=event.upload,
+            unquoted=event.unquoted,
             is_reply=event.reply is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
         )
@@ -358,7 +375,7 @@ async def answer_click(
     bot: Bot, store: Database, address: Address, query: str, position: int
 ) -> None:
     rows = await store.rows(
-        "SELECT answer FROM inbox WHERE source=? AND external_id=? AND json_extract(payload,'$.update_id')=?",
+        "SELECT CASE actor WHEN 'owner' THEN 'Выбор принят.' ELSE answer END FROM inbox WHERE source=? AND external_id=? AND json_extract(payload,'$.update_id')=?",
         address.source,
         f"callback:{query}",
         position,

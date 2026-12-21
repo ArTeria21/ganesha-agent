@@ -69,7 +69,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution,target,requested,reused FROM calls LIMIT 0"
         )
         db.execute(
-            "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup FROM outbox LIMIT 0"
+            "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup,delivered FROM outbox LIMIT 0"
         )
         db.execute("SELECT singleton,bot,owner,paired_message,received FROM telegram LIMIT 0")
         db.execute("SELECT route,session,generation,menu,choices FROM routes LIMIT 0")
@@ -94,6 +94,10 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             "SELECT id,job,model,preferred,mode,reason,metrics,forms,groups_json,tools,state,created,reply,input_tokens,output_tokens FROM context_views LIMIT 0"
         )
         db.execute("SELECT source,reply,digest FROM continuations LIMIT 0")
+        db.execute("SELECT job,shown,kind,choice,amount,digest,expires FROM decisions LIMIT 0")
+        db.execute(
+            "SELECT job,position,turn,ordinal,fingerprint,marker,state,receipt FROM actions LIMIT 0"
+        )
         with db:
             check_fts(db)
             if version < 8:
