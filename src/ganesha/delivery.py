@@ -20,6 +20,7 @@ from aiogram.types import BufferedInputFile, MessageEntity
 from .artifacts import AttachFile, document_info
 from .db import Database
 from .formatting import formatted, markup
+from .progress import EDIT_INTERVAL, Card, take_card
 from .telegram import Address
 
 
@@ -48,14 +49,15 @@ def mark(
     if (
         message_id
         and db.execute(
-            "SELECT 1 FROM outbox WHERE route=(SELECT route FROM inbox WHERE id=?) AND message_id=?",
-            (job, message_id),
+            """SELECT 1 FROM outbox WHERE route=(SELECT route FROM inbox WHERE id=?) AND message_id=?
+               AND (job!=? OR part!=?)""",
+            (job, message_id, job, part),
         ).fetchone()
     ):
         state, error = "unknown", "Номер сообщения уже использован"
         message_id = file_id = None
     changed = db.execute(
-        """UPDATE outbox SET state=?,error=?,message_id=?,retry_at=?,file_id=?,
+        """UPDATE outbox SET state=?,error=?,message_id=coalesce(?,message_id),retry_at=?,file_id=?,
                   kind=CASE WHEN ? THEN 'plain' ELSE kind END
                   WHERE job=? AND part=? AND (state='sending' OR (state='pending' AND ?='failed'))""",
         (
@@ -115,15 +117,17 @@ def prepare_parts(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, str | 
     return body, style
 
 
-def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | int | None:
+def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Card | int | None:
     topic = address.topic(route)
     row = db.execute(
         """SELECT o.*,i.actor,i.status,i.generation,r.generation AS current,r.menu FROM outbox o JOIN inbox i ON i.id=o.job
            JOIN routes r ON r.route=o.route
-           WHERE o.route=? AND o.state IN ('pending','sending') ORDER BY o.job,o.part LIMIT 1""",
+           WHERE o.route=? AND o.state IN ('pending','sending') AND o.kind NOT IN ('progress','summary') ORDER BY o.job,o.part LIMIT 1""",
         (route,),
     ).fetchone()
-    if not row or row["state"] == "sending":
+    if not row:
+        return take_card(db, route)
+    if row["state"] == "sending":
         return None
     job, part, body = row["job"], row["part"], row["body"]
     if (
@@ -157,8 +161,62 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | int
     return Outgoing(job, part, body, topic, kind, style)
 
 
+async def show_card(bot: Bot, store: Database, address: Address, route: str, card: Card) -> int:
+    topic = address.topic(route)
+    message_id, error = None, None
+    state, delay = "sent", EDIT_INTERVAL
+    try:
+        if card.message_id:
+            result = await bot.edit_message_text(
+                chat_id=address.owner,
+                message_id=card.message_id,
+                text=card.text,
+                reply_markup=card.button(),
+                parse_mode=None,
+                request_timeout=5,
+            )
+        else:
+            result = await bot.send_message(
+                chat_id=address.owner,
+                message_thread_id=topic,
+                text=card.text,
+                disable_notification=True,
+                reply_markup=card.button(),
+                parse_mode=None,
+                request_timeout=5,
+            )
+        if (
+            isinstance(result, bool)
+            or result.chat.id != address.owner
+            or result.chat.type != "private"
+            or result.message_thread_id != topic
+            or result.message_id <= 0
+            or card.message_id
+            and card.message_id != result.message_id
+        ):
+            state, error = "unknown", "Нет подтверждения карточки"
+        else:
+            message_id = str(result.message_id)
+    except TelegramRetryAfter as limited:
+        state, delay = "pending", max(1, limited.retry_after)
+    except TelegramBadRequest as exc:
+        if not card.message_id or "message is not modified" not in exc.message.lower():
+            state, error = "failed", type(exc).__name__
+    except (TelegramForbiddenError, TelegramNotFound, TelegramUnauthorizedError) as exc:
+        state, error = "failed", type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 — правку по известному ID можно повторить
+        state, error = ("pending" if card.message_id else "unknown"), type(exc).__name__
+        delay = 5
+    await store.run(
+        lambda db: mark(db, card.job, 0, state, error, message_id=message_id, retry=delay)
+    )
+    return 0
+
+
 async def deliver(bot: Bot, store: Database, address: Address, route: str) -> int | None:
     outgoing = await store.run(lambda db: take(db, address, route))
+    if isinstance(outgoing, Card):
+        return await show_card(bot, store, address, route, outgoing)
     if not isinstance(outgoing, Outgoing):
         return outgoing
     state = "sent"

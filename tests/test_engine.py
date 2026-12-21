@@ -349,10 +349,10 @@ async def test_cli_old_error_does_not_swallow_new_input(
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def connected(config: Settings) -> AsyncIterator[Direct]:
+    async def connected(config: Settings, storage: Database) -> AsyncIterator[Direct]:
         yield Script(final()).direct
 
-    monkeypatch.setattr("ganesha.direct.connect", connected)
+    monkeypatch.setattr("ganesha.direct.Router", connected)
     job = await enqueue(store)
     await store.run(lambda c: finish(c, job, "failed", "Ошибка"))
     await local_chat(store, settings, "дальше")
@@ -744,7 +744,7 @@ async def test_failed_database_operation_not_connection_error(
 ) -> None:
     import sqlite3
 
-    def fail(*args: object) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
         raise sqlite3.OperationalError("disk is full")
 
     monkeypatch.setattr("ganesha.engine.history", fail)

@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import sqlite3
+from decimal import Decimal
 from importlib.metadata import version
 from uuid import uuid4
 
@@ -60,7 +61,7 @@ async def show_local(store: Database) -> bool:
 
 
 async def local_chat(store: Database, settings: Settings, text: str | None) -> None:
-    from .direct import connect
+    from .direct import Router
     from .engine import Engine
 
     if text is not None and not text.strip():
@@ -74,7 +75,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
         "SELECT id FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
     )
     if jobs:
-        async with connect(settings) as model:
+        async with Router(settings, store) as model:
             engine = Engine(settings, store, model)
             for row in jobs:
                 await engine.run(row["id"])
@@ -136,6 +137,25 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 print(
                     f"{part['part'] + 1}. {label} · {part['state']} · {part['message_id'] or part['error'] or '—'}"
                 )
+        elif command == "model":
+            from .catalog import refresh_all
+            from .routing import model_menu
+
+            if args.words == ["refresh"]:
+                for result in await refresh_all(store, settings):
+                    print(result)
+            else:
+                print(await store.run(lambda db: model_menu(db, settings, " ".join(args.words))))
+        elif command == "probe":
+            from .direct import Router, probe
+
+            async with Router(settings, store) as router:
+                print(await probe(router, args.route))
+        elif command == "resolve-cost":
+            from .costs import reconcile
+
+            await store.run(lambda db: reconcile(db, args.number, args.amount))
+            print("Стоимость сверена.")
         elif command == "login":
             from .direct import login
 
@@ -152,6 +172,11 @@ def main() -> None:
     for command in ("init", "status", "login", "continue", "pair", "serve"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
+    commands.add_parser("model").add_argument("words", nargs="*")
+    commands.add_parser("probe").add_argument("route")
+    cost = commands.add_parser("resolve-cost")
+    cost.add_argument("number", type=int)
+    cost.add_argument("amount", type=Decimal)
     commands.add_parser("inspect").add_argument("job", type=int)
     retry = commands.add_parser("retry-delivery")
     retry.add_argument("job", type=int)

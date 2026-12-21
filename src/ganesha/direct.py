@@ -1,13 +1,17 @@
 """Адаптер одного запроса. Инструменты выполняет хост."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import httpx2
+from openai import AsyncOpenAI
 from pydantic import TypeAdapter
 from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.providers.openai_codex import (
@@ -15,11 +19,15 @@ from pydantic_ai.providers.openai_codex import (
     OpenAICodexDeviceOAuthFlow,
     OpenAICodexProvider,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
-from .codex_stream import CodexModel
+from .codex_stream import AmbiguousStream, CodexModel
 from .config import Settings
+from .costs import Unavailable, account, reserve, settle_cost
+from .db import Database
 from .files import atomic_write, checksum
+from .routing import available, selected
 
 credentials = TypeAdapter(OpenAICodexCredentials)
 
@@ -66,13 +74,35 @@ class Direct:
     name: str
     model: Model
     stream: bool = False
+    max_tokens: int | None = None
 
     async def request(
         self, messages: list[ModelMessage], tools: list[ToolDefinition]
     ) -> ModelResponse:
         params = ModelRequestParameters(function_tools=tools)
         if not self.stream:
-            return await model_request(self.model, messages, model_request_parameters=params)
+            options = ModelSettings(max_tokens=self.max_tokens) if self.max_tokens else None
+            response = await model_request(
+                self.model, messages, model_settings=options, model_request_parameters=params
+            )
+            if self.name.startswith("openrouter:"):
+                native = (response.provider_details or {}).get("finish_reason")
+                reason = str(native).lower() if native else ""
+                if reason in {"max_tokens", "max_output_tokens", "length"}:
+                    response.finish_reason = "length"
+                elif reason and reason not in {
+                    "stop",
+                    "end_turn",
+                    "tool_calls",
+                    "tool_use",
+                    "function_call",
+                    "stop_sequence",
+                    "completed",
+                    "eos",
+                    "eos_token",
+                }:
+                    response.finish_reason = "error"
+            return response
         async with model_request_stream(
             self.model, messages, model_request_parameters=params
         ) as stream:
@@ -81,16 +111,230 @@ class Direct:
             return stream.get()
 
 
-@asynccontextmanager
-async def connect(settings: Settings) -> AsyncIterator[Direct]:
-    provider, _, name = settings.model.partition(":")
-    if provider != "openai-codex" or not name:
-        raise ValueError("Недоступный маршрут модели")
-    profile = CodexProfile(settings.home / "codex.json")
-    try:
-        await profile.load()
-    except FileNotFoundError as e:
-        raise RuntimeError("Выполните ganesha login для отдельного профиля Codex") from e
-    codex = OpenAICodexProvider(credential_source=profile)
-    async with codex.client:
-        yield Direct(settings.model, CodexModel(name, provider=codex), stream=True)
+def isolate(client: AsyncOpenAI) -> AsyncOpenAI:
+    # SDK подмешивает OPENAI_CUSTOM_HEADERS даже к чужому base_url.
+    # Меняем только новый клиент этого профиля, без изменений os.environ.
+    client._custom_headers = {}
+    client.organization = client.project = None
+    client.max_retries = 0
+    return client
+
+
+def paid_model(provider: str, name: str, key: str, client: httpx2.AsyncClient) -> Model:
+    """Ровно один запрос через выбранный API. Запрещены скрытые повторы и fallback."""
+    if provider == "google":
+        from google.genai.types import ContentUnionDict, GenerateContentConfigDict, HttpRetryOptions
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+
+        class SingleRequestGoogle(GoogleModel):
+            # В Google GenAI автоматическое продолжение тратит ещё один запрос.
+            async def _build_content_and_config(
+                self, *args: Any, **kwargs: Any
+            ) -> tuple[list[ContentUnionDict], GenerateContentConfigDict]:
+                contents, config = await super()._build_content_and_config(*args, **kwargs)
+                config["automatic_continuation"] = False
+                return contents, config
+
+        google = GoogleProvider(
+            api_key=key,
+            http_client=client,
+            retry_options=HttpRetryOptions(attempts=1),
+            base_url="https://generativelanguage.googleapis.com/",
+        )
+        return SingleRequestGoogle(name, provider=google)
+    if provider == "anthropic":
+        from anthropic import AsyncAnthropic
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        anthropic = AsyncAnthropic(
+            api_key=key, http_client=client, max_retries=0, base_url="https://api.anthropic.com"
+        )
+        anthropic._custom_headers = {}
+        return AnthropicModel(name, provider=AnthropicProvider(anthropic_client=anthropic))
+    if provider == "openrouter":
+        from pydantic_ai.models.openrouter import OpenRouterModel
+        from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+        router = AsyncOpenAI(
+            api_key=key, http_client=client, max_retries=0, base_url="https://openrouter.ai/api/v1"
+        )
+        return OpenRouterModel(name, provider=OpenRouterProvider(openai_client=isolate(router)))
+    if provider == "openai":
+        from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        api = AsyncOpenAI(
+            api_key=key, http_client=client, max_retries=0, base_url="https://api.openai.com/v1"
+        )
+        return OpenAIResponsesModel(
+            name,
+            provider=OpenAIProvider(openai_client=isolate(api)),
+            settings=OpenAIResponsesModelSettings(openai_store=False),
+        )
+    raise Unavailable("Неизвестный маршрут API.")
+
+
+def explain(exc: Exception) -> str:
+    code = getattr(exc, "status_code", None)
+    if code in (401, 403):
+        return "Доступ отклонён. Проверьте авторизацию профиля."
+    if code == 429:
+        return "Провайдер ограничил частоту или исчерпан лимит."
+    if code == 404:
+        return "Модель недоступна на этом маршруте."
+    if code in (400, 422):
+        return "Модель отклонила формат, инструменты или размер запроса."
+    if isinstance(exc, (TimeoutError, httpx2.RequestError, ModelConnectionError)):
+        return "Нет подтверждённого ответа модели. Проверьте соединение."
+    if isinstance(exc, AmbiguousStream):
+        return "Неполный или противоречивый поток Codex. Действия отклонены."
+    return f"Ошибка модели ({type(exc).__name__})."
+
+
+@dataclass(frozen=True)
+class Request:
+    name: str
+    direct: Direct
+    store: Database
+    settings: Settings
+    job: int | None
+    profile: str
+
+    async def request(
+        self, messages: list[ModelMessage], tools: list[ToolDefinition]
+    ) -> ModelResponse:
+        number = await self.store.run(
+            lambda db: reserve(db, self.settings, self.job, self.profile, self.name)
+        )
+        try:
+            response = await self.direct.request(messages, tools)
+        except asyncio.CancelledError:
+            await self.store.run(
+                lambda db: settle_cost(db, number, "unknown", None, error="Отмена")
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 — SDK может включить токен в сообщение
+            message = explain(exc)
+            denied = getattr(exc, "status_code", None) in (400, 401, 403, 404, 422, 429)
+            await self.store.run(
+                lambda db: settle_cost(
+                    db,
+                    number,
+                    "rejected" if denied else "unknown",
+                    0 if denied else None,
+                    error=message,
+                )
+            )
+            provider = self.name.partition(":")[0]
+            if provider != "openai-codex" and getattr(exc, "status_code", None) == 401:
+                await self.store.execute(
+                    """INSERT INTO catalogs(provider,denied,error) VALUES (?,1,?)
+                                          ON CONFLICT(provider) DO UPDATE SET denied=1,error=excluded.error""",
+                    provider,
+                    message,
+                )
+            raise Unavailable(message) from None
+        await self.store.run(lambda db: account(db, self.settings, number, self.name, response))
+        return response
+
+
+class Router(AsyncExitStack):
+    """Совместное обновление OAuth в одном процессе. Модель фиксируется на запрос."""
+
+    def __init__(self, settings: Settings, store: Database):
+        super().__init__()
+        self.settings = settings
+        self.store = store
+        self.lock = asyncio.Lock()
+        self.codex: OpenAICodexProvider | None = None
+        self.clients: dict[str, httpx2.AsyncClient] = {}
+        self.models: dict[str, Direct] = {}
+
+    async def select(
+        self, job: int | None, profile: str = "chat", route: str | None = None
+    ) -> Request:
+        route = route or await self.store.run(lambda db: selected(db, self.settings, profile))
+        if not route:
+            raise Unavailable("Модель фона выключена.")
+        provider, name = await self.store.run(lambda db: available(db, self.settings, route))
+        async with self.lock:
+            if route not in self.models:
+                self.models[route] = await self._open(provider, name, route)
+            return Request(route, self.models[route], self.store, self.settings, job, profile)
+
+    async def _open(self, provider: str, name: str, route: str) -> Direct:
+        if provider == "openai-codex":
+            if self.codex is None:
+                source = CodexProfile(self.settings.home / "codex.json")
+                try:
+                    await source.load()
+                except (ValueError, OSError) as exc:
+                    raise Unavailable(
+                        "Выполните ganesha login для отдельного профиля Codex."
+                    ) from exc
+                codex = OpenAICodexProvider(credential_source=source)
+                await self.enter_async_context(isolate(codex.client))
+                self.codex = codex
+            return Direct(route, CodexModel(name, provider=self.codex), stream=True)
+        if provider not in self.clients:
+            self.clients[provider] = await self.enter_async_context(
+                httpx2.AsyncClient(timeout=120, trust_env=False)
+            )
+        model = await asyncio.to_thread(
+            paid_model, provider, name, self.settings.api_key(provider), self.clients[provider]
+        )
+        return Direct(route, model, max_tokens=self.settings.max_tokens)
+
+
+async def probe(router: Router, route: str) -> str:
+    """Синтетический ход без истории, доступа к файлам и внешних действий."""
+    from secrets import token_hex
+
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+
+    from .turns import arguments, problem
+
+    if route not in {r.strip() for r in router.settings.live_tests.split(",")}:
+        raise Unavailable("Для этой пробы нет разрешения в GANESHA_LIVE_TESTS.")
+    model = await router.select(None, "live", route)
+    tools = [
+        ToolDefinition(
+            name="read_sample",
+            description="Получить короткое проверочное слово.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        )
+    ]
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            [
+                UserPromptPart(
+                    "Вызови read_sample без параметров один раз. В ответе напиши только полученное проверочное слово."
+                )
+            ]
+        )
+    ]
+    response = await model.request(messages, tools)
+    if problem(response) or len(response.tool_calls) != 1:
+        raise Unavailable("Проба не пройдена. Нужен один завершённый вызов.")
+    call = response.tool_calls[0]
+    if call.tool_name != "read_sample" or arguments(call):
+        raise Unavailable("Неподходящий вызов в пробе.")
+    word = token_hex(5)
+    messages.extend(
+        [response, ModelRequest([ToolReturnPart(call.tool_name, word, call.tool_call_id)])]
+    )
+    answer = await model.request(messages, tools)
+    if problem(answer) or answer.tool_calls or (answer.text or "").strip() != word:
+        raise Unavailable("Модель не вернула результат инструмента.")
+    await router.store.execute(
+        """INSERT INTO probes(model,operation) VALUES (?,'chat')
+        ON CONFLICT(model,operation) DO UPDATE SET checked=unixepoch()""",
+        route,
+    )
+    return f"{route} · вызов инструмента и ответ проверены"

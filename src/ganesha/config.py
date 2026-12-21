@@ -1,9 +1,20 @@
 import os
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Tariff(BaseModel):
+    """Проверенные верхние ставки в USD за миллион токенов для одного точного ID."""
+
+    model_config = ConfigDict(extra="forbid")
+    context: int = Field(gt=0)
+    input: Decimal = Field(gt=0)
+    output: Decimal = Field(gt=0)
+    request: Decimal = Field(default=Decimal(0), ge=0)
 
 
 class Settings(BaseSettings):
@@ -18,9 +29,33 @@ class Settings(BaseSettings):
     _workspace_id: os.stat_result | None = None
     home: Path = Path("~/.ganesha")
     model: str = "openai-codex:gpt-6.3-astra"
+    background_model: str | None = None
+    background_budget_usd: Decimal = Field(default=Decimal(0), ge=0)
+    live_tests: str = ""
+    live_budget_usd: Decimal = Field(default=Decimal(0), ge=0)
+    max_tokens: int = Field(default=8192, gt=0, le=1_000_000)
+    tariffs: dict[str, Tariff] = Field(default_factory=dict)
+    openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
+    openrouter_api_key: SecretStr | None = Field(
+        default=None, validation_alias="OPENROUTER_API_KEY"
+    )
+    anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
+    google_api_key: SecretStr | None = Field(default=None, validation_alias="GOOGLE_API_KEY")
+    codex_cli: str = "codex"
     timezone: str = "Europe/Vienna"
     telegram_bot_token: SecretStr | None = None
     telegram_owner_id: int | None = Field(default=None, gt=0)
+
+    def api_key(self, provider: str) -> str:
+        key = {
+            "openai": self.openai_api_key,
+            "anthropic": self.anthropic_api_key,
+            "openrouter": self.openrouter_api_key,
+            "google": self.google_api_key,
+        }.get(provider)
+        if not key:
+            raise ValueError(f"Нет отдельного ключа для {provider}")
+        return key.get_secret_value()
 
     @field_validator("home")
     @classmethod

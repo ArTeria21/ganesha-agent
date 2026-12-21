@@ -8,8 +8,9 @@ from pydantic import ValidationError
 from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart
 
 from .config import Settings
+from .costs import Unavailable
 from .db import Database
-from .direct import Direct
+from .direct import Direct, Router
 from .inbox import Input
 from .tools import (
     LOCAL_TOOLS,
@@ -85,7 +86,8 @@ def reuse(
     if (
         last["job"] == job
         and not db.execute(
-            "SELECT 1 FROM turns WHERE job=? AND id>=? AND id<? AND interrupted",
+            """SELECT 1 FROM turns WHERE job=?1 AND id>=?2 AND id<?3
+               AND (interrupted OR model!=(SELECT model FROM turns WHERE id=?3))""",
             (job, last["turn"], turn),
         ).fetchone()
     ):
@@ -129,6 +131,7 @@ def begin(
             )
             return False
         if prior := reuse(db, job, turn, action, following or []):
+            db.execute("UPDATE calls SET reused=1 WHERE turn=? AND ordinal=?", (turn, index))
             complete(db, job, turn, index, *prior)
             return False
     return bool(
@@ -240,7 +243,7 @@ async def invoke(
 class Engine:
     settings: Settings
     store: Database
-    model: Direct
+    model: Direct | Router
     tools: tuple[type[Tool], ...] = LOCAL_TOOLS
 
     async def run(self, job: int) -> None:
@@ -275,6 +278,9 @@ class Engine:
             raise  # Остановка службы. На старте recover разбирает фактическую стадию.
         except sqlite3.Error:
             raise
+        except Unavailable as issue:
+            reason = str(issue)
+            await self.store.run(lambda db: finish(db, job, "failed", reason))
         except Exception as exc:  # noqa: BLE001 — отказ провайдера завершает только эту работу
             text = f"Работа остановлена ({type(exc).__name__})."
             await self.store.run(lambda db: finish(db, job, "failed", text))
@@ -294,14 +300,15 @@ class Engine:
                 else:
                     await invoke(ctx, tools, *call)
                 continue
-            messages, consumed = await self.store.run(lambda db: history(db, job, self.model.name))
+            model = await self.model.select(job) if isinstance(self.model, Router) else self.model
+            messages, consumed = await self.store.run(partial(history, job=job, model=model.name))
             messages.insert(0, ModelRequest([SystemPromptPart(SYSTEM)]))
-            response = await self.model.request(messages, [t.definition() for t in tools.values()])
+            response = await model.request(messages, [t.definition() for t in tools.values()])
             await self.store.run(
                 partial(
                     record,
                     job=job,
-                    model=self.model.name,
+                    model=model.name,
                     response=response,
                     tools=tools,
                     consumed=consumed,

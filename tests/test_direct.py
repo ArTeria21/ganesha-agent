@@ -10,8 +10,9 @@ from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICod
 
 from ganesha import direct
 from ganesha.config import Settings
+from ganesha.costs import Unavailable
 from ganesha.db import Database
-from ganesha.direct import CodexProfile, connect
+from ganesha.direct import CodexProfile, Router
 from ganesha.engine import Engine
 from ganesha.inbox import Input, accept
 from ganesha.tools import ReadFile
@@ -87,12 +88,13 @@ def stream(request: httpx2.Request, *, compact: bool = False) -> httpx2.Response
 
 @pytest.mark.parametrize("compact", [False, True])
 async def test_codex_sse_and_profile(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, compact: bool
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch, compact: bool
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "unused")
     monkeypatch.setenv("CODEX_HOME", str(settings.home / "unrelated"))
     with pytest.raises(RuntimeError, match="ganesha login"):
-        async with connect(settings):
+        async with Router(settings, store) as router:
+            await router.select(None)
             pytest.fail()
 
     path = settings.home / "codex.json"
@@ -112,7 +114,8 @@ async def test_codex_sse_and_profile(
         return OpenAICodexProvider(credential_source=credential_source, http_client=client)
 
     monkeypatch.setattr(direct, "OpenAICodexProvider", provider)
-    async with connect(settings) as model:
+    async with Router(settings, store) as router:
+        model = await router.select(None)
         result = await model.request(
             [ModelRequest([UserPromptPart("Вопрос")])], [ReadFile.definition()]
         )
@@ -735,7 +738,7 @@ async def test_codex_validates_whole_stream(
     (job,) = await accept(
         store, "test", [Input(external_id="1", route="local", actor="owner", text="запиши")]
     )
-    async with connect(settings) as model:
+    async with Router(settings, store) as model:
         await Engine(settings, store, model).run(job)
 
     valid = defect in VALID
@@ -756,3 +759,33 @@ async def test_codex_validates_whole_stream(
     assert status == ("done" if valid else "failed")
     if valid:
         assert answer == "Ответ"
+
+
+async def test_no_implicit_codex_retry_or_headers(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Secret: other")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "other")
+    await CodexProfile(settings.home / "codex.json").save(
+        OpenAICodexCredentials(access_token="synthetic", refresh_token="refresh", account_id="test")
+    )
+    seen = []
+
+    def limited(r: httpx2.Request) -> httpx2.Response:
+        seen.append(r.headers)
+        return httpx2.Response(
+            429, headers={"retry-after-ms": "1"}, json={"error": {"message": "limit"}}
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(limited))
+
+    def provider(credential_source: CodexProfile) -> OpenAICodexProvider:
+        return OpenAICodexProvider(credential_source=credential_source, http_client=client)
+
+    monkeypatch.setattr(direct, "OpenAICodexProvider", provider)
+    async with Router(settings, store) as router:
+        model = await router.select(None)
+        with pytest.raises(Unavailable, match="частоту"):
+            await model.request([ModelRequest([UserPromptPart("Вопрос")])], [])
+    assert len(seen) == 1
+    assert "other" not in str(dict(seen[0])) and seen[0]["authorization"] == "Bearer synthetic"

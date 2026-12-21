@@ -93,5 +93,49 @@ ALTER TABLE calls ADD COLUMN requested TEXT;
 ALTER TABLE outbox ADD COLUMN file_id TEXT;
 ALTER TABLE outbox ADD COLUMN markup TEXT;
 """,
+    """
+ALTER TABLE calls ADD COLUMN reused INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX active_cards ON outbox(route,job)
+    WHERE kind='progress' AND state IN ('sent','pending') OR kind='summary' AND state='pending';
+CREATE TABLE preferences (
+    profile TEXT PRIMARY KEY,
+    model TEXT NOT NULL
+);
+CREATE TABLE catalogs (
+    provider TEXT PRIMARY KEY,
+    updated INTEGER,
+    error TEXT,
+    denied INTEGER NOT NULL DEFAULT 0,
+    requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE models (
+    provider TEXT NOT NULL REFERENCES catalogs,
+    model TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    details TEXT NOT NULL,
+    PRIMARY KEY(provider,model,operation)
+);
+CREATE TABLE probes (
+    model TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    checked INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(model,operation)
+);
+CREATE TABLE costs (
+    id INTEGER PRIMARY KEY,
+    job INTEGER REFERENCES inbox,
+    profile TEXT NOT NULL,
+    model TEXT NOT NULL,
+    started INTEGER NOT NULL DEFAULT (unixepoch()),
+    state TEXT NOT NULL DEFAULT 'reserved',
+    ceiling INTEGER,
+    amount INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    error TEXT
+);
+CREATE INDEX recent_costs ON costs(profile,started);
+CREATE INDEX tested_models ON costs(model,state,id);
+""",
 )
 VERSION = len(MIGRATIONS)

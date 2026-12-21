@@ -8,10 +8,11 @@ from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
 from .artifacts import AttachFile
+from .catalog import catalogs
 from .config import Settings
 from .db import Database
 from .delivery import sender
-from .direct import connect
+from .direct import Router
 from .engine import Engine
 from .telegram import Address, identify, poll
 from .tools import LOCAL_TOOLS
@@ -38,6 +39,8 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     await store.run(recover)
     started = set()
     async with asyncio.TaskGroup() as tasks:
+        if isinstance(engine.model, Router):
+            tasks.create_task(catalogs(store, engine.settings), name="catalogs")
         tasks.create_task(poll(bot, username, store, engine.settings), name="getUpdates")
         while True:
             event = store.changed
@@ -72,7 +75,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
 
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
-            async with connect(settings) as model:
+            async with Router(settings, store) as model:
                 engine = Engine(settings, store, model, (*LOCAL_TOOLS, AttachFile))
                 try:
                     await serve(engine, bot, address, username)

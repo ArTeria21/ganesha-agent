@@ -6,7 +6,9 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .config import Settings
 from .inbox import Input, insert
+from .routing import model_menu
 from .work import finish
 
 
@@ -100,6 +102,7 @@ def receive(
     *,
     is_reply: bool,
     to_menu: bool,
+    settings: Settings | None = None,
 ) -> None:
     route = item.route
     text = item.text.strip()
@@ -137,6 +140,8 @@ def receive(
         # Отказ 429 может вернуть уже начатую отправку в очередь после отмены.
         db.execute("UPDATE routes SET generation=? WHERE route=?", (job, route))
         answer = "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
+    elif settings and re.match(r"^/model(?:\s|$)", text):
+        answer = model_menu(db, settings, text[6:].strip())
     elif text == "/resume":
         answer = menu(db, source, route, job, zone)
     elif number:
@@ -149,7 +154,7 @@ def receive(
     elif not text:
         answer = "Не удалось прочитать сообщение. Пришлите текст."
     else:
-        answer = "Доступны /new, /resume и /stop."
+        answer = "Доступны /new, /resume, /model и /stop."
     finish(db, job, "done", answer)
     if text == "/resume":
         db.execute(

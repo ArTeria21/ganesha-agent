@@ -80,7 +80,7 @@ class Wire(AiohttpSession):
             }
             return cast(T, BotFullInfo.model_validate({**flags, **BOT, "has_topics_enabled": True}))
         if isinstance(method, GetUpdates):
-            assert method.allowed_updates == ["message"]
+            assert method.allowed_updates == ["message", "callback_query"]
             self.offsets.put_nowait(method.offset)
             return cast(T, await self.input.get())
         assert isinstance(method, SendMessage)

@@ -117,6 +117,10 @@ def claim(db: sqlite3.Connection, job: int) -> str | None:
 
 def recover(db: sqlite3.Connection) -> None:
     """Вызывать при старте под блокировкой, до запуска обработчиков."""
+    db.execute("UPDATE costs SET state='unknown',error='Запрос прерван' WHERE state='reserved'")
+    # Повтор правки по номеру не создаёт нового сообщения.
+    db.execute("""UPDATE outbox SET state='pending' WHERE state='sending'
+                  AND message_id IS NOT NULL AND kind IN ('progress','summary')""")
     db.execute(
         "UPDATE outbox SET state='unknown',error='Прервано при отправке' WHERE state='sending'"
     )

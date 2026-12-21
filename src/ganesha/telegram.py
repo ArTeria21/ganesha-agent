@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    AiogramError,
     TelegramConflictError,
     TelegramNetworkError,
     TelegramRetryAfter,
@@ -23,6 +24,7 @@ from aiogram.types import Message, Update
 from .config import Settings
 from .db import Database
 from .inbox import Input
+from .progress import save_click
 from .telegram_sessions import receive
 
 
@@ -45,14 +47,14 @@ class Address:
         return number or None
 
 
-def personal(message: Message) -> bool:
+def personal(message: Message, *, bot: int | None = None) -> bool:
     actor = message.from_user
     return bool(
         message.chat.type == "private"
         and actor
-        and not actor.is_bot
-        and actor.id == message.chat.id
-        and actor.id > 0
+        and actor.is_bot == (bot is not None)
+        and actor.id == (bot or message.chat.id)
+        and message.chat.id > 0
         and message.message_id > 0
         and not message.sender_chat
         and not message.sender_business_bot
@@ -81,9 +83,31 @@ class Text:
     topic: int | None
     text: str
     reply: int | None
+    query: str | None = None
 
 
 def extract(update: Update, bot: int, username: str) -> Text | None:
+    if query := update.callback_query:
+        origin = query.message
+        if (
+            not isinstance(origin, Message)
+            or not personal(origin, bot=bot)
+            or query.from_user.is_bot
+            or query.from_user.id != origin.chat.id
+            or query.inline_message_id
+            or not query.id
+            or not query.data
+        ):
+            return None
+        return Text(
+            update.update_id,
+            origin.chat.id,
+            origin.message_id,
+            origin.message_thread_id,
+            query.data,
+            None,
+            query.id,
+        )
     message = update.message
     if not message or not personal(message):
         return None
@@ -123,6 +147,7 @@ def save_packet(
     events: tuple[Text, ...],
     offset: int,
     zone: ZoneInfo,
+    settings: Settings | None = None,
 ) -> Address | None:
     source = f"telegram:{bot}"
     row = db.execute("SELECT bot,owner,paired_message FROM telegram").fetchone()
@@ -136,6 +161,18 @@ def save_packet(
     elif not code:
         raise RuntimeError("Выполните ganesha pair для привязки владельца")
     for event in events:
+        if event.query:
+            if address and address.owner == event.owner:
+                save_click(
+                    db,
+                    source,
+                    address.route(event.topic),
+                    event.update,
+                    event.query,
+                    event.message,
+                    event.text,
+                )
+            continue
         if address is None:
             if owner and event.owner != owner:
                 continue
@@ -175,6 +212,7 @@ def save_packet(
             source,
             item,
             zone,
+            settings=settings,
             is_reply=event.reply is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
         )
@@ -206,7 +244,10 @@ async def poll(
             offset = None
         try:
             updates = await bot.get_updates(
-                offset=offset, timeout=25, request_timeout=35, allowed_updates=["message"]
+                offset=offset,
+                timeout=25,
+                request_timeout=35,
+                allowed_updates=["message", "callback_query"],
             )
         except TelegramRetryAfter as limited:
             await asyncio.sleep(limited.retry_after)
@@ -232,12 +273,36 @@ async def poll(
             events=packet,
             offset=next_offset,
             zone=zone,
+            settings=settings,
         )
         address = await store.run(commit)
         offset = next_offset
         received = int(time.time())
+        if address:
+            queries = {e.query: e.update for e in packet if e.query and e.owner == address.owner}
+            async with asyncio.TaskGroup() as answers:
+                for query, position in queries.items():
+                    answers.create_task(answer_click(bot, store, address, query, position))
         if code and address:
             return address
+
+
+async def answer_click(
+    bot: Bot, store: Database, address: Address, query: str, position: int
+) -> None:
+    rows = await store.rows(
+        "SELECT answer FROM inbox WHERE source=? AND external_id=? AND json_extract(payload,'$.update_id')=?",
+        address.source,
+        f"callback:{query}",
+        position,
+    )
+    if not rows:
+        return
+    try:
+        await bot.answer_callback_query(query, text=rows[0][0], show_alert=True, request_timeout=3)
+    except (AiogramError, TimeoutError):
+        # Запрос мог устареть. Ответ доступен повторно с самой карточки.
+        return
 
 
 async def identify(
