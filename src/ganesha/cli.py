@@ -27,10 +27,22 @@ def status(db: sqlite3.Connection) -> str:
             "SELECT job FROM calls JOIN turns ON turns.id=calls.turn WHERE state='unknown' AND resolution IS NULL"
         )
     ]
+    delivery = [
+        f"{r['job']}/{r['part'] + 1} {r['state']}"
+        for r in db.execute(
+            """SELECT job,part,state FROM outbox WHERE state IN ('sending','unknown')
+               UNION ALL SELECT * FROM (SELECT job,part,state FROM outbox WHERE state='failed'
+                                         ORDER BY job DESC,part LIMIT 10)"""
+        )
+    ]
+    seen = db.execute("""SELECT received,position FROM telegram JOIN offsets
+                        ON source='telegram:'||bot""").fetchone()
     return (
         f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
         + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
+        + ("\nДоставка (задание/часть): " + ", ".join(delivery) if delivery else "")
+        + (f"\nTelegram · следующий offset {seen['position']}" if seen else "")
     )
 
 
@@ -75,7 +87,11 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
     create = command == "init"
     await asyncio.to_thread(settings.prepare, create=create)
     async with Database(settings.database, create=create) as store:
-        if command in {"chat", "continue"}:
+        if command in {"pair", "serve"}:
+            from .service import telegram
+
+            await telegram(store, settings, pair=command == "pair")
+        elif command in {"chat", "continue"}:
             await local_chat(store, settings, getattr(args, "text", None))
         elif command in {"inspect", "resolve"}:
             from .turns import arguments, decode
@@ -108,7 +124,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ganesha")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("init", "status", "login", "continue"):
+    for command in ("init", "status", "login", "continue", "pair", "serve"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
     commands.add_parser("inspect").add_argument("job", type=int)

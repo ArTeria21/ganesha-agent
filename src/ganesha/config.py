@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     home: Path = Path("~/.ganesha")
     model: str = "openai-codex:gpt-6.3-astra"
     timezone: str = "Europe/Vienna"
+    telegram_bot_token: SecretStr | None = None
+    telegram_owner_id: int | None = Field(default=None, gt=0)
 
     @field_validator("home")
     @classmethod

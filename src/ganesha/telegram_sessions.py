@@ -1,0 +1,157 @@
+"""Смена бесед и остановка фиксируются вместе с командой, до ответа транспорту."""
+
+import json
+import re
+import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from .inbox import Input, insert
+from .work import finish
+
+
+def stop(db: sqlite3.Connection, route: str) -> bool:
+    pending = db.execute(
+        """SELECT id FROM inbox WHERE route=? AND actor='owner'
+           AND status IN ('queued','running')""",
+        (route,),
+    ).fetchall()
+    for row in pending:
+        finish(db, row["id"], "cancelled")
+    outgoing = db.execute(
+        """UPDATE outbox SET state='cancelled' WHERE route=? AND state='pending'
+           AND job IN (SELECT id FROM inbox WHERE route=? AND actor='owner' AND status='done')""",
+        (route, route),
+    )
+    return bool(pending or outgoing.rowcount)
+
+
+def clear_menu(db: sqlite3.Connection, route: str) -> None:
+    db.execute(
+        """UPDATE outbox SET state='cancelled' WHERE state='pending'
+                  AND job=(SELECT menu FROM routes WHERE route=?)""",
+        (route,),
+    )
+    db.execute("UPDATE routes SET menu=NULL,choices=NULL WHERE route=?", (route,))
+
+
+def switch(db: sqlite3.Connection, route: str, session: int, job: int) -> None:
+    stop(db, route)
+    clear_menu(db, route)
+    db.execute("UPDATE routes SET session=?,generation=? WHERE route=?", (session, job, route))
+
+
+def menu(db: sqlite3.Connection, source: str, route: str, job: int, zone: ZoneInfo) -> str:
+    rows = db.execute(
+        """SELECT first.session, first.route, first.payload, last.received FROM
+           (SELECT min(id) AS start,max(id) AS end FROM inbox
+            WHERE source=? AND actor='owner' GROUP BY session ORDER BY end DESC LIMIT 10) s
+           JOIN inbox first ON first.id=s.start JOIN inbox last ON last.id=s.end
+           ORDER BY last.id DESC""",
+        (source,),
+    ).fetchall()
+    clear_menu(db, route)
+    if not rows:
+        return "Сохранённых разговоров пока нет."
+    lines = ["Выберите номер разговора или напишите /resume 3."]
+    for number, row in enumerate(rows, 1):
+        title = " ".join(Input.model_validate_json(row["payload"]).text.split())[:48]
+        stamp = datetime.fromtimestamp(row["received"], zone).strftime("%d.%m %H:%M")
+        topic = row["route"].rsplit(":", 1)[1]
+        where = f"тема {topic}" if topic != "0" else "личка"
+        lines.append(f"{number}. {title} · {stamp} · {where}")
+    db.execute(
+        "UPDATE routes SET menu=?,choices=? WHERE route=?",
+        (job, json.dumps([r["session"] for r in rows]), route),
+    )
+    return "\n".join(lines)
+
+
+def resume(
+    db: sqlite3.Connection, source: str, route: str, job: int, number: int, choices: list[int]
+) -> str:
+    if not 1 <= number <= len(choices):
+        return "Такого номера в списке нет."
+    session = choices[number - 1]
+    target = str(
+        db.execute(
+            "SELECT route FROM inbox WHERE source=? AND session=? AND actor='owner' LIMIT 1",
+            (source, session),
+        ).fetchone()[0]
+    )
+    clear_menu(db, route)
+    if not db.execute(
+        "SELECT 1 FROM routes WHERE route=? AND session=?", (target, session)
+    ).fetchone():
+        switch(db, target, session, job)
+    topic = target.rsplit(":", 1)[1]
+    if target == route:
+        return "Продолжаем выбранный разговор здесь."
+    return (
+        f"Разговор открыт в теме {topic}." if topic != "0" else "Разговор открыт в личке без темы."
+    )
+
+
+def receive(
+    db: sqlite3.Connection,
+    source: str,
+    item: Input,
+    zone: ZoneInfo,
+    *,
+    is_reply: bool,
+    to_menu: bool,
+) -> None:
+    route = item.route
+    text = item.text.strip()
+    number = re.fullmatch(r"(?:/resume\s+)?([0-9]{1,2})", text)
+    shown = None
+    if number:
+        shown = db.execute(
+            """SELECT r.menu,r.choices, NOT EXISTS (
+                    SELECT 1 FROM inbox WHERE route=r.route AND actor='owner' AND id>r.menu
+               ) AS immediate FROM routes r JOIN outbox o ON o.job=r.menu
+               WHERE r.route=? AND o.state='sent' AND o.part=0""",
+            (route,),
+        ).fetchone()
+    selecting = number and (to_menu or (not is_reply and shown and shown["immediate"]))
+    if re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text:
+        item = item.model_copy(update={"actor": "control"})
+    job, fresh = insert(db, source, item)
+    if not fresh:
+        return
+    db.execute(
+        "INSERT INTO routes(route,session,generation) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        (route, job, job),
+    )
+    db.execute(
+        """UPDATE inbox SET (session,generation)=
+                  (SELECT session,generation FROM routes WHERE route=?) WHERE id=?""",
+        (route, job),
+    )
+    if item.actor == "owner":
+        return
+    if text == "/new":
+        switch(db, route, job, job)
+        answer = "Новый разговор."
+    elif text == "/stop":
+        # Отказ 429 может вернуть уже начатую отправку в очередь после отмены.
+        db.execute("UPDATE routes SET generation=? WHERE route=?", (job, route))
+        answer = "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
+    elif text == "/resume":
+        answer = menu(db, source, route, job, zone)
+    elif number:
+        if is_reply and (not shown or item.reply_to != shown["menu"]):
+            answer = "Список устарел. Откройте /resume."
+        elif not shown:
+            answer = "Сначала откройте список через /resume."
+        else:
+            answer = resume(db, source, route, job, int(number[1]), json.loads(shown["choices"]))
+    elif not text:
+        answer = "Не удалось прочитать сообщение. Пришлите текст."
+    else:
+        answer = "Доступны /new, /resume и /stop."
+    finish(db, job, "done", answer)
+    if text == "/resume":
+        db.execute(
+            "UPDATE outbox SET kind='menu' WHERE job=? AND job IN (SELECT menu FROM routes)", (job,)
+        )

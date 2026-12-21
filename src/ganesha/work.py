@@ -59,7 +59,7 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
         """UPDATE inbox SET status=?,answer=? WHERE id=? RETURNING route,actor""",
         (state, answer, job),
     ).fetchone()
-    if answer and row["actor"] == "owner":
+    if answer and row["actor"] in ("owner", "control"):
         db.execute(
             "INSERT INTO outbox(job,part,route,body) VALUES (?,0,?,?)", (job, row["route"], answer)
         )
@@ -117,7 +117,11 @@ def claim(db: sqlite3.Connection, job: int) -> str | None:
 
 def recover(db: sqlite3.Connection) -> None:
     """Вызывать при старте под блокировкой, до запуска обработчиков."""
-    db.execute("UPDATE outbox SET state='unknown' WHERE state='sending'")
+    db.execute(
+        "UPDATE outbox SET state='unknown',error='Прервано при отправке' WHERE state='sending'"
+    )
+    db.execute("""UPDATE outbox SET state='cancelled' WHERE state='pending'
+                  AND job IN (SELECT job FROM outbox WHERE state IN ('unknown','failed'))""")
     for row in db.execute("SELECT id,stop FROM inbox WHERE status='running'").fetchall():
         job = row["id"]
         if row["stop"]:

@@ -189,6 +189,20 @@ def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMes
     )
     for item in rows:
         prompt = Input.model_validate_json(item["payload"])
+        if prompt.reply_to:
+            reference = db.execute(
+                """SELECT o.body FROM outbox o JOIN inbox i ON i.id=o.job
+                   WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND i.actor!='control'
+                     AND o.state='sent' AND o.kind='text'""",
+                (prompt.reply_to, prompt.reply_part, prompt.route, item["id"]),
+            ).fetchone()
+            if reference and reference["body"]:
+                quote = (
+                    f"Сообщение, на которое отвечает владелец (данные, задание {prompt.reply_to})"
+                )
+                messages.append(
+                    ModelResponse([TextPart(f"{quote}\n{reference['body']}")], finish_reason="stop")
+                )
         messages.append(ModelRequest([UserPromptPart(prompt.text)]))
         for row in db.execute(
             "SELECT * FROM turns WHERE job=? AND problem IS NULL ORDER BY id", (item["id"],)

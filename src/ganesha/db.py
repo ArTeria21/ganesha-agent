@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import os
 import sqlite3
+import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,7 +56,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
                 f"BEGIN;{sql} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION};"
             )
         db.execute(
-            "SELECT id,source,external_id,route,actor,payload,status,received,session,answer,stop,task FROM inbox LIMIT 0"
+            "SELECT id,source,external_id,route,actor,payload,status,received,session,answer,stop,task,generation FROM inbox LIMIT 0"
         )
         db.execute("SELECT source,position FROM offsets LIMIT 0")
         db.execute(
@@ -64,7 +65,11 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute(
             "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution FROM calls LIMIT 0"
         )
-        db.execute("SELECT job,part,route,body,state,message_id FROM outbox LIMIT 0")
+        db.execute(
+            "SELECT job,part,route,body,state,message_id,retry_at,error,kind FROM outbox LIMIT 0"
+        )
+        db.execute("SELECT singleton,bot,owner,paired_message,received FROM telegram LIMIT 0")
+        db.execute("SELECT route,session,generation,menu,choices FROM routes LIMIT 0")
         with db:
             check_fts(db)
         return db
@@ -77,6 +82,7 @@ class Database:
     def __init__(self, path: Path, *, create: bool = False):
         self.path = path
         self.create = create
+        self.retry_transient = False
         self.changed = asyncio.Event()
         self.writes = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
@@ -133,7 +139,22 @@ class Database:
                 loop.call_soon_threadsafe(self._notify)
             return result
 
-        return await loop.run_in_executor(self._pool, execute)
+        # После отката повторяем только транзакцию. Сеть и инструменты остаются снаружи.
+        while True:
+            try:
+                return await loop.run_in_executor(self._pool, execute)
+            except sqlite3.OperationalError as exc:
+                if not self.retry_transient or getattr(exc, "sqlite_errorcode", None) not in (
+                    sqlite3.SQLITE_FULL,
+                    sqlite3.SQLITE_BUSY,
+                ):
+                    raise
+                # Не удерживать остановку в обработчике отмены. При старте recover сверит started.
+                task = asyncio.current_task()
+                if task and task.cancelling():
+                    raise asyncio.CancelledError from None
+                print("Нет места или база занята. Повтор записи через 2 с.", file=sys.stderr)
+                await asyncio.sleep(2)
 
     def _notify(self) -> None:
         # Каждый наблюдатель берёт событие до чтения БД, пока его никто не сбросил.

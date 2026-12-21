@@ -1,0 +1,269 @@
+"""Один явный getUpdates. Владелец и команды проверяются до запуска модели."""
+
+import asyncio
+import re
+import secrets
+import sqlite3
+import sys
+import time
+from dataclasses import dataclass
+from functools import partial
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramConflictError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+    TelegramUnauthorizedError,
+)
+from aiogram.types import Message, Update
+
+from .config import Settings
+from .db import Database
+from .inbox import Input
+from .telegram_sessions import receive
+
+
+@dataclass(frozen=True)
+class Address:
+    bot: int
+    owner: int
+
+    @property
+    def source(self) -> str:
+        return f"telegram:{self.bot}"
+
+    def route(self, topic: int | None) -> str:
+        return f"{self.source}:{self.owner}:{topic or 0}"
+
+    def topic(self, route: str) -> int | None:
+        number = int(route.rsplit(":", 1)[1])
+        if number < 0 or self.route(number) != route:
+            raise ValueError("Чужой адрес доставки")
+        return number or None
+
+
+def personal(message: Message) -> bool:
+    actor = message.from_user
+    return bool(
+        message.chat.type == "private"
+        and actor
+        and not actor.is_bot
+        and actor.id == message.chat.id
+        and actor.id > 0
+        and message.message_id > 0
+        and not message.sender_chat
+        and not message.sender_business_bot
+        and not message.business_connection_id
+        and not message.via_bot
+        and not message.guest_query_id
+        and not message.guest_bot_caller_user
+        and not message.guest_bot_caller_chat
+        and not message.forward_origin
+        and not message.forward_date
+        and not message.forward_from
+        and not message.forward_from_chat
+        and not message.forward_sender_name
+        and not message.is_automatic_forward
+        and not message.direct_messages_topic
+        and (not message.is_topic_message or message.message_thread_id)
+        and (message.message_thread_id is None or message.message_thread_id > 0)
+    )
+
+
+@dataclass(frozen=True)
+class Text:
+    update: int
+    owner: int
+    message: int
+    topic: int | None
+    text: str
+    reply: int | None
+
+
+def extract(update: Update, bot: int, username: str) -> Text | None:
+    message = update.message
+    if not message or not personal(message):
+        return None
+    if (
+        message.forum_topic_created
+        or message.forum_topic_edited
+        or message.forum_topic_closed
+        or message.forum_topic_reopened
+        or message.general_forum_topic_hidden
+        or message.general_forum_topic_unhidden
+    ):
+        return None
+    reply = message.reply_to_message
+    previous = 0 if reply or message.external_reply else None
+    if reply and reply.from_user and reply.from_user.id == bot and reply.chat.id == message.chat.id:
+        previous = reply.message_id
+    body = message.text or ""
+    if name := re.match(r"^(/[a-zA-Z0-9_]{1,32})@(\w+)(?=\s|$)", body):
+        if name[2].casefold() != username.casefold():
+            return None
+        body = name[1] + body[name.end() :]
+    return Text(
+        update.update_id,
+        message.chat.id,
+        message.message_id,
+        message.message_thread_id,
+        body,
+        previous,
+    )
+
+
+def save_packet(
+    db: sqlite3.Connection,
+    bot: int,
+    owner: int | None,
+    code: str | None,
+    events: tuple[Text, ...],
+    offset: int,
+    zone: ZoneInfo,
+) -> Address | None:
+    source = f"telegram:{bot}"
+    row = db.execute("SELECT bot,owner,paired_message FROM telegram").fetchone()
+    address = None
+    paired_message = None
+    if row:
+        if row["bot"] != bot or (owner and owner != row["owner"]) or code:
+            raise RuntimeError("Привязка не соответствует настройкам Telegram")
+        address = Address(bot, row["owner"])
+        paired_message = row["paired_message"]
+    elif not code:
+        raise RuntimeError("Выполните ganesha pair для привязки владельца")
+    for event in events:
+        if address is None:
+            if owner and event.owner != owner:
+                continue
+            if not code or not secrets.compare_digest(
+                event.text.encode(), f"/start {code}".encode()
+            ):
+                continue
+            address = Address(bot, event.owner)
+            paired_message = event.message
+            db.execute(
+                "INSERT INTO telegram VALUES (1,?,?,?,unixepoch())",
+                (bot, event.owner, paired_message),
+            )
+            continue
+        if address.owner != event.owner or event.message == paired_message:
+            continue
+        route = address.route(event.topic)
+        ref = (
+            db.execute(
+                "SELECT job,part,kind FROM outbox WHERE route=? AND message_id=? AND state='sent'",
+                (route, str(event.reply)),
+            ).fetchone()
+            if event.reply
+            else None
+        )
+        item = Input(
+            external_id=str(event.message),
+            route=route,
+            actor="owner",
+            text="/start" if re.match(r"^/start\s", event.text.strip()) else event.text,
+            update_id=event.update,
+            reply_to=ref["job"] if ref else None,
+            reply_part=ref["part"] if ref else None,
+        )
+        receive(
+            db,
+            source,
+            item,
+            zone,
+            is_reply=event.reply is not None,
+            to_menu=bool(ref and ref["kind"] == "menu"),
+        )
+    db.execute("UPDATE telegram SET received=unixepoch()")
+    db.execute(
+        """INSERT INTO offsets VALUES (?,?) ON CONFLICT(source)
+                  DO UPDATE SET position=excluded.position""",
+        (source, offset),
+    )
+    return address
+
+
+async def poll(
+    bot: Bot, username: str, store: Database, settings: Settings, *, code: str | None = None
+) -> Address:
+    store.retry_transient = True
+    zone = await asyncio.to_thread(ZoneInfo, settings.timezone)
+    # После недели тишины Telegram может начать с произвольного номера.
+    rows = await store.rows(
+        """SELECT position,received FROM offsets,telegram
+        WHERE source=? AND bot=?""",
+        f"telegram:{bot.id}",
+        bot.id,
+    )
+    offset = int(rows[0][0]) if rows else None
+    received = int(rows[0]["received"]) if rows else 0
+    while True:
+        if not 0 <= time.time() - received < 6 * 86400:
+            offset = None
+        try:
+            updates = await bot.get_updates(
+                offset=offset, timeout=25, request_timeout=35, allowed_updates=["message"]
+            )
+        except TelegramRetryAfter as limited:
+            await asyncio.sleep(limited.retry_after)
+            continue
+        except (TelegramNetworkError, TelegramServerError, TimeoutError):
+            print("Временная ошибка приёма Telegram. Повтор через 3 с.", file=sys.stderr)
+            await asyncio.sleep(3)
+            continue
+        except (TelegramUnauthorizedError, TelegramConflictError) as exc:
+            raise RuntimeError("Проверьте токен и отсутствие второго получателя Telegram") from exc
+        if not updates:
+            continue
+        fresh = [u for u in updates if offset is None or u.update_id >= offset]
+        if not fresh:
+            continue
+        packet = tuple(m for u in fresh if (m := extract(u, bot.id, username)) is not None)
+        next_offset = max(u.update_id for u in fresh) + 1
+        commit = partial(
+            save_packet,
+            bot=bot.id,
+            owner=settings.telegram_owner_id,
+            code=code,
+            events=packet,
+            offset=next_offset,
+            zone=zone,
+        )
+        address = await store.run(commit)
+        offset = next_offset
+        received = int(time.time())
+        if code and address:
+            return address
+
+
+async def identify(
+    bot: Bot, store: Database, settings: Settings, pair: bool
+) -> tuple[Address, str]:
+    me = await bot.get_me()
+    if not me.is_bot or me.id != bot.id or not me.username:
+        raise RuntimeError("Не удалось проверить бота Telegram")
+    rows = await store.rows("SELECT bot,owner FROM telegram")
+    if rows:
+        address = Address(rows[0]["bot"], rows[0]["owner"])
+        if address.bot != me.id or (
+            settings.telegram_owner_id and address.owner != settings.telegram_owner_id
+        ):
+            raise RuntimeError("Бот или владелец не соответствует сохранённой привязке")
+        if pair:
+            print("Владелец уже привязан.")
+        return address, me.username
+    if not pair:
+        raise RuntimeError("Выполните ganesha pair для привязки владельца")
+    code = secrets.token_urlsafe(24)
+    print(f"Отправьте боту @{me.username} в личку в течение 5 минут\n/start {code}", flush=True)
+    try:
+        async with asyncio.timeout(300):
+            address = await poll(bot, me.username, store, settings, code=code)
+    except TimeoutError:
+        raise RuntimeError("Время привязки истекло. Повторите ganesha pair.") from None
+    print("Владелец привязан. Запустите ganesha serve.")
+    return address, me.username

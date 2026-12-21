@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "Личный собеседник для исследований и повседневных дел"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "aiogram>=3.34.0,<4",
     "pydantic>=2.14.4,<3",
     "pydantic-ai-slim[openai]==2.83.0",
     "pydantic-settings>=2.16.4,<3",
+    "regex>=2025.9.18",
 ]
 
 [project.scripts]
@@ -26,6 +28,7 @@ dev = [
     "pytest>=9",
     "pytest-asyncio>=1.2",
     "ruff>=0.14",
+    "types-regex>=2026.12.10.20261216",
 ]
 
 [tool.ruff]

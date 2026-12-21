@@ -13,8 +13,38 @@ class Input(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     external_id: Id
     route: Id
-    actor: Literal["owner", "background", "schedule", "peer"]
+    actor: Literal["owner", "background", "schedule", "peer", "control"]
     text: str
+    update_id: int | None = None
+    reply_to: int | None = None
+    reply_part: int | None = None
+
+
+def insert(db: sqlite3.Connection, source: str, item: Input) -> tuple[int, bool]:
+    """Принять один вход в общей транзакции адаптера. Вернуть ID и признак нового входа."""
+    key = source, item.external_id
+    inserted = db.execute(
+        """INSERT INTO inbox(source,external_id,route,actor,payload)
+           VALUES (?,?,?,?,?) ON CONFLICT(source,external_id) DO NOTHING""",
+        (*key, item.route, item.actor, item.model_dump_json()),
+    )
+    if inserted.rowcount:
+        job = inserted.lastrowid
+        assert job is not None
+        task = job
+        if item.actor == "owner":
+            prior = db.execute(
+                """SELECT status,stop,task FROM inbox
+                WHERE route=? AND actor='owner' AND id<? ORDER BY id DESC LIMIT 1""",
+                (item.route, job),
+            ).fetchone()
+            if prior and prior["status"] in ("running", "queued") and not prior["stop"]:
+                task = prior["task"]
+            interrupt(db, item.route)
+        db.execute("UPDATE inbox SET task=? WHERE id=?", (task, job))
+        return job, True
+    row = db.execute("SELECT id FROM inbox WHERE source=? AND external_id=?", key).fetchone()
+    return int(row[0]), False
 
 
 async def accept(
@@ -29,32 +59,7 @@ async def accept(
         raise ValueError("Некорректный источник или позиция")
 
     def save(db: sqlite3.Connection) -> list[int]:
-        ids = []
-        for item in packet:
-            key = source, item.external_id
-            inserted = db.execute(
-                """INSERT INTO inbox(source,external_id,route,actor,payload)
-                   VALUES (?,?,?,?,?) ON CONFLICT(source,external_id) DO NOTHING""",
-                (*key, item.route, item.actor, item.model_dump_json()),
-            )
-            if inserted.rowcount:
-                job = inserted.lastrowid
-                task = job
-                if item.actor == "owner":
-                    prior = db.execute(
-                        """SELECT status,stop,task FROM inbox
-                        WHERE route=? AND actor='owner' AND id<? ORDER BY id DESC LIMIT 1""",
-                        (item.route, job),
-                    ).fetchone()
-                    if prior and prior["status"] in ("running", "queued") and not prior["stop"]:
-                        task = prior["task"]
-                    interrupt(db, item.route)
-                db.execute("UPDATE inbox SET task=? WHERE id=?", (task, job))
-            ids.append(
-                db.execute("SELECT id FROM inbox WHERE source=? AND external_id=?", key).fetchone()[
-                    0
-                ]
-            )
+        ids = [insert(db, source, item)[0] for item in packet]
         if offset is not None:
             db.execute(
                 """INSERT INTO offsets VALUES (?,?) ON CONFLICT(source)

@@ -106,7 +106,7 @@ def begin(
     if action:
         unknown = db.execute(
             """SELECT job FROM calls JOIN turns ON turns.id=calls.turn
-            WHERE action=? AND state='unknown' AND resolution IS NULL LIMIT 1""",
+            WHERE action=? AND state IN ('started','unknown') AND resolution IS NULL LIMIT 1""",
             (action,),
         ).fetchone()
         if unknown:

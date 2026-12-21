@@ -65,5 +65,27 @@ CREATE TABLE outbox (
     PRIMARY KEY(job,part)
 );
 """,
+    """
+ALTER TABLE inbox ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN retry_at REAL NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+ALTER TABLE outbox ADD COLUMN error TEXT;
+CREATE INDEX deliveries ON outbox(route,job,part) WHERE state IN ('pending','sending');
+CREATE UNIQUE INDEX sent_messages ON outbox(route,message_id) WHERE message_id IS NOT NULL;
+CREATE TABLE telegram (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    bot INTEGER NOT NULL,
+    owner INTEGER NOT NULL,
+    paired_message INTEGER NOT NULL,
+    received INTEGER NOT NULL
+);
+CREATE TABLE routes (
+    route TEXT PRIMARY KEY,
+    session INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    menu INTEGER REFERENCES inbox,
+    choices TEXT
+);
+""",
 )
 VERSION = len(MIGRATIONS)
