@@ -47,7 +47,8 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
 
     for job, task, reply, media in db.execute(
         """SELECT id,task,json_extract(payload,'$.reply_to'),json_extract(payload,'$.reply_media')
-           FROM inbox WHERE actor!='control' AND status!='forgotten'"""
+           FROM inbox WHERE status!='forgotten' AND
+             (actor!='control' OR json_extract(payload,'$.reply_to') IN (SELECT job FROM coding_notes))"""
     ):
         for parent in (reply, media):
             if parent:
@@ -61,7 +62,11 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
         """SELECT a.job,b.job FROM skill_versions a JOIN skill_versions b ON b.parent=a.id
            UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
              ON p.version=v.id AND p.opened=1
-           UNION SELECT source,job FROM mcp_bindings WHERE opened=1"""
+           UNION SELECT source,job FROM mcp_bindings WHERE opened=1
+           UNION SELECT previous,job FROM coding WHERE previous IS NOT NULL
+           UNION SELECT run,job FROM coding_notes
+           UNION SELECT run,reply FROM coding_notes WHERE reply IS NOT NULL
+           UNION SELECT reply,run FROM coding_notes WHERE reply IS NOT NULL"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
     for parent, job in db.execute(
@@ -69,7 +74,8 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
            json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
            WHERE c.state='done' AND j.type='integer' AND (
                 (c.name IN ('skill_info','read_skill','install_skill') AND j.key='skill_source_job')
-             OR (c.name IN ('mcp_info','connect_mcp','manage_mcp') AND j.key='mcp_source_job'))"""
+             OR (c.name IN ('mcp_info','connect_mcp','manage_mcp') AND j.key='mcp_source_job')
+             OR (c.name IN ('coding_status','coding_control') AND j.key='coding_job'))"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
     for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
@@ -170,6 +176,12 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
         (text(jobs),),
     ).fetchone():
         raise RuntimeError("Сначала завершите, остановите или сверьте затронутые задания")
+    if db.execute(
+        """SELECT 1 FROM coding WHERE job IN (SELECT value FROM json_each(?))
+          AND state IN ('queued','preparing','starting','running','check')""",
+        (text(jobs),),
+    ).fetchone():
+        raise RuntimeError("Сначала завершите или сверьте поручение CLI.")
     files = sorted({obj for job, obj in file_refs(db) if job in jobs})
     exports = {}
     for (key,) in db.execute(
@@ -285,6 +297,8 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
                     state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job=?""",
             (job,),
         )
+        db.execute("DELETE FROM coding_notes WHERE job=?1 OR reply=?1", (job,))
+        db.execute("DELETE FROM coding WHERE job=?", (job,))
         db.execute("DELETE FROM mcp_bindings WHERE job=?1 OR source=?1", (job,))
         db.execute("DELETE FROM mcp_servers WHERE source=?", (job,))
         db.execute("DELETE FROM skill_bindings WHERE job=?", (job,))

@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     mcp_tokens: dict[str, SecretStr] = Field(default_factory=dict)
     codex_cli: str = "codex"
+    coder: Literal["codex", "pi", "off"] = "codex"
+    pi_cli: str = "pi"
+    pi_model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9/._:+-]+$")
+    coding_seconds: int = Field(default=1800, ge=10, le=86400)
     voice_mode: Literal["off", "stt", "native"] = "off"
     stt_model: str = "gpt-transcribe"
     native_audio_models: str = ""

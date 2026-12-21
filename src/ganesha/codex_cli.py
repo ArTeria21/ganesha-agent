@@ -1,88 +1,246 @@
-"""Codex app-server в выделенном профиле. Доступ Direct здесь не используется."""
+"""Поток JSON по stdio. Один читатель сохраняет уведомления до ответа на запрос."""
 
 import asyncio
 import json
 import os
+import re
+from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .db import Database
 from .json_data import json_object
-from .tools import stop_process
+from .tools import Rejected, stop_process
+
+
+def alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+async def occupied(store: Database) -> bool:
+    rows = await store.rows(
+        "SELECT pid FROM coding WHERE state IN ('starting','running','check') AND pid IS NOT NULL"
+    )
+    return any(alive(row[0]) for row in rows)
+
+
+class Refused(ValueError):
+    pass
 
 
 class AppServer:
-    def __init__(self, process: asyncio.subprocess.Process):
+    def __init__(self, process: asyncio.subprocess.Process, *, pi: bool = False):
         self.process = process
+        self.pi = pi
         self.sequence = 0
+        self.events: deque[dict[str, Any]] = deque()
+        self.warnings = 0
 
     async def send(self, body: dict[str, Any]) -> None:
         channel = self.process.stdin
         assert channel
         channel.write(json.dumps(body).encode() + b"\n")
-        await channel.drain()
+        async with asyncio.timeout(5):
+            await channel.drain()
 
     async def read(self) -> dict[str, Any]:
         channel = self.process.stdout
         assert channel
         line = await channel.readline()
         if not line:
-            raise OSError("Codex CLI остановлен")
+            raise OSError("CLI остановлен")
         return json_object(line.decode())
+
+    async def event(self) -> dict[str, Any]:
+        return self.events.popleft() if self.events else await self.read()
 
     async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.sequence += 1
-        await self.send({"method": method, "id": self.sequence, "params": params})
-        while True:
-            result = await self.read()
-            if "id" not in result:
-                continue
-            if result["id"] != self.sequence or not isinstance(result.get("result"), dict):
-                raise ValueError(f"Codex CLI отклонил {method}")
-            return dict(result["result"])
+        key: str | int = str(self.sequence) if self.pi else self.sequence
+        request = {"type": method, **params} if self.pi else {"method": method, "params": params}
+        await self.send({"id": key, **request})
+        amount = 0
+        async with asyncio.timeout(15):
+            while True:
+                result = await self.read()
+                response = (
+                    result.get("type") == "response"
+                    if self.pi
+                    else ("id" in result and "method" not in result)
+                )
+                if not response:
+                    amount += len(str(result))
+                    if len(self.events) >= 1024 or amount > 8 << 20:
+                        raise ValueError("Переполнение очереди CLI")
+                    self.events.append(result)
+                    continue
+                if result.get("id") != key:
+                    raise ValueError("Нарушена последовательность ответов CLI")
+                if self.pi:
+                    if result.get("command") != method or not result.get("success"):
+                        raise Refused(method)
+                    data = result.get("data") or {}
+                else:
+                    if "error" in result:
+                        raise Refused(method)
+                    data = result.get("result")
+                if not isinstance(data, dict):
+                    raise TypeError("Неверный формат ответа CLI")
+                return dict(data)
+
+    async def drain_errors(self) -> None:
+        channel = self.process.stderr
+        assert channel
+        # В диагностике CLI могут быть приватные данные. Сохраняем только объём.
+        while chunk := await channel.read(8192):
+            self.warnings += len(chunk)
+
+
+def environment(settings: Settings, runner: str) -> dict[str, str]:
+    profile = settings.home / (runner + "-cli")
+    home = settings.home / "cli-home"
+    for folder in (profile, home):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or folder.stat().st_mode & 0o077:
+            raise PermissionError("Профиль CLI должен быть отдельным приватным каталогом")
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "LANG": "C.UTF-8"}
+    if runner == "codex":
+        env["CODEX_HOME"] = str(profile)
+    else:
+        env.update(PI_CODING_AGENT_DIR=str(profile), PI_OFFLINE="1")
+    return env
+
+
+async def version(settings: Settings, runner: str) -> str:
+    env = await asyncio.to_thread(environment, settings, runner)
+    program = settings.codex_cli if runner == "codex" else settings.pi_cli
+    proc = await asyncio.create_subprocess_exec(
+        program,
+        "--version",
+        env=env,
+        cwd=env["HOME"],
+        stdin=-3,
+        stdout=-1,
+        stderr=-3,
+        limit=4096,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout
+        async with asyncio.timeout(8):
+            line = await proc.stdout.readline()
+            match = re.search(rb"\b\d+\.\d+\.\d+\b", line)
+            if not match or await proc.wait():
+                raise Rejected("Не удалось проверить версию CLI.")
+            return match[0].decode("ascii")
+    finally:
+        if proc.returncode is None:
+            await stop_process(proc)
+
+
+@asynccontextmanager
+async def channel(
+    settings: Settings, runner: str, args: list[str], cwd: Path | None
+) -> AsyncIterator[AppServer]:
+    env = await asyncio.to_thread(environment, settings, runner)
+    program = settings.codex_cli if runner == "codex" else settings.pi_cli
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            program,
+            *args,
+            cwd=cwd or env["CODEX_HOME"],
+            env=env,
+            limit=4 << 20,
+            stdin=-1,
+            stdout=-1,
+            stderr=-1,
+            start_new_session=True,
+        )
+    )
+    try:
+        process = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        await stop_process(await spawn)
+        raise
+    client = AppServer(process, pi=runner == "pi")
+    drain = asyncio.create_task(client.drain_errors())
+    try:
+        yield client
+    finally:
+
+        async def shutdown() -> None:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(5):
+                        await process.wait()
+                await stop_process(process)
+            finally:
+                drain.cancel()
+                await asyncio.gather(drain, return_exceptions=True)
+
+        cleanup = asyncio.create_task(shutdown())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
 
 
 @asynccontextmanager
 async def app_server(settings: Settings, cwd: Path | None = None) -> AsyncIterator[AppServer]:
-    profile = settings.home / "codex-cli"
-
-    def prepare() -> None:
-        profile.mkdir(mode=0o700, exist_ok=True)
-        if profile.is_symlink() or profile.stat().st_mode & 0o077:
-            raise PermissionError("Профиль CLI должен быть отдельным приватным каталогом")
-
-    await asyncio.to_thread(prepare)
-    env = {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "HOME": str(Path.home()),
-        "CODEX_HOME": str(profile),
-    }
-    process = await asyncio.create_subprocess_exec(
-        settings.codex_cli,
+    args = [
         "app-server",
         "--stdio",
         "-c",
         'cli_auth_credentials_store="file"',
         "-c",
         "check_for_update_on_startup=false",
-        cwd=cwd or profile,
-        env=env,
-        limit=4 << 20,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    client = AppServer(process)
-    try:
+    ]
+    async with channel(settings, "codex", args, cwd) as client:
         async with asyncio.timeout(10):
-            await client.call("initialize", {"clientInfo": {"name": "ganesha", "version": "0.1.0"}})
+            params: dict[str, Any] = {"clientInfo": {"name": "ganesha", "version": "0.1.0"}}
+            if cwd:
+                params["capabilities"] = {"experimentalApi": True}
+            await client.call("initialize", params)
             await client.send({"method": "initialized", "params": {}})
         yield client
+
+
+async def device_login(settings: Settings) -> bool:
+    """Только внутри личного терминала. Одноразовый код рисует сам клиент."""
+    env = await asyncio.to_thread(environment, settings, "codex")
+    proc = await asyncio.create_subprocess_exec(
+        settings.codex_cli,
+        "login",
+        "-c",
+        'cli_auth_credentials_store="file"',
+        "-c",
+        "check_for_update_on_startup=false",
+        "--device-auth",
+        env=env,
+        cwd=env["CODEX_HOME"],
+        start_new_session=True,
+    )
+    try:
+        async with asyncio.timeout(920):
+            if await proc.wait():
+                return False
     finally:
-        if process.stdin:
-            process.stdin.close()
-        if process.returncode is None:
-            await stop_process(process)
+        if proc.returncode is None:
+            await stop_process(proc)
+    async with app_server(settings) as server:
+        info = await server.call("account/read", {"refreshToken": False})
+        return (info.get("account") or {}).get("type") == "chatgpt"

@@ -52,12 +52,12 @@ class Order:
         return bool(re.search(rf"(?<![\w-]){re.escape(skill)}(?![\w-])", body))
 
 
-def owner_request(db: sqlite3.Connection, job: int) -> Input | None:
+def owner_request(db: sqlite3.Connection, job: int, *, superseded: bool = False) -> Input | None:
     row = db.execute(
         """SELECT payload,source FROM inbox
-        WHERE id=? AND actor='owner' AND status='running' AND stop IS NULL
-        AND NOT EXISTS (SELECT 1 FROM media WHERE job=inbox.id)""",
-        (job,),
+        WHERE id=? AND actor='owner' AND ((status='running' AND stop IS NULL)
+        OR (? AND status='superseded')) AND NOT EXISTS (SELECT 1 FROM media WHERE job=inbox.id)""",
+        (job, superseded),
     ).fetchone()
     if not row:
         return None

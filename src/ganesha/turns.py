@@ -251,8 +251,10 @@ def history(
         if prompt.reply_to:
             reference = db.execute(
                 """SELECT o.body,o.kind FROM outbox o JOIN inbox i ON i.id=o.job
-                   WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND i.actor!='control'
-                     AND o.state='sent' AND o.kind IN ('text','plain','document','answer','transcript')""",
+                   WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND o.state='sent'
+                     AND ((i.actor!='control' AND o.kind IN ('text','plain','document','answer','transcript'))
+                          OR (o.kind='coding' AND o.job IN
+                              (SELECT job FROM coding_notes WHERE kind IN ('result','receipt'))))""",
                 (prompt.reply_to, prompt.reply_part, prompt.route, item["id"]),
             ).fetchone()
             if reference and reference["body"]:

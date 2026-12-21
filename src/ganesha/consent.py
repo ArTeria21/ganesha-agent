@@ -172,6 +172,17 @@ def candidate(
 def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
     if item.actor != "owner" or not item.unquoted:
         return
+    # При открытом вопросе исполнителя голое «подтверждаю» двусмысленно.
+    if (
+        not item.reply_to
+        and db.execute(
+            """SELECT 1 FROM coding_notes n JOIN inbox i ON i.id=n.job
+        JOIN routes r USING(route,session,generation)
+        WHERE i.route=? AND n.kind IN ('permission','question','async') AND NOT n.used""",
+            (item.route,),
+        ).fetchone()
+    ):
+        return
     choice = explicit(item.text)
     if not choice and len(item.text) > 48:
         return

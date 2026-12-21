@@ -151,7 +151,7 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
         return None
     job, part, body = row["job"], row["part"], row["body"]
     if (
-        row["actor"] == "owner"
+        (row["actor"] == "owner" or row["kind"] == "coding")
         and row["status"] != "uncertain"
         and row["current"] != row["generation"]
     ) or (row["kind"] == "menu" and job != row["menu"]):
@@ -165,6 +165,8 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
     if kind in ("document", "answer"):
         return Outgoing(job, part, body, topic, row["kind"])
     db.execute("UPDATE outbox SET state='sending' WHERE job=? AND part=?", (job, part))
+    if kind == "coding":
+        return Outgoing(job, part, body, topic, "plain")
     if kind == "google":
         from .google_login import link
 

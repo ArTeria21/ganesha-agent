@@ -31,6 +31,9 @@ from .terminal import Terminal, printable
 
 LABELS = KEYS | {
     "mcp_tokens": "Ключи MCP",
+    "coder": "Исполнитель CLI",
+    "pi_model": "Своя модель Pi",
+    "coding_seconds": "Лимит CLI, секунд",
     "timezone": "Часовой пояс",
     "google_client_id": "ID клиента Google Web",
     "google_redirect_uri": "HTTPS callback Google",
@@ -117,6 +120,12 @@ async def connect(
                 settings.home, source, lambda url: print(url, flush=True), extra=extra
             )
             return f"Подключено · {account.access()} · {account.email}"
+        if action == 4:
+            from .codex_cli import device_login
+
+            if await device_login(settings):
+                return "Codex CLI подтвердил вход по подписке."
+            return "Codex CLI не подтвердил доступ. Проверьте профиль и вход по коду устройства."
         from .direct import Router, probe
         from .routing import selected
 
@@ -157,7 +166,13 @@ class Wizard:
         if value == "-" and (
             secret
             or name
-            in {"telegram_owner_id", "image_model", "google_client_id", "google_redirect_uri"}
+            in {
+                "telegram_owner_id",
+                "pi_model",
+                "image_model",
+                "google_client_id",
+                "google_redirect_uri",
+            }
         ):
             new = None
         elif name in ("tariffs", "parallel_rates"):
@@ -233,6 +248,9 @@ class Wizard:
             "parallel_rates",
             "tariffs",
             "timezone",
+            "coder",
+            "pi_model",
+            "coding_seconds",
         ]
         index = 0
         while True:
@@ -263,6 +281,15 @@ class Wizard:
                 self.choose_model(name)
             elif name == "voice_mode":
                 self.voice()
+            elif name == "coder":
+                kind = self.screen.menu(
+                    "Исполнитель для разработки",
+                    ["Codex CLI", "Pi RPC", "Выключить"],
+                    "У каждого свой профиль. Режим выключения запрещает оба CLI.",
+                    "Выберите Pi только после настройки отдельного доступа и модели.",
+                )
+                if kind is not None:
+                    self.change(coder=("codex", "pi", "off")[kind])
             elif name == "parallel_region":
                 region = self.screen.menu("Регион Parallel", ["США", "Европа · без advanced"])
                 if region is not None:
@@ -270,6 +297,8 @@ class Wizard:
             else:
                 hints = {
                     "timezone": "Зона IANA, например Europe/Vienna.",
+                    "coding_seconds": "От 10 до 86 400 секунд.",
+                    "pi_model": "Провайдер/модель. Отдельный биллинг Pi. Минус выключит.",
                     "image_model": "Полный платный маршрут openrouter:автор/модель. Минус выключит.",
                     "background_budget_usd": "USD за 24 часа. Ноль запрещает платный фон.",
                     "tariffs": 'Заменит таблицу. JSON по образцу {"openai:ID":{"context":64000,"input":1,"output":5}}. Укажите проверенные пределы и ставки за миллион токенов.',
@@ -376,6 +405,7 @@ class Wizard:
                 if s.parallel_api_key
                 else "без ключа Parallel"
             ),
+            f"Исполнитель · {s.coder} · {s.coding_seconds} с · Pi {s.pi_model or 'выкл.'}",
             "Изменения · " + (", ".join(names) or "только проверка и инициализация"),
         ]
         for key in KEYS:
@@ -428,6 +458,7 @@ class Wizard:
                 "Привязать Telegram",
                 "Войти в Google · выбрать права",
                 "Проба беседы · " + payment(route),
+                "Войти в Codex CLI · исполнитель",
             ],
             *connected(current, self.choices),
             "Для входа нужен приватный терминал.",
@@ -475,6 +506,7 @@ class Wizard:
             "Для привязки будут получены обновления отдельного бота. Понадобится код из терминала.",
             f"Google · чтение Gmail и календаря. Выбор · {rights}. Любое действие требует согласия в чате. На VPS нужен SSH-туннель до порта на 127.0.0.1.",
             f"{route} · {payment(route)}. Два запроса с искусственным словом, без личных данных. Требуется GANESHA_LIVE_TESTS и для API лимит с тарифом.",
+            "Отдельный вход для разработки по подписке. Он заменит авторизацию исполнителя. Профиль беседы сохранится.",
         ][n]
         if not self.screen.confirm("Подтверждение подключения", prompt, action="Начать"):
             return

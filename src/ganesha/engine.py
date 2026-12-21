@@ -34,6 +34,9 @@ from .tools import (
 from .turns import arguments, decode, problem
 from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
 
+# Их журнал уже различает поручения и поправки по входу владельца.
+JOURNALED = CONFIRMED + PREPARED + ("coding_control", "start_coding")
+
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
     row = db.execute(
@@ -56,7 +59,7 @@ def following_actions(
     keys = []
     for call in calls:
         tool = tools.get(call.tool_name)
-        if tool and tool.effect == "write" and tool.name not in CONFIRMED + PREPARED:
+        if tool and tool.effect == "write" and tool.name not in JOURNALED:
             try:
                 keys.append(tool.model_validate(arguments(call)).action_key(settings))
             except (ValueError, OSError, RuntimeError):
@@ -242,7 +245,7 @@ async def invoke(
         else:
             action = (
                 await asyncio.to_thread(tool.action_key, ctx.settings)
-                if effect == "write" and tool.name not in CONFIRMED + PREPARED
+                if effect == "write" and tool.name not in JOURNALED
                 else None
             )
             following = (
@@ -386,6 +389,11 @@ class Engine:
                 tools.pop("apply_mail", None)
             if kind not in ("event", "create", "delete", "accept", "decline", "move", "edit"):
                 tools.pop("apply_event", None)
+        if "coding_status" in tools:
+            from .coding import options
+
+            coding_guide = await self.store.run(lambda db: options(db, job, tools))
+            instructions += "\n\n" + coding_guide
         if "mcp_info" in tools:
             await self.store.run(lambda db: mcp_tools.options(db, job, tools))
             instructions += "\n\n" + mcp_tools.GUIDE

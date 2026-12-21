@@ -26,7 +26,30 @@ def stop(db: sqlite3.Connection, route: str) -> bool:
            AND job IN (SELECT id FROM inbox WHERE route=? AND actor='owner' AND status='done')""",
         (route, route),
     )
-    return bool(pending or outgoing.rowcount)
+    from .coding import cancel
+
+    cancelled = cancel(db, route)
+    return bool(pending or outgoing.rowcount or cancelled)
+
+
+def stop_request(db: sqlite3.Connection, route: str, job: int, target: str | None) -> str:
+    runs = [
+        int(row[0])
+        for row in db.execute(
+            """SELECT job FROM coding c JOIN inbox i ON i.id=c.job
+        WHERE i.route=? AND c.state IN ('queued','preparing','starting','running')""",
+            (route,),
+        )
+    ]
+    if target and target != "all":
+        if int(target) not in runs:
+            return "В этой теме нет активного поручения CLI с таким номером."
+        db.execute("UPDATE coding SET stop=1 WHERE job=?", (int(target),))
+        return "Запрошена остановка поручения №" + target + "."
+    if not target and len(runs) > 1:
+        return "Укажите поручение " + ", ".join(f"/stop {run}" for run in runs) + " или /stop all."
+    db.execute("UPDATE routes SET generation=? WHERE route=?", (job, route))
+    return "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
 
 
 def clear_menu(db: sqlite3.Connection, route: str) -> None:
@@ -122,7 +145,21 @@ def receive(
             (route,),
         ).fetchone()
     selecting = number and (to_menu or (not is_reply and shown and shown["immediate"]))
-    if not upload and (re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text):
+    coding_reply = bool(
+        item.reply_to
+        and not upload
+        and text not in ("/new", "/resume")
+        and not text.startswith("/stop")
+        and db.execute(
+            """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
+            WHERE n.job=? AND o.kind='coding' AND o.route=?
+              AND n.kind IN ('progress','permission','question','async')""",
+            (item.reply_to, route),
+        ).fetchone()
+    )
+    if not upload and (
+        coding_reply or re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text
+    ):
         item = item.model_copy(update={"actor": "control", "text": text})
     if not unquoted or upload or (is_reply and not item.reply_to):
         item = item.model_copy(update={"unquoted": False})
@@ -143,6 +180,11 @@ def receive(
             "INSERT INTO media(job,kind,file_id,name,size,album) VALUES (?,?,?,?,?,?)",
             (job, upload.kind, upload.file_id, upload.name, upload.size, upload.album),
         )
+    if coding_reply:
+        from .coding import receive as reply_to_coder
+
+        reply_to_coder(db, job, item)
+        return
     if item.actor == "owner":
         if unquoted and not upload and (not is_reply or item.reply_to):
             from .consent import capture
@@ -157,10 +199,8 @@ def receive(
     if text == "/new":
         switch(db, route, job, job)
         answer = "Новый разговор."
-    elif text == "/stop":
-        # Отказ 429 может вернуть уже начатую отправку в очередь после отмены.
-        db.execute("UPDATE routes SET generation=? WHERE route=?", (job, route))
-        answer = "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
+    elif match := re.fullmatch(r"/stop(?: (all|[1-9]\d{0,17}))?", text):
+        answer = stop_request(db, route, job, match[1])
     elif settings and re.match(r"^/model(?:\s|$)", text):
         answer = model_menu(db, settings, text[6:].strip())
     elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):

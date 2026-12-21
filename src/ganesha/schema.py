@@ -358,5 +358,42 @@ CREATE TABLE mcp_bindings (
     PRIMARY KEY (job,server)
 );
 """,
+    """
+CREATE TABLE coding (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    runner TEXT NOT NULL,
+    model TEXT,
+    folder TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    seconds INTEGER NOT NULL,
+    previous INTEGER REFERENCES inbox,
+    state TEXT NOT NULL DEFAULT 'queued',
+    stop INTEGER NOT NULL DEFAULT 0,
+    version TEXT,
+    pid INTEGER,
+    thread TEXT,
+    turn TEXT,
+    session_file TEXT,
+    baseline BLOB,
+    fingerprint TEXT,
+    changes TEXT,
+    events TEXT NOT NULL DEFAULT '[]',
+    answer TEXT,
+    exit_code INTEGER,
+    stamp INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE UNIQUE INDEX coding_project ON coding(identity)
+    WHERE state IN ('queued','preparing','starting','running','check');
+CREATE TABLE coding_notes (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    run INTEGER NOT NULL REFERENCES coding ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    packet TEXT,
+    reply INTEGER REFERENCES inbox,
+    used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX coding_replies ON coding_notes(run,used,reply);
+""",
 )
 VERSION = len(MIGRATIONS)

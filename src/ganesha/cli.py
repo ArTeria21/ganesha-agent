@@ -31,6 +31,12 @@ def status(db: sqlite3.Connection) -> str:
             "SELECT job FROM calls JOIN turns ON turns.id=calls.turn WHERE state='unknown' AND resolution IS NULL"
         )
     ]
+    coding = [
+        f"{r['job']} {r['runner']} · {r['state']}"
+        for r in db.execute(
+            "SELECT job,runner,state FROM coding WHERE state IN ('queued','preparing','starting','running','check')"
+        )
+    ]
     delivery = [
         f"{r['job']}/{r['part'] + 1} {r['state']}"
         for r in db.execute(
@@ -44,6 +50,7 @@ def status(db: sqlite3.Connection) -> str:
     return (
         f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
+        + ("\nПоручения CLI (ganesha inspect) · " + ", ".join(coding) if coding else "")
         + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
         + ("\nДоставка (задание/часть): " + ", ".join(delivery) if delivery else "")
         + (f"\nTelegram · следующий offset {seen['position']}" if seen else "")
@@ -197,6 +204,23 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     WHERE job=? AND state='unknown'""",
                 args.job,
             )
+            from .coding import summary
+
+            runs = await store.rows("SELECT * FROM coding WHERE job=?", args.job)
+            for run in runs:
+                print(
+                    json.dumps(
+                        {
+                            **summary(run),
+                            "changes": run["changes"],
+                            "pid": run["pid"],
+                            "thread": run["thread"],
+                            "turn": run["turn"],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
             changes = await store.rows(
                 """SELECT position,state,receipt,marker FROM actions WHERE job=? ORDER BY position""",
                 args.job,
@@ -225,7 +249,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 )
                 if changes:
                     print("Короткие формы", ", ".join(f"{step} {key}" for step, key in changes))
-            if not rows and not parts and not views and not changes:
+            if not rows and not parts and not views and not changes and not runs:
                 raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
                 if not row["response"]:

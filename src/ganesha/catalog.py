@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx2
 from pydantic import BaseModel
 
-from .codex_cli import app_server
+from .codex_cli import app_server, occupied
 from .config import Settings
 from .db import Database
 from .routing import PROVIDERS, split_model
@@ -181,7 +181,10 @@ async def refresh(store: Database, settings: Settings, provider: str) -> str:
     try:
         async with asyncio.timeout(40):
             if provider == "openai-codex":
-                rows = await codex_models(settings)
+                async with store.cli:
+                    if await occupied(store):
+                        return "Профиль CLI занят. Повторите обновление после остановки процесса."
+                    rows = await codex_models(settings)
             else:
                 key = (
                     settings.api_key(provider)

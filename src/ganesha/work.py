@@ -87,6 +87,10 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
 
 
 def resolve(db: sqlite3.Connection, job: int, outcome: str) -> None:
+    from .coding_worker import resolve as resolve_coding
+
+    if resolve_coding(db, job, outcome):
+        return
     if (
         outcome not in ("applied", "absent")
         or not db.execute(

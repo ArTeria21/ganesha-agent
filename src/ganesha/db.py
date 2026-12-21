@@ -106,6 +106,10 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute("SELECT job,skill,version,opened,revoked FROM skill_bindings LIMIT 0")
         db.execute("SELECT server,source,spec,enabled FROM mcp_servers LIMIT 0")
         db.execute("SELECT job,server,source,opened,revoked FROM mcp_bindings LIMIT 0")
+        db.execute("""SELECT job,runner,model,folder,identity,instruction,seconds,previous,state,stop,
+            version,pid,thread,turn,session_file,baseline,fingerprint,changes,events,answer,exit_code,stamp
+            FROM coding LIMIT 0""")
+        db.execute("SELECT job,run,kind,packet,reply,used FROM coding_notes LIMIT 0")
         with db:
             check_fts(db)
             if version < 8:
@@ -151,6 +155,7 @@ class Database:
         self.writes = asyncio.Lock()
         self.credentials: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.browser = asyncio.Lock()
+        self.cli = asyncio.Lock()
         self.programs = asyncio.Semaphore(2)
         self.readers = asyncio.Semaphore(4)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
