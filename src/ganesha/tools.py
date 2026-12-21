@@ -2,9 +2,11 @@ import asyncio
 import json
 import os
 import signal
+import sqlite3
 import sys
 import unicodedata
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -28,6 +30,9 @@ class Context:
     store: Database
     job: int
     message: Input
+    turn: int | None = None
+    ordinal: int | None = None
+    on_success: list[Callable[[sqlite3.Connection], None]] | None = None
 
 
 class ToolFailure(Exception):

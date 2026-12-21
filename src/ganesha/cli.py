@@ -76,7 +76,10 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     )
     if jobs:
         async with Router(settings, store) as model:
-            engine = Engine(settings, store, model)
+            from . import research
+            from .tools import LOCAL_TOOLS
+
+            engine = Engine(settings, store, model, (*LOCAL_TOOLS, *research.tools(settings)))
             for row in jobs:
                 await engine.run(row["id"])
     if not await show_local(store) or (text is None and not previous_ok):
@@ -88,6 +91,10 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
     create = command == "init"
     await asyncio.to_thread(settings.prepare, create=create)
     async with Database(settings.database, create=create) as store:
+        if command in {"init", "chat", "continue", "serve"}:
+            from .sources import expire
+
+            await asyncio.to_thread(expire, settings.home, settings.source_days)
         if command in {"pair", "serve"}:
             from .service import telegram
 
@@ -146,6 +153,10 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     print(result)
             else:
                 print(await store.run(lambda db: model_menu(db, settings, " ".join(args.words))))
+        elif command == "probe" and args.route == "parallel":
+            from .research import probe_parallel
+
+            print(await probe_parallel(settings, store))
         elif command == "probe":
             from .direct import Router, probe
 

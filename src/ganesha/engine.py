@@ -1,12 +1,14 @@
 import asyncio
 import os
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import partial
 
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart
 
+from . import research, sources
 from .config import Settings
 from .costs import Unavailable
 from .db import Database
@@ -199,6 +201,7 @@ async def invoke(
     effect: str,
     group: list[ToolCallPart],
 ) -> None:
+    on_success: list[Callable[[sqlite3.Connection], None]] = []
     call = group[index]
     implementation = tools.get(call.tool_name)
     state = "failed"
@@ -234,7 +237,9 @@ async def invoke(
             ):
                 return
             try:
-                result = await tool.execute(ctx)
+                result = await tool.execute(
+                    replace(ctx, turn=turn, ordinal=index, on_success=on_success)
+                )
                 state = "done"
             except asyncio.CancelledError:
                 if action:
@@ -251,7 +256,14 @@ async def invoke(
                     state, result = "unknown", UNCERTAIN
                 else:
                     result = f"Ошибка чтения ({type(exc).__name__})"
-    await ctx.store.run(lambda db: complete(db, ctx.job, turn, index, state, result, source))
+
+    def commit(db: sqlite3.Connection) -> None:
+        if state == "done":
+            for update in on_success:
+                update(db)
+        complete(db, ctx.job, turn, index, state, result, source)
+
+    await ctx.store.run(commit)
 
 
 @dataclass
@@ -306,6 +318,9 @@ class Engine:
     async def _loop(self, ctx: Context) -> None:
         job = ctx.job
         tools = {t.name: t for t in self.tools}
+        system = SYSTEM
+        if "open_source" in tools:
+            system += "\n" + await research.guide(self.settings)
         worker = asyncio.current_task()
         while (
             worker and not worker.cancelling() and await self.store.run(lambda db: active(db, job))
@@ -325,7 +340,9 @@ class Engine:
             messages, consumed = await self.store.run(
                 partial(history, job=job, model=model.name, media=media)
             )
-            messages.insert(0, ModelRequest([SystemPromptPart(SYSTEM)]))
+            if "open_source" in tools and (pictures := await sources.screenshots(ctx)):
+                messages.append(pictures)
+            messages.insert(0, ModelRequest([SystemPromptPart(system)]))
             response = await model.request(messages, [t.definition() for t in tools.values()])
             await self.store.run(
                 partial(

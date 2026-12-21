@@ -15,6 +15,12 @@ EDIT_INTERVAL = 2
 LIFETIME = 86400
 
 STEPS = {
+    "search": ("Ищу источники", "Поиск"),
+    "extract": ("Читаю страницы", "Чтение страниц"),
+    "research_python": ("Сверяю материалы", "Обработка материалов"),
+    "open_source": ("Проверяю источник", "Источник"),
+    "browse": ("Открываю браузер", "Просмотр страницы"),
+    "read_page": ("Читаю страницу", "Чтение страницы"),
     "open_media": ("Открываю вложение", "Вложение"),
     "remember_voice": ("Сохраняю заметку", "Заметка о голосе"),
     "generate_image": ("Создаю изображение", "Генерация изображения"),
@@ -74,6 +80,15 @@ def line(db: sqlite3.Connection, task: int) -> tuple[str, bool]:
     if not calls:
         return "Обдумываю ответ…", False
     last = calls[0]
+    if last["name"] in ("extract", "read_page", "research_python", "browse"):
+        summary = db.execute(
+            """SELECT count(*) FILTER (WHERE json_extract(s.data,'$.error') IS NULL),
+                    count(*) FROM sources s JOIN web w ON w.id=s.request
+                JOIN inbox i ON i.id=w.job WHERE i.task=? AND w.operation!='search' AND w.state='done'""",
+            (task,),
+        ).fetchone()
+        if summary[1]:
+            return f"Сверил {summary[0]} из {summary[1]} страниц…", False
     if last["state"] == "started":
         return STEPS.get(last["name"], ("Выполняю действие", ""))[0] + "…", False
     name = STEPS.get(last["name"], ("", "Действие"))[1]

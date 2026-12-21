@@ -155,5 +155,38 @@ CREATE TABLE media (
     heard INTEGER REFERENCES turns
 );
 """,
+    """
+CREATE TABLE web (
+    id INTEGER PRIMARY KEY,
+    job INTEGER REFERENCES inbox,
+    turn INTEGER,
+    ordinal INTEGER,
+    operation TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    sent_keys TEXT NOT NULL,
+    started INTEGER NOT NULL DEFAULT (unixepoch()),
+    state TEXT NOT NULL DEFAULT 'started',
+    charge INTEGER REFERENCES costs,
+    usage TEXT,
+    refs TEXT,
+    found INTEGER,
+    error TEXT,
+    FOREIGN KEY(turn,ordinal) REFERENCES calls
+);
+CREATE INDEX web_calls ON web(job,turn,ordinal,fingerprint);
+CREATE TABLE sources (
+    id INTEGER PRIMARY KEY,
+    request INTEGER NOT NULL REFERENCES web,
+    cache_key TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX source_versions ON sources(cache_key,request);
+CREATE TABLE research (
+    task INTEGER NOT NULL REFERENCES inbox,
+    name TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY(task,name)
+);
+""",
 )
 VERSION = len(MIGRATIONS)

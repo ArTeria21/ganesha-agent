@@ -9,6 +9,7 @@ from functools import partial
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
+from . import research
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .config import Settings
@@ -19,7 +20,7 @@ from .engine import Engine
 from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
 from .telegram import Address, download, identify, poll
-from .tools import LOCAL_TOOLS
+from .tools import LOCAL_TOOLS, Tool
 from .work import recover
 
 
@@ -81,7 +82,13 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
             async with Router(settings, store) as model:
-                tools = (*LOCAL_TOOLS, AttachFile, OpenMedia, RememberVoice)
+                tools: tuple[type[Tool], ...] = (
+                    *LOCAL_TOOLS,
+                    AttachFile,
+                    OpenMedia,
+                    RememberVoice,
+                    *research.tools(settings),
+                )
                 engine = Engine(
                     settings,
                     store,

@@ -80,6 +80,11 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute(
             "SELECT job,kind,file_id,name,size,album,mode,artifact,mime,seconds,charge,transcript,note,heard FROM media LIMIT 0"
         )
+        db.execute(
+            "SELECT id,job,turn,ordinal,operation,fingerprint,sent_keys,started,state,charge,usage,refs,found,error FROM web LIMIT 0"
+        )
+        db.execute("SELECT id,request,cache_key,data FROM sources LIMIT 0")
+        db.execute("SELECT task,name,data FROM research LIMIT 0")
         with db:
             check_fts(db)
         return db
@@ -95,6 +100,9 @@ class Database:
         self.retry_transient = False
         self.changed = asyncio.Event()
         self.writes = asyncio.Lock()
+        self.browser = asyncio.Lock()
+        self.programs = asyncio.Semaphore(2)
+        self.readers = asyncio.Semaphore(4)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
 
     def _start(self) -> None:

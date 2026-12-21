@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     )
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     google_api_key: SecretStr | None = Field(default=None, validation_alias="GOOGLE_API_KEY")
+    parallel_api_key: SecretStr | None = Field(default=None, validation_alias="PARALLEL_API_KEY")
+    parallel_region: Literal["us", "eu"] = "us"
+    parallel_rates: dict[str, Decimal] = Field(default_factory=dict)
+    source_days: int = Field(default=30, ge=1)
+    chromium: Path | None = None
     codex_cli: str = "codex"
     voice_mode: Literal["off", "stt", "native"] = "off"
     stt_model: str = "gpt-4o-mini-transcribe"
