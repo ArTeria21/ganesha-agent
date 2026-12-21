@@ -98,6 +98,12 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute(
             "SELECT job,position,turn,ordinal,fingerprint,marker,state,receipt FROM actions LIMIT 0"
         )
+        db.execute(
+            "SELECT id,skill,job,parent,created,origin,ref,digest,original,files,description,license,report FROM skill_versions LIMIT 0"
+        )
+        db.execute("SELECT job,digest FROM package_checks LIMIT 0")
+        db.execute("SELECT skill,version,enabled FROM skills LIMIT 0")
+        db.execute("SELECT job,skill,version,opened,revoked FROM skill_bindings LIMIT 0")
         with db:
             check_fts(db)
             if version < 8:

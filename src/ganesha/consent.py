@@ -167,7 +167,10 @@ def candidate(db: sqlite3.Connection, item: Input, before: int | None = None) ->
 
 
 def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
-    if item.actor != "owner" or not (choice := explicit(item.text)):
+    if item.actor != "owner" or not item.unquoted:
+        return
+    choice = explicit(item.text)
+    if not choice and len(item.text) > 48:
         return
     shown = candidate(db, item, job)
     before = (
@@ -176,6 +179,11 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
         else None
     )
     if not shown or not (seen := display(db, shown, before_message=before)):
+        return
+    from .skill_request import proposal
+
+    choice = Choice("skill") if proposal(item.text, seen.text) else choice
+    if not choice:
         return
     db.execute(
         """INSERT INTO decisions(job,shown,kind,choice,amount,digest,expires)

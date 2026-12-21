@@ -8,9 +8,9 @@ from functools import partial
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart, UserPromptPart
 
-from . import research, sources
+from . import research, skills, sources
 from .config import Settings
 from .context import snapshot
 from .context_request import ask
@@ -31,8 +31,8 @@ from .tools import (
     bind_source,
     folded,
 )
-from .turns import arguments, decode
-from .work import CONFIRMED, UNCERTAIN, active, claim, finish, settle
+from .turns import arguments, decode, problem
+from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -56,7 +56,7 @@ def following_actions(
     keys = []
     for call in calls:
         tool = tools.get(call.tool_name)
-        if tool and tool.effect == "write" and tool.name not in CONFIRMED:
+        if tool and tool.effect == "write" and tool.name not in CONFIRMED + PREPARED:
             try:
                 keys.append(tool.model_validate(arguments(call)).action_key(settings))
             except (ValueError, OSError, RuntimeError):
@@ -242,7 +242,7 @@ async def invoke(
         else:
             action = (
                 await asyncio.to_thread(tool.action_key, ctx.settings)
-                if effect == "write" and tool.name not in CONFIRMED
+                if effect == "write" and tool.name not in CONFIRMED + PREPARED
                 else None
             )
             following = (
@@ -289,9 +289,17 @@ async def invoke(
                     result = f"Ошибка чтения ({type(exc).__name__})"
 
     def commit(db: sqlite3.Connection) -> None:
-        if state == "done":
-            for update in on_success:
-                update(db)
+        if state == "done" and on_success:
+            db.execute("SAVEPOINT change")
+            try:
+                for update in on_success:
+                    update(db)
+            except Rejected as exc:
+                db.execute("ROLLBACK TO change")
+                complete(db, ctx.job, turn, index, "rejected", str(exc))
+                return
+            finally:
+                db.execute("RELEASE change")
         complete(db, ctx.job, turn, index, state, result, source)
 
     await ctx.store.run(commit)
@@ -331,7 +339,19 @@ class Engine:
             message = Input.model_validate_json(payload)
             if message.actor != "owner":
                 raise PermissionError
-            ctx = Context(self.settings, self.store, job, message)
+
+            async def review(prompt: str, data: str) -> str:
+                model = (
+                    await self.model.select(job) if isinstance(self.model, Router) else self.model
+                )
+                response = await model.request(
+                    [ModelRequest(parts=[SystemPromptPart(prompt), UserPromptPart(data)])], []
+                )
+                if problem(response) or response.tool_calls or not response.text:
+                    raise Rejected("Проверка не завершена. Пакет не установлен.")
+                return response.text
+
+            ctx = Context(self.settings, self.store, job, message, review=review)
             if self.download:
                 await prepare_media(ctx, self.download)
             await self._loop(ctx)
@@ -350,6 +370,8 @@ class Engine:
         job = ctx.job
         tools = {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
+        if "read_skill" in tools:
+            await self.store.run(lambda db: skills.options(db, job, tools))
         if "gmail" in tools:
             from .office import GUIDE
 
@@ -381,6 +403,11 @@ class Engine:
                 continue
             model = await self.model.select(job) if isinstance(self.model, Router) else self.model
             media, heard = await media_content(ctx, model.name) if self.download else ({}, ())
+            guide = (
+                await self.store.run(lambda db: skills.guide(db, job))
+                if "read_skill" in tools
+                else ""
+            )
             snap = await self.store.run(
                 partial(
                     snapshot,
@@ -388,7 +415,7 @@ class Engine:
                     model=model.name,
                     zone=self.settings.timezone,
                     now=now,
-                    instructions=instructions,
+                    instructions=(instructions + "\n\n" + guide).strip(),
                     media=media,
                 )
             )

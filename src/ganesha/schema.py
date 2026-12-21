@@ -307,5 +307,40 @@ CREATE TABLE actions (
     FOREIGN KEY(turn,ordinal) REFERENCES calls
 );
 """,
+    """
+CREATE TABLE package_checks (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    digest TEXT NOT NULL
+);
+CREATE TABLE skill_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill TEXT NOT NULL,
+    job INTEGER NOT NULL UNIQUE REFERENCES inbox,
+    parent INTEGER REFERENCES skill_versions ON DELETE SET NULL,
+    created INTEGER NOT NULL DEFAULT (unixepoch()),
+    origin TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    original TEXT NOT NULL,
+    files TEXT NOT NULL,
+    description TEXT NOT NULL,
+    license TEXT NOT NULL,
+    report TEXT NOT NULL
+);
+CREATE INDEX skill_history ON skill_versions(skill,id);
+CREATE TABLE skills (
+    skill TEXT PRIMARY KEY,
+    version INTEGER NOT NULL REFERENCES skill_versions ON DELETE CASCADE,
+    enabled INTEGER NOT NULL
+);
+CREATE TABLE skill_bindings (
+    job INTEGER NOT NULL REFERENCES inbox,
+    skill TEXT NOT NULL,
+    version INTEGER REFERENCES skill_versions ON DELETE SET NULL,
+    opened INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job,skill)
+);
+""",
 )
 VERSION = len(MIGRATIONS)

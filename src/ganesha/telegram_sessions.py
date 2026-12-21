@@ -124,6 +124,8 @@ def receive(
     selecting = number and (to_menu or (not is_reply and shown and shown["immediate"]))
     if not upload and (re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text):
         item = item.model_copy(update={"actor": "control", "text": text})
+    if not unquoted or upload or (is_reply and not item.reply_to):
+        item = item.model_copy(update={"unquoted": False})
     job, fresh = insert(db, source, item)
     if not fresh:
         return

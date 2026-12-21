@@ -23,6 +23,7 @@ from .inbox import Input
 from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
 from .memory import MEMORY_TOOLS
+from .skills import SKILL_TOOLS
 from .telegram import Address, download, identify, poll
 from .tools import LOCAL_TOOLS, Tool
 from .work import finish, recover
@@ -114,6 +115,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                 tools: tuple[type[Tool], ...] = (
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
+                    *SKILL_TOOLS,
                     *office.owner_tools(),
                     AttachFile,
                     OpenMedia,

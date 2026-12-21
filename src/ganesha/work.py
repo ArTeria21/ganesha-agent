@@ -3,6 +3,7 @@
 import sqlite3
 
 CONFIRMED = ("apply_mail", "apply_event")
+PREPARED = ("install_skill",)
 UNCERTAIN = "Результат действия неизвестен. Сверьте его перед повтором."
 
 
@@ -44,8 +45,8 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
     # Сам вызов может лишь читать данные. Ниже учитываем фактический старт записи.
     db.execute(
         """UPDATE calls SET state='cancelled',result='Вызов отменён' WHERE state='started'
-           AND name IN (?,?) AND turn IN (SELECT id FROM turns WHERE job=?)""",
-        (*CONFIRMED, job),
+           AND name IN (?,?,?) AND turn IN (SELECT id FROM turns WHERE job=?)""",
+        (*CONFIRMED, *PREPARED, job),
     )
     db.execute(
         """UPDATE calls SET
@@ -139,6 +140,12 @@ def recover(db: sqlite3.Connection) -> None:
     db.execute("UPDATE context_views SET state='unknown' WHERE state='sending'")
     db.execute("UPDATE costs SET state='unknown',error='Запрос прерван' WHERE state='reserved'")
     db.execute("UPDATE web SET state='unknown',error='Запрос прерван' WHERE state='started'")
+    # Подготовка пакета не переключает версию. Не платим ещё раз за прерванную проверку.
+    db.execute(
+        """UPDATE calls SET state='rejected',result='Проверка прервана, версия не установлена. Нужен новый запрос.'
+                  WHERE state='started' AND name IN (?)""",
+        PREPARED,
+    )
     # Подтверждённое действие возобновляется по журналу отдельных попыток.
     # До первой записи в журнале сетевых изменений быть не могло.
     db.execute(

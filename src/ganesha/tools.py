@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -33,6 +33,7 @@ class Context:
     turn: int | None = None
     ordinal: int | None = None
     on_success: list[Callable[[sqlite3.Connection], None]] | None = None
+    review: Callable[[str, str], Awaitable[str]] | None = None
 
 
 class ToolFailure(Exception):

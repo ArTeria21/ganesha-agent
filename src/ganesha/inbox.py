@@ -21,6 +21,7 @@ class Input(BaseModel):
     reply_to: int | None = None
     reply_part: int | None = None
     reply_media: int | None = None
+    unquoted: bool = True
 
     @field_validator("text")
     @classmethod

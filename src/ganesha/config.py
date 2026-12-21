@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     parallel_rates: dict[str, Decimal] = Field(default_factory=dict)
     source_days: int = Field(default=30, ge=1)
     chromium: Path | None = None
+    sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     codex_cli: str = "codex"
     voice_mode: Literal["off", "stt", "native"] = "off"
     stt_model: str = "gpt-transcribe"

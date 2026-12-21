@@ -84,13 +84,20 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
         async with Router(settings, store) as model:
             from . import office, research
             from .memory import MEMORY_TOOLS
+            from .skills import SKILL_TOOLS
             from .tools import LOCAL_TOOLS
 
             engine = Engine(
                 settings,
                 store,
                 model,
-                (*LOCAL_TOOLS, *MEMORY_TOOLS, *office.owner_tools(), *research.tools(settings)),
+                (
+                    *LOCAL_TOOLS,
+                    *MEMORY_TOOLS,
+                    *SKILL_TOOLS,
+                    *office.owner_tools(),
+                    *research.tools(settings),
+                ),
             )
             for row in jobs:
                 await engine.run(row["id"])

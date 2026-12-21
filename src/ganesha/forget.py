@@ -57,6 +57,19 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
         join(f"artifacts:{job}", f"event:{job}")
     for job, shown in db.execute("SELECT job,shown FROM decisions"):
         graph[f"event:{shown}"].add(f"event:{job}")
+    for parent, job in db.execute(
+        """SELECT a.job,b.job FROM skill_versions a JOIN skill_versions b ON b.parent=a.id
+           UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
+             ON p.version=v.id AND p.opened=1"""
+    ):
+        graph[f"event:{parent}"].add(f"event:{job}")
+    for parent, job in db.execute(
+        """SELECT j.value,t.job FROM calls c JOIN turns t ON t.id=c.turn,
+           json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
+           WHERE c.name IN ('skill_info','read_skill','install_skill') AND c.state='done'
+           AND j.key='skill_source_job' AND j.type='integer'"""
+    ):
+        graph[f"event:{parent}"].add(f"event:{job}")
     for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
         join(f"source:{source}", f"event:{job}")
     for rev, prior, job, refs in db.execute(
@@ -210,7 +223,27 @@ def clean_files(db: sqlite3.Connection, path: Path, record: Data) -> None:
                 file.unlink(missing_ok=True)
 
 
+def remaining_skills(db: sqlite3.Connection, record: Data) -> dict[str, int]:
+    jobs = [j[0] for j in record["jobs"]]
+    parents = dict(
+        db.execute(
+            "SELECT id,parent FROM skill_versions WHERE job IN (SELECT value FROM json_each(?))",
+            (text(jobs),),
+        )
+    )
+    result = {}
+    for name, current in db.execute("SELECT skill,version FROM skills"):
+        version = current
+        while version in parents:
+            version = parents[version]
+        if version and version != current:
+            result[name] = version
+    return result
+
+
 def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
+    for name, version in remaining_skills(db, record).items():
+        db.execute("UPDATE skills SET version=? WHERE skill=?", (version, name))
     # Не удаляем ID входа, квитанции, состояния вызовов и хэши эффектов.
     for job, source, external, route, actor in record["jobs"]:
         # Резервная копия может быть старше самого входа. Защита от повтора нужна и тогда.
@@ -250,6 +283,8 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
                     state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job=?""",
             (job,),
         )
+        db.execute("DELETE FROM skill_bindings WHERE job=?", (job,))
+        db.execute("DELETE FROM skill_versions WHERE job=?", (job,))
         db.execute("DELETE FROM context_views WHERE job=?", (job,))
         db.execute(
             """DELETE FROM continuations WHERE source IN (SELECT id FROM turns WHERE job=?1)
@@ -320,6 +355,11 @@ def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str |
             (job,),
         ).fetchone()
         lines.append(f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}")
+    for job, *_ in record["jobs"]:
+        for name, version in db.execute("SELECT skill,id FROM skill_versions WHERE job=?", (job,)):
+            lines.append(f"Навык {name}, редакция {version} также будет удалена.")
+    for name, version in remaining_skills(db, record).items():
+        lines.append(f"Навык {name} вернётся к редакции {version}. Состояние включения сохранится.")
     for revision in record["revisions"]:
         key, kind, stamp, body = db.execute(
             "SELECT name,kind,datetime(written,'unixepoch'),body FROM memories WHERE id=?",
