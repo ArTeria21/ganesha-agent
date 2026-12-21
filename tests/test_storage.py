@@ -197,3 +197,93 @@ async def test_migrate_old_inbox_without_losing_offset(tmp_path: Path) -> None:
         assert await position(store, "bot") == 52
         assert await accept(store, "bot", [message(51)]) == [1]
         assert len(await store.rows("SELECT * FROM inbox WHERE status='queued'")) == 1
+
+
+async def test_migrate_deliveries_with_ack_and_delay(tmp_path: Path) -> None:
+    from ganesha.db import APP_ID
+    from ganesha.schema import MIGRATIONS
+
+    path = tmp_path / "v3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(
+            "".join(MIGRATIONS[:3]) + f"PRAGMA application_id={APP_ID};PRAGMA user_version=3;"
+        )
+        db.execute("INSERT INTO offsets VALUES ('bot',52)")
+        db.execute(
+            "INSERT INTO inbox(source, external_id, route, actor, payload,status) VALUES ('bot','51','topic1','owner',?,'done')",
+            (message(51).model_dump_json(),),
+        )
+        db.executemany(
+            "INSERT INTO outbox(job,part,route,body,state,message_id,retry_at) VALUES (1,?,'topic1',?,?,?,?)",
+            [(0, "первый", "sent", "24", 0), (1, "второй", "pending", None, 20.5)],
+        )
+        db.commit()
+    async with Database(path, create=True) as db:
+        assert await position(db, "bot") == 52
+        assert [
+            tuple(r)
+            for r in await db.rows(
+                "SELECT state,message_id,retry_at,file_id FROM outbox ORDER BY part"
+            )
+        ] == [("sent", "24", 0, None), ("pending", None, 20.5, None)]
+
+
+async def test_darwin_v3_effect_remains_blocked_after_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    import sys
+    import unicodedata
+    from hashlib import sha256
+
+    from ganesha.db import APP_ID
+    from ganesha.engine import begin
+    from ganesha.schema import MIGRATIONS
+    from ganesha.tools import Shell, WriteFile
+
+    settings = Settings(home=tmp_path / "home")
+    settings.prepare()
+    project = settings.workspace / "Project"
+    project.mkdir()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "pathconf", lambda path, key: 1)
+
+    def v3_key(name: str, path: Path, text: str) -> str:
+        key = unicodedata.normalize("NFC", str(path.resolve())).casefold()
+        return sha256(json.dumps([name, key, text]).encode()).hexdigest()
+
+    tool = Shell(command="printf x >> count", cwd="Project")
+    before = v3_key("shell", project, tool.command)
+    with closing(sqlite3.connect(settings.database)) as db:
+        settings.database.chmod(0o600)
+        db.executescript(
+            "".join(MIGRATIONS[:3]) + f"PRAGMA application_id={APP_ID};PRAGMA user_version=3;"
+        )
+        for number, status in [(1, "uncertain"), (2, "running")]:
+            db.execute(
+                "INSERT INTO inbox(source, external_id, route, actor,payload,status) VALUES ('bot',?,'topic1','owner',?,?)",
+                (str(number), message(number).model_dump_json(), status),
+            )
+            db.execute(
+                "INSERT INTO turns(job,model,response,digest) VALUES (?,'test',X'00','test')",
+                (number,),
+            )
+            db.execute(
+                "INSERT INTO calls(turn,ordinal,call_id,name,effect,state,action) VALUES (?,0,?,'shell','write',?,?)",
+                (
+                    number,
+                    str(number),
+                    "unknown" if number == 1 else "pending",
+                    before if number == 1 else None,
+                ),
+            )
+        db.commit()
+    async with Database(settings.database, create=True) as store:
+        key = tool.action_key(settings)
+        assert not await store.run(lambda c: begin(c, 2, 2, 0, key))
+        assert (
+            "сверьте задание 1" in (await store.rows("SELECT answer FROM inbox WHERE id=2"))[0][0]
+        )
+    write = WriteFile(path="Project/Note", text="text")
+    assert write.action_key(settings) == v3_key("write_file", project / "Note", write.text)

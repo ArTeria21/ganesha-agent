@@ -6,44 +6,21 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
-import regex
 from aiogram import Bot
 from aiogram.exceptions import (
     TelegramBadRequest,
+    TelegramEntityTooLarge,
     TelegramForbiddenError,
     TelegramNotFound,
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
+from aiogram.types import BufferedInputFile, MessageEntity
 
+from .artifacts import AttachFile, document_info
 from .db import Database
+from .formatting import formatted, markup
 from .telegram import Address
-
-
-def split_text(text: str, limit: int = 4096) -> list[str]:
-    """Резать по границам графем. Лимит в единицах UTF-16 консервативен."""
-    if len(text.encode("utf-16-le")) <= limit * 2:
-        return [text]
-    parts = []
-    units = start = boundary = 0
-    for match in regex.finditer(r"\X", text):
-        size = len(match[0].encode("utf-16-le")) // 2
-        if size > limit:
-            raise ValueError("Одна графема превышает лимит Telegram")
-        if units + size > limit:
-            end = boundary if boundary > start else match.start()
-            parts.append(text[start:end])
-            start = end
-            units = len(text[start : match.start()].encode("utf-16-le")) // 2
-            if units + size > limit:
-                parts.append(text[start : match.start()])
-                start = match.start()
-                units = 0
-        units += size
-        if match[0].isspace() and units > limit // 2:
-            boundary = match.end()
-    parts.append(text[start:])
-    return parts
 
 
 @dataclass(frozen=True)
@@ -52,6 +29,8 @@ class Outgoing:
     part: int
     text: str
     topic: int | None
+    kind: str
+    formatting: str | None = None
 
 
 def mark(
@@ -60,18 +39,80 @@ def mark(
     part: int,
     state: str,
     error: str | None = None,
+    *,
     message_id: str | None = None,
     retry: int = 0,
+    file_id: str | None = None,
+    plain: bool = False,
 ) -> None:
-    db.execute(
-        """UPDATE outbox SET state=?,error=?,message_id=?,retry_at=?
-                  WHERE job=? AND part=? AND state='sending'""",
-        (state, error, message_id, time.time() + retry if retry else 0, job, part),
+    if (
+        message_id
+        and db.execute(
+            "SELECT 1 FROM outbox WHERE route=(SELECT route FROM inbox WHERE id=?) AND message_id=?",
+            (job, message_id),
+        ).fetchone()
+    ):
+        state, error = "unknown", "Номер сообщения уже использован"
+        message_id = file_id = None
+    changed = db.execute(
+        """UPDATE outbox SET state=?,error=?,message_id=?,retry_at=?,file_id=?,
+                  kind=CASE WHEN ? THEN 'plain' ELSE kind END
+                  WHERE job=? AND part=? AND (state='sending' OR (state='pending' AND ?='failed'))""",
+        (
+            state,
+            error,
+            message_id,
+            time.time() + retry if retry else 0,
+            file_id,
+            plain,
+            job,
+            part,
+            state,
+        ),
     )
-    if state in ("unknown", "failed"):
+    if changed.rowcount and state in ("unknown", "failed"):
         db.execute(
             """UPDATE outbox SET state='cancelled' WHERE job=? AND state='pending'""", (job,)
         )
+
+
+def documents(db: sqlite3.Connection, job: int) -> list[str]:
+    """Для каждого пути выбрать только последнюю попытку, даже если она не удалась."""
+    rows = db.execute(
+        """SELECT result FROM (
+            SELECT c.result,c.state,c.turn,c.ordinal,
+                   row_number() OVER (PARTITION BY c.target ORDER BY c.turn DESC,c.ordinal DESC) AS recent
+            FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=? AND c.name=? AND c.target IS NOT NULL
+        ) WHERE recent=1 AND state='done' ORDER BY turn,ordinal""",
+        (job, AttachFile.name),
+    )
+    return [r[0] for r in rows]
+
+
+def prepare_parts(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, str | None]:
+    """Сохранить порядок и исходный текст каждой части перед первой передачей."""
+    job = row["job"]
+    try:
+        parts = [(row["kind"], value, data) for value, data in formatted(row["body"])]
+    except ValueError:
+        parts = [
+            ("text", "Длинный фрагмент не помещается в сообщение. Полный ответ в файле.", None),
+            ("answer", row["body"], None),
+        ]
+    if not parts:
+        raise ValueError("Нет видимого текста")
+    if row["actor"] == "owner" and row["status"] == "done":
+        parts.extend(("document", payload, None) for payload in documents(db, job))
+    _, body, style = parts[0]
+    db.execute("UPDATE outbox SET body=?,markup=? WHERE job=? AND part=0", (body, style, job))
+    db.executemany(
+        "INSERT INTO outbox(job,part,route,kind,body,markup) VALUES (?,?,?,?,?,?)",
+        [
+            (job, i, row["route"], kind, value, data)
+            for i, (kind, value, data) in enumerate(parts[1:], 1)
+        ],
+    )
+    return body, style
 
 
 def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | int | None:
@@ -95,21 +136,25 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | int
     delay = float(row["retry_at"]) - time.time()
     if delay > 0:
         return math.ceil(delay)
+    # Документ читается с диска до отметки о начале внешнего действия.
+    kind = row["kind"]
+    if kind in ("document", "answer"):
+        return Outgoing(job, part, body, topic, row["kind"])
     db.execute("UPDATE outbox SET state='sending' WHERE job=? AND part=?", (job, part))
-    if not part:
+    style = row["markup"]
+    if (
+        not part
+        and not style
+        and not db.execute("SELECT 1 FROM outbox WHERE job=? AND part>0", (job,)).fetchone()
+    ):
         try:
-            pieces = split_text(body)
+            body, style = prepare_parts(db, row)
         except ValueError:
-            mark(db, job, part, "failed", "Слишком длинный символ")
+            mark(db, job, part, "failed", "Ошибка деления текста или описания файла")
             return 0
-        if len(pieces) > 1:
-            body = pieces[0]
-            db.execute("UPDATE outbox SET body=? WHERE job=? AND part=0", (body, job))
-            db.executemany(
-                "INSERT INTO outbox(job,part,route,body) VALUES (?,?,?,?)",
-                [(job, i, route, piece) for i, piece in enumerate(pieces[1:], 1)],
-            )
-    return Outgoing(job, part, body, topic)
+    if row["actor"] != "owner" or row["status"] != "done":
+        kind = "plain"
+    return Outgoing(job, part, body, topic, kind, style)
 
 
 async def deliver(bot: Bot, store: Database, address: Address, route: str) -> int | None:
@@ -117,16 +162,62 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
     if not isinstance(outgoing, Outgoing):
         return outgoing
     state = "sent"
-    message_id = error = None
+    message_id = error = file_id = None
     retry = 0
-    try:
-        result = await bot.send_message(
-            chat_id=address.owner,
-            message_thread_id=outgoing.topic,
-            text=outgoing.text,
-            parse_mode=None,
-            disable_web_page_preview=True,
+    plain = False
+    document = None
+    entities: list[MessageEntity] = []
+    if outgoing.kind in ("document", "answer"):
+        try:
+            document = document_info(outgoing.kind, outgoing.text)
+            data = (
+                outgoing.text.encode()
+                if outgoing.kind == "answer"
+                else await asyncio.to_thread(document.load, store.path.parent)
+            )
+        except (ValueError, OSError):
+            await store.run(
+                lambda db: mark(
+                    db,
+                    outgoing.job,
+                    outgoing.part,
+                    "failed",
+                    "Подготовленная версия файла недоступна",
+                )
+            )
+            return 0
+        # Пока шло чтение, /stop мог отменить ещё ожидающую часть.
+        started = await store.execute(
+            """UPDATE outbox SET state='sending' WHERE job=? AND part=? AND state='pending'
+               AND EXISTS (SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route
+                           WHERE i.id=outbox.job AND i.generation=r.generation AND i.status='done')""",
+            outgoing.job,
+            outgoing.part,
         )
+        if not started:
+            return 0
+    try:
+        if document:
+            result = await bot.send_document(
+                chat_id=address.owner,
+                message_thread_id=outgoing.topic,
+                document=BufferedInputFile(data, filename=document.name),
+                disable_content_type_detection=True,
+                request_timeout=60 + math.ceil(document.size / 100_000),
+                caption=f"Задание {outgoing.job} · SHA-256 {document.digest}",
+            )
+        else:
+            body = outgoing.text
+            if outgoing.kind == "text" and outgoing.formatting:
+                body, entities = markup.validate_json(outgoing.formatting)
+            result = await bot.send_message(
+                chat_id=address.owner,
+                message_thread_id=outgoing.topic,
+                text=body,
+                entities=entities or None,
+                parse_mode=None,
+                disable_web_page_preview=True,
+            )
         if (
             result.chat.id != address.owner
             or result.chat.type != "private"
@@ -134,23 +225,79 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
             or result.message_id <= 0
         ):
             state, error = "unknown", "Нет подтверждения адреса или номера"
+        elif document and (
+            not result.document
+            or not result.document.file_id
+            or result.document.file_size not in (None, document.size)
+        ):
+            state, error = "unknown", "Нет подтверждения документа"
         else:
             message_id = str(result.message_id)
+            if result.document and document:
+                file_id = result.document.file_id
     except TelegramRetryAfter as exc:
         state, error, retry = "pending", "Ограничение частоты", max(1, exc.retry_after)
+    except TelegramBadRequest as exc:
+        if entities and "can't parse entities" in exc.message.lower():
+            plain = True
+            state, error = "pending", "Разметка отклонена"
+        else:
+            state, error = "failed", type(exc).__name__
     except (
-        TelegramBadRequest,
         TelegramForbiddenError,
         TelegramUnauthorizedError,
         TelegramNotFound,
+        TelegramEntityTooLarge,
     ) as exc:
         state, error = "failed", type(exc).__name__
     except Exception as exc:  # noqa: BLE001 — обрыв мог произойти после приёма Telegram
         state, error = "unknown", type(exc).__name__
     await store.run(
-        lambda db: mark(db, outgoing.job, outgoing.part, state, error, message_id, retry)
+        lambda db: mark(
+            db,
+            outgoing.job,
+            outgoing.part,
+            state,
+            error,
+            message_id=message_id,
+            retry=retry,
+            file_id=file_id,
+            plain=plain,
+        )
     )
     return retry
+
+
+def retry_delivery(
+    db: sqlite3.Connection, job: int, *, received: int | None = None, missing: int | None = None
+) -> None:
+    """Сверять только указанную владельцем часть. Отправкой по-прежнему владеет служба."""
+    row = db.execute(
+        """SELECT o.state,o.part FROM inbox i JOIN routes r ON i.route=r.route JOIN outbox o ON i.id=o.job
+        WHERE i.id=? AND i.status='done' AND i.actor='owner' AND i.generation=r.generation
+        AND o.state IN ('failed','unknown') AND NOT EXISTS (
+            SELECT 1 FROM outbox WHERE job=i.id AND state IN ('sending','pending')) ORDER BY o.part LIMIT 1""",
+        (job,),
+    ).fetchone()
+    if not row:
+        raise RuntimeError("Нет отклонённой доставки активной беседы. Проверьте статус и чат.")
+    part = row["part"]
+    if row["state"] == "unknown":
+        if (received, missing) not in ((part + 1, None), (None, part + 1)):
+            raise RuntimeError(
+                f"Сверьте часть {part + 1} в чате. Укажите --received или --missing и её номер."
+            )
+        if received:
+            db.execute(
+                "UPDATE outbox SET state='verified',error=NULL WHERE job=? AND part=?", (job, part)
+            )
+    elif received is not None or missing is not None:
+        raise RuntimeError("Часть отклонена. Для повтора не нужна сверка.")
+    db.execute(
+        """UPDATE outbox SET state='pending',error=NULL,retry_at=0
+           WHERE job=? AND part>=? AND state IN ('failed','unknown','cancelled')""",
+        (job, part),
+    )
 
 
 async def sender(bot: Bot, store: Database, address: Address, route: str) -> None:

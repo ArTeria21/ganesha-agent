@@ -87,5 +87,11 @@ CREATE TABLE routes (
     choices TEXT
 );
 """,
+    """
+ALTER TABLE calls ADD COLUMN target TEXT;
+ALTER TABLE calls ADD COLUMN requested TEXT;
+ALTER TABLE outbox ADD COLUMN file_id TEXT;
+ALTER TABLE outbox ADD COLUMN markup TEXT;
+""",
 )
 VERSION = len(MIGRATIONS)

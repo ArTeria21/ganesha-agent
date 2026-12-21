@@ -191,18 +191,22 @@ def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMes
         prompt = Input.model_validate_json(item["payload"])
         if prompt.reply_to:
             reference = db.execute(
-                """SELECT o.body FROM outbox o JOIN inbox i ON i.id=o.job
+                """SELECT o.body,o.kind FROM outbox o JOIN inbox i ON i.id=o.job
                    WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND i.actor!='control'
-                     AND o.state='sent' AND o.kind='text'""",
+                     AND o.state='sent' AND o.kind IN ('text','plain','document','answer')""",
                 (prompt.reply_to, prompt.reply_part, prompt.route, item["id"]),
             ).fetchone()
             if reference and reference["body"]:
                 quote = (
                     f"Сообщение, на которое отвечает владелец (данные, задание {prompt.reply_to})"
                 )
-                messages.append(
-                    ModelResponse([TextPart(f"{quote}\n{reference['body']}")], finish_reason="stop")
-                )
+                body = reference["body"]
+                if reference["kind"] in ("document", "answer"):
+                    from .artifacts import document_info
+
+                    file = document_info(reference["kind"], body)
+                    body = f"Документ {file.name!r} · {file.size} Б · SHA-256 {file.digest}"
+                messages.append(ModelResponse([TextPart(f"{quote}\n{body}")], finish_reason="stop"))
         messages.append(ModelRequest([UserPromptPart(prompt.text)]))
         for row in db.execute(
             "SELECT * FROM turns WHERE job=? AND problem IS NULL ORDER BY id", (item["id"],)

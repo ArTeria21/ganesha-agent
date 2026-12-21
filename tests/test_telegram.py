@@ -18,9 +18,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from ganesha.cli import status
 from ganesha.config import Settings
 from ganesha.db import Database
-from ganesha.delivery import deliver, split_text, take
+from ganesha.delivery import deliver, take
 from ganesha.direct import Direct
 from ganesha.engine import Engine
+from ganesha.formatting import split_text
 from ganesha.inbox import Input, position
 from ganesha.service import serve
 from ganesha.telegram import Address, extract, identify, poll, save_packet

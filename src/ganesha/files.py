@@ -3,10 +3,34 @@ import tempfile
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
-from stat import S_IMODE
+from stat import S_IMODE, S_ISREG
 from threading import Lock
 
 _replace_lock = Lock()
+
+
+def read_regular(path: Path, limit: int, *, object_store: bool = False) -> bytes:
+    """Открыть разрешённый абсолютный путь без следования подменённым ссылкам."""
+    if not path.is_absolute() or ".." in path.parts or not path.name:
+        raise PermissionError
+    with ExitStack() as cleanup:
+        fd = os.open(path.anchor, os.O_DIRECTORY)
+        cleanup.callback(os.close, fd)
+        # Достаточно права прохода. Чтение списка файлов не требуется.
+        search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+        for folder in path.parts[1:-1]:
+            fd = os.open(folder, search | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            cleanup.callback(os.close, fd)
+        if object_store and os.fstat(fd).st_mode & 0o077:
+            raise PermissionError
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        cleanup.callback(os.close, fd)
+        info = os.fstat(fd)
+        # В приватном хранилище после сбоя публикации может остаться временное имя.
+        if not S_ISREG(info.st_mode) or (info.st_nlink > 1 and not object_store):
+            raise PermissionError
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            return file.read(limit + 1)
 
 
 def atomic_write(path: Path, data: bytes, *, previous: str | None = None) -> None:

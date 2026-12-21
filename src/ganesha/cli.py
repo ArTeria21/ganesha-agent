@@ -19,7 +19,7 @@ def status(db: sqlite3.Connection) -> str:
     counts = db.execute("SELECT status,count(*) FROM inbox GROUP BY status")
     jobs = ", ".join(f"{key}={count}" for key, count in counts) or "нет"
     pending = db.execute(
-        "SELECT count(*) FROM outbox WHERE state NOT IN ('sent','cancelled')"
+        "SELECT count(*) FROM outbox WHERE state NOT IN ('sent','verified','cancelled')"
     ).fetchone()[0]
     unknown = [
         str(r[0])
@@ -93,10 +93,20 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             await telegram(store, settings, pair=command == "pair")
         elif command in {"chat", "continue"}:
             await local_chat(store, settings, getattr(args, "text", None))
-        elif command in {"inspect", "resolve"}:
+        elif command in {"inspect", "resolve", "retry-delivery"}:
             from .turns import arguments, decode
 
             await store.run(recover)
+            if command == "retry-delivery":
+                from .delivery import retry_delivery
+
+                await store.run(
+                    lambda c: retry_delivery(
+                        c, args.job, received=args.received, missing=args.missing
+                    )
+                )
+                print("Состояние доставки обновлено. Для досылки запустите ganesha serve.")
+                return
             if command == "resolve":
                 await store.run(lambda c: resolve(c, args.job, args.outcome))
                 print("Результат сверки сохранён. Никаких действий не выполнялось.")
@@ -106,11 +116,26 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     WHERE job=? AND state='unknown'""",
                 args.job,
             )
-            if not rows:
-                raise RuntimeError("У задания нет действий с неизвестным результатом")
+            parts = await store.rows(
+                """SELECT part,kind,state,message_id,error,body FROM outbox
+                WHERE job=? AND route LIKE 'telegram:%' ORDER BY part""",
+                args.job,
+            )
+            if not rows and not parts:
+                raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
                 call = decode(row).tool_calls[row["ordinal"]]
                 print(call.tool_name, repr(arguments(call)), row["resolution"] or "нужна сверка")
+            for part in parts:
+                label = "Текст"
+                if part["kind"] in ("document", "answer"):
+                    from .artifacts import document_info
+
+                    file = document_info(part["kind"], part["body"])
+                    label = f"{file.name!r} · {file.size} Б · SHA-256 {file.digest}"
+                print(
+                    f"{part['part'] + 1}. {label} · {part['state']} · {part['message_id'] or part['error'] or '—'}"
+                )
         elif command == "login":
             from .direct import login
 
@@ -128,6 +153,11 @@ def main() -> None:
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
     commands.add_parser("inspect").add_argument("job", type=int)
+    retry = commands.add_parser("retry-delivery")
+    retry.add_argument("job", type=int)
+    check = retry.add_mutually_exclusive_group()
+    check.add_argument("--received", type=int, metavar="PART")
+    check.add_argument("--missing", type=int, metavar="PART")
     mark = commands.add_parser("resolve")
     mark.add_argument("job", type=int)
     mark.add_argument("outcome", choices=("applied", "absent"))

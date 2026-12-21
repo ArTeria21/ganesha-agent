@@ -16,7 +16,7 @@ from pydantic_ai.tools import ToolDefinition
 
 from .config import Settings
 from .db import Database
-from .files import atomic_write
+from .files import atomic_write, read_regular
 from .inbox import Input
 
 OUTPUT_LIMIT = 65536
@@ -38,9 +38,31 @@ class Rejected(ToolFailure):
     """Проверка отклонила действие до изменения среды. Текст безопасен для модели."""
 
 
+@dataclass(frozen=True)
+class FileSource:
+    requested: str
+    path: Path | None = None
+    target: str | None = None
+
+
+def bind_source(settings: Settings, name: str) -> FileSource:
+    """Фиксируем имя и цель один раз, до проверки остальных аргументов инструмента."""
+    raw = Path(name)
+    try:
+        expanded = raw.expanduser()
+        raw = settings.workspace / expanded
+        # Даже абсолютный путь может проходить через ссылку на workspace.
+        path = (settings.project_root() / expanded).resolve()
+        return FileSource(source_key(raw), path, source_key(path))
+    except (OSError, ValueError, RuntimeError):
+        return FileSource(normalized(raw))
+
+
 class Tool(BaseModel, ABC):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: ClassVar[str]
+    file_parameter: ClassVar[str | None] = None
+    _source: FileSource | None = None
     effect: ClassVar[Literal["read", "write"]] = "write"
 
     @classmethod
@@ -57,10 +79,12 @@ class Tool(BaseModel, ABC):
     async def execute(self, ctx: Context) -> str: ...
 
 
-def project_path(settings: Settings, name: str) -> Path:
+def project_path(settings: Settings, name: str, *, source: FileSource | None = None) -> Path:
     raw = Path(name).expanduser()
-    root = settings.workspace.resolve()
-    path = (root / raw).resolve()
+    root = settings.project_root()
+    path = source.path if source else (root / raw).resolve()
+    if path is None:
+        raise PermissionError("Не удалось проверить источник")
     if not raw.is_absolute() and not path.is_relative_to(root):
         raise PermissionError("Выход за workspace требует абсолютного пути проекта")
     if any(
@@ -83,7 +107,33 @@ def project_path(settings: Settings, name: str) -> Path:
     return path
 
 
+def normalized(path: Path) -> str:
+    return unicodedata.normalize("NFC", str(path)) if sys.platform == "darwin" else str(path)
+
+
+def folded(name: str) -> str:
+    # Только прежний том определяет, можно ли игнорировать регистр при сверке.
+    return "i:" + name.casefold()
+
+
+def insensitive(path: Path) -> bool:
+    if sys.platform == "darwin":
+        for directory in path.parents:
+            try:
+                # Darwin sys/unistd.h, _PC_CASE_SENSITIVE. В Python нет именованной константы.
+                return os.pathconf(directory, 11) == 0
+            except OSError:
+                continue  # После удаления папки смотрим ближайшего доступного родителя.
+    return False
+
+
+def source_key(path: Path) -> str:
+    name = normalized(path)
+    return folded(name) if insensitive(path) else name
+
+
 def path_key(settings: Settings, name: str) -> str:
+    # Формат ключа журнала с версии 2. Смена формата может повторить уже начатое действие.
     path = str((settings.workspace / Path(name).expanduser()).resolve())
     return unicodedata.normalize("NFC", path).casefold() if sys.platform == "darwin" else path
 
@@ -98,10 +148,7 @@ class ReadFile(Tool):
     async def execute(self, ctx: Context) -> str:
         def read() -> str:
             path = project_path(ctx.settings, self.path)
-            if not path.is_file():
-                raise FileNotFoundError
-            with path.open("rb") as f:
-                data = f.read(OUTPUT_LIMIT + 1)
+            data = read_regular(path, OUTPUT_LIMIT)
             if len(data) > OUTPUT_LIMIT:
                 return "Файл больше 64 КиБ. Выберите нужный фрагмент через shell."
             return f"{path} · sha256={sha256(data).hexdigest()}\n{data.decode()}"

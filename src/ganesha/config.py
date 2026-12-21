@@ -15,6 +15,7 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    _workspace_id: os.stat_result | None = None
     home: Path = Path("~/.ganesha")
     model: str = "openai-codex:gpt-6.3-astra"
     timezone: str = "Europe/Vienna"
@@ -51,6 +52,14 @@ class Settings(BaseSettings):
                 or not os.access(folder, os.R_OK | os.W_OK | os.X_OK)
             ):
                 raise PermissionError(f"Нужен приватный каталог с правами 700: {folder}")
+
+        self._workspace_id = self.workspace.lstat()
+
+    def project_root(self) -> Path:
+        root = self.home.resolve(strict=True) / "workspace"
+        if self._workspace_id is None or not os.path.samestat(root.lstat(), self._workspace_id):
+            raise PermissionError("Рабочий каталог подменён")
+        return root
 
     @property
     def workspace(self) -> Path:

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 from dataclasses import dataclass
 from functools import partial
@@ -10,7 +11,16 @@ from .config import Settings
 from .db import Database
 from .direct import Direct
 from .inbox import Input
-from .tools import LOCAL_TOOLS, Context, Rejected, Tool, ToolFailure
+from .tools import (
+    LOCAL_TOOLS,
+    Context,
+    FileSource,
+    Rejected,
+    Tool,
+    ToolFailure,
+    bind_source,
+    folded,
+)
 from .turns import arguments, decode, history, record
 from .work import UNCERTAIN, active, claim, finish, settle
 
@@ -22,7 +32,11 @@ SYSTEM = """Ты Ganesha. Отвечай естественно, кратко и
 Письмо составляй в чате. Не меняй запущенный релиз и профили доступа.
 Не повторяй изменяющее действие с неизвестным результатом. Уточнения имеют приоритет.
 Пометка «Вызов не повторялся» сообщает о прошлом результате. Проверь текущее содержимое
-файла через read_file. Если свежая проверка невозможна, скажи об этом без догадок."""
+файла через read_file. Если свежая проверка невозможна, скажи об этом без догадок.
+В итоговом ответе используй короткие абзацы. Ставь ссылки вида [источник](URL)
+рядом с утверждениями. В Telegram избегай таблиц, если владелец их не просил.
+Для передачи файла владельцу вызови attach_file в текущем задании, если инструмент
+доступен. Назови подготовленный файл, не утверждай, что он уже доставлен."""
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -127,11 +141,33 @@ def begin(
 
 
 def complete(
-    db: sqlite3.Connection, job: int, turn: int, index: int, state: str, result: str
+    db: sqlite3.Connection,
+    job: int,
+    turn: int,
+    index: int,
+    state: str,
+    result: str,
+    source: FileSource | None = None,
 ) -> None:
+    requested, target = (source.requested, source.target) if source else (None, None)
+    if requested and target is None:
+        # При недоступном workspace не следуем через подменённый каталог.
+        # Точная привязка link/../file важнее лексического имени. Последнее только для отзыва.
+        for key in dict.fromkeys((requested, os.path.normpath(requested))):
+            previous = db.execute(
+                """SELECT c.target FROM calls c JOIN turns t ON t.id=c.turn
+                   WHERE t.job=?1 AND c.target IS NOT NULL
+                     AND (c.requested IN (?2,?3) OR c.target IN (?2,?3))
+                   ORDER BY c.requested IN (?2,?3) DESC,c.turn DESC,c.ordinal DESC LIMIT 1""",
+                (job, key, folded(key)),
+            ).fetchone()
+            if previous:
+                target = previous[0]
+                break
     db.execute(
-        """UPDATE calls SET state=?,result=? WHERE turn=? AND ordinal=? AND state IN ('started','pending')""",
-        (state, result, turn, index),
+        """UPDATE calls SET state=?,result=?,target=?,requested=?
+           WHERE turn=? AND ordinal=? AND state IN ('started','pending')""",
+        (state, result, target, requested, turn, index),
     )
     if state == "unknown":
         finish(db, job, "uncertain", UNCERTAIN)
@@ -148,11 +184,18 @@ async def invoke(
     call = group[index]
     implementation = tools.get(call.tool_name)
     state = "failed"
+    source = None
     if implementation is None or implementation.effect != effect:
         state, result = "denied", "Инструмент недоступен"
     else:
+        params = arguments(call)
+        if implementation.file_parameter:
+            name = params.get(implementation.file_parameter)
+            if isinstance(name, str):
+                source = await asyncio.to_thread(bind_source, ctx.settings, name)
         try:
-            tool = implementation.model_validate(arguments(call))
+            tool = implementation.model_validate(params)
+            tool._source = source
         except ValidationError as error:
             result = "Проверьте параметры: " + ", ".join(
                 ".".join(map(str, e["loc"])) for e in error.errors()
@@ -190,7 +233,7 @@ async def invoke(
                     state, result = "unknown", UNCERTAIN
                 else:
                     result = f"Ошибка чтения ({type(exc).__name__})"
-    await ctx.store.run(lambda db: complete(db, ctx.job, turn, index, state, result))
+    await ctx.store.run(lambda db: complete(db, ctx.job, turn, index, state, result, source))
 
 
 @dataclass

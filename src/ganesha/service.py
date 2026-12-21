@@ -7,12 +7,14 @@ import sqlite3
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
+from .artifacts import AttachFile
 from .config import Settings
 from .db import Database
 from .delivery import sender
 from .direct import connect
 from .engine import Engine
 from .telegram import Address, identify, poll
+from .tools import LOCAL_TOOLS
 from .work import recover
 
 
@@ -71,7 +73,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
             async with connect(settings) as model:
-                engine = Engine(settings, store, model)
+                engine = Engine(settings, store, model, (*LOCAL_TOOLS, AttachFile))
                 try:
                     await serve(engine, bot, address, username)
                 except* sqlite3.Error:

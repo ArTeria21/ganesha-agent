@@ -63,10 +63,10 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             "SELECT id,job,model,response,digest,provider_id,replayed,interrupted,consumed,problem FROM turns LIMIT 0"
         )
         db.execute(
-            "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution FROM calls LIMIT 0"
+            "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution,target,requested FROM calls LIMIT 0"
         )
         db.execute(
-            "SELECT job,part,route,body,state,message_id,retry_at,error,kind FROM outbox LIMIT 0"
+            "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup FROM outbox LIMIT 0"
         )
         db.execute("SELECT singleton,bot,owner,paired_message,received FROM telegram LIMIT 0")
         db.execute("SELECT route,session,generation,menu,choices FROM routes LIMIT 0")
