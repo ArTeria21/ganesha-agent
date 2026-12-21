@@ -20,6 +20,7 @@ from .engine import Engine
 from .google_api import DISCONNECT, disconnect
 from .google_login import GoogleConfigError, web_login
 from .inbox import Input
+from .mcp_tools import MCP_TOOLS
 from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
 from .memory import MEMORY_TOOLS
@@ -116,6 +117,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
+                    *MCP_TOOLS,
                     *office.owner_tools(),
                     AttachFile,
                     OpenMedia,

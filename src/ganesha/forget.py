@@ -60,14 +60,16 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
     for parent, job in db.execute(
         """SELECT a.job,b.job FROM skill_versions a JOIN skill_versions b ON b.parent=a.id
            UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
-             ON p.version=v.id AND p.opened=1"""
+             ON p.version=v.id AND p.opened=1
+           UNION SELECT source,job FROM mcp_bindings WHERE opened=1"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
     for parent, job in db.execute(
         """SELECT j.value,t.job FROM calls c JOIN turns t ON t.id=c.turn,
            json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
-           WHERE c.name IN ('skill_info','read_skill','install_skill') AND c.state='done'
-           AND j.key='skill_source_job' AND j.type='integer'"""
+           WHERE c.state='done' AND j.type='integer' AND (
+                (c.name IN ('skill_info','read_skill','install_skill') AND j.key='skill_source_job')
+             OR (c.name IN ('mcp_info','connect_mcp','manage_mcp') AND j.key='mcp_source_job'))"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
     for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
@@ -283,6 +285,8 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
                     state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job=?""",
             (job,),
         )
+        db.execute("DELETE FROM mcp_bindings WHERE job=?1 OR source=?1", (job,))
+        db.execute("DELETE FROM mcp_servers WHERE source=?", (job,))
         db.execute("DELETE FROM skill_bindings WHERE job=?", (job,))
         db.execute("DELETE FROM skill_versions WHERE job=?", (job,))
         db.execute("DELETE FROM context_views WHERE job=?", (job,))
@@ -356,6 +360,8 @@ def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str |
         ).fetchone()
         lines.append(f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}")
     for job, *_ in record["jobs"]:
+        for (server,) in db.execute("SELECT server FROM mcp_servers WHERE source=?", (job,)):
+            lines.append(f"Подключение MCP {server} также будет удалено.")
         for name, version in db.execute("SELECT skill,id FROM skill_versions WHERE job=?", (job,)):
             lines.append(f"Навык {name}, редакция {version} также будет удалена.")
     for name, version in remaining_skills(db, record).items():

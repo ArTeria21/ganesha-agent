@@ -126,26 +126,18 @@ class RunSkillScript(Tool):
 
     async def execute(self, ctx: Context) -> str:
         async with ctx.store.programs:
-            changed = ctx.store.changed
-            row = await ctx.store.run(lambda db: bound(db, ctx.job, self.skill))
+
+            def current(db: sqlite3.Connection) -> sqlite3.Row:
+                return bound(db, ctx.job, self.skill)
+
+            row = await ctx.store.run(current)
             if not row["opened"]:
                 raise Rejected("Сначала открой инструкцию через read_skill.")
             files = material(row)
-            task = asyncio.create_task(sandbox.run(ctx.settings, files, self.path, self.args))
-            try:
-                while not task.done():
-                    notice = asyncio.create_task(changed.wait())
-                    try:
-                        await asyncio.wait([task, notice], return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        notice.cancel()
-                        await asyncio.gather(notice, return_exceptions=True)
-                    changed = ctx.store.changed
-                    await ctx.store.run(lambda db: bound(db, ctx.job, self.skill))
-                return text({"skill": self.skill, "version": row["id"], "stdout": task.result()})
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            output = await ctx.store.watched(
+                current, lambda: sandbox.run(ctx.settings, files, self.path, self.args)
+            )
+            return text({"skill": self.skill, "version": row["id"], "stdout": output})
 
 
 def difference(before: Files, after: Files) -> str:

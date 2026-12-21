@@ -1,4 +1,5 @@
 import os
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -65,6 +66,7 @@ class Settings(BaseSettings):
     source_days: int = Field(default=30, ge=1)
     chromium: Path | None = None
     sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    mcp_tokens: dict[str, SecretStr] = Field(default_factory=dict)
     codex_cli: str = "codex"
     voice_mode: Literal["off", "stt", "native"] = "off"
     stt_model: str = "gpt-transcribe"
@@ -85,6 +87,23 @@ class Settings(BaseSettings):
         if not key:
             raise ValueError(f"Нет отдельного ключа для {provider}")
         return key.get_secret_value()
+
+    @field_validator("mcp_tokens")
+    @classmethod
+    def valid_mcp(cls, values: dict[str, SecretStr]) -> dict[str, SecretStr]:
+        if values:
+            from .mcp_wire import endpoint
+
+            for address, secret in values.items():
+                token = secret.get_secret_value()
+                if (
+                    endpoint(address).host == "github.com"
+                    or not token
+                    or len(token) > 8192
+                    or not re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", token)
+                ):
+                    raise ValueError("Проверьте адрес и ключ MCP")
+        return values
 
     @field_validator("home")
     @classmethod

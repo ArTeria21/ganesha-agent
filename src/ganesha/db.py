@@ -6,11 +6,11 @@ import os
 import sqlite3
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 from .schema import MIGRATIONS, VERSION
 
@@ -104,6 +104,8 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute("SELECT job,digest FROM package_checks LIMIT 0")
         db.execute("SELECT skill,version,enabled FROM skills LIMIT 0")
         db.execute("SELECT job,skill,version,opened,revoked FROM skill_bindings LIMIT 0")
+        db.execute("SELECT server,source,spec,enabled FROM mcp_servers LIMIT 0")
+        db.execute("SELECT job,server,source,opened,revoked FROM mcp_bindings LIMIT 0")
         with db:
             check_fts(db)
             if version < 8:
@@ -221,6 +223,30 @@ class Database:
                     raise asyncio.CancelledError from None
                 print("Нет места или база занята. Повтор записи через 2 с.", file=sys.stderr)
                 await asyncio.sleep(2)
+
+    async def watched[T](
+        self,
+        check: Callable[[sqlite3.Connection], object],
+        operation: Callable[[], Coroutine[Any, Any, T]],
+    ) -> T:
+        """Прервать вызов отозванного расширения, перепроверить доступ до выдачи результата."""
+        changed = self.changed
+        await self.run(check)
+        task = asyncio.create_task(operation())
+        try:
+            while not task.done():
+                notice = asyncio.create_task(changed.wait())
+                try:
+                    await asyncio.wait([task, notice], return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    notice.cancel()
+                    await asyncio.gather(notice, return_exceptions=True)
+                changed = self.changed
+                await self.run(check)
+            return task.result()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _notify(self) -> None:
         # Каждый наблюдатель берёт событие до чтения БД, пока его никто не сбросил.

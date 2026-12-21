@@ -83,6 +83,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     if jobs:
         async with Router(settings, store) as model:
             from . import office, research
+            from .mcp_tools import MCP_TOOLS
             from .memory import MEMORY_TOOLS
             from .skills import SKILL_TOOLS
             from .tools import LOCAL_TOOLS
@@ -95,6 +96,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
+                    *MCP_TOOLS,
                     *office.owner_tools(),
                     *research.tools(settings),
                 ),

@@ -342,5 +342,21 @@ CREATE TABLE skill_bindings (
     PRIMARY KEY (job,skill)
 );
 """,
+    """
+CREATE TABLE mcp_servers (
+    server TEXT PRIMARY KEY,
+    source INTEGER NOT NULL UNIQUE REFERENCES inbox,
+    spec TEXT NOT NULL,
+    enabled INTEGER NOT NULL
+);
+CREATE TABLE mcp_bindings (
+    job INTEGER NOT NULL REFERENCES inbox,
+    server TEXT NOT NULL,
+    source INTEGER NOT NULL REFERENCES inbox,
+    opened INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job,server)
+);
+""",
 )
 VERSION = len(MIGRATIONS)

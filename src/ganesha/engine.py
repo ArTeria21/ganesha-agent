@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart, UserPromptPart
 
-from . import research, skills, sources
+from . import mcp_tools, research, skills, sources
 from .config import Settings
 from .context import snapshot
 from .context_request import ask
@@ -386,11 +386,22 @@ class Engine:
                 tools.pop("apply_mail", None)
             if kind not in ("event", "create", "delete", "accept", "decline", "move", "edit"):
                 tools.pop("apply_event", None)
+        if "mcp_info" in tools:
+            await self.store.run(lambda db: mcp_tools.options(db, job, tools))
+            instructions += "\n\n" + mcp_tools.GUIDE
+        base = tools
+        attached: list[tuple[str, int]] = []
         now = datetime.now(ZoneInfo(self.settings.timezone))
         worker = asyncio.current_task()
         while (
             worker and not worker.cancelling() and await self.store.run(lambda db: active(db, job))
         ):
+            if "mcp_info" in base:
+                servers = await self.store.run(lambda db: mcp_tools.bindings(db, job))
+                current = [(row["server"], row["source"]) for row in servers]
+                if current != attached:
+                    tools = await asyncio.to_thread(mcp_tools.attach, base, servers)
+                    attached = current
             call = await self.store.run(lambda db: pending(db, job))
             if call:
                 _, index, effect, group = call

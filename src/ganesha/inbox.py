@@ -26,6 +26,10 @@ class Input(BaseModel):
     @field_validator("text")
     @classmethod
     def hide_login(cls, value: str) -> str:
+        if re.search(r"(?i)\bmcp\b", value):
+            from .mcp_tools import redact
+
+            value = redact(value)
         # Владелец может прислать саму ссылку в вопросе об ошибке входа.
         return re.sub(
             r"(?i)\bhttps?://(?:accounts\.google\.com/|[^/\s]+/oauth/google[?#]|"

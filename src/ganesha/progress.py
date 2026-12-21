@@ -15,6 +15,9 @@ EDIT_INTERVAL = 2
 LIFETIME = 86400
 
 STEPS = {
+    "connect_mcp": ("Проверяю подключение MCP", "Подключение MCP"),
+    "manage_mcp": ("Меняю доступ к MCP", "Управление MCP"),
+    "mcp_info": ("Проверяю серверы MCP", "Серверы MCP"),
     "read_skill": ("Читаю навык", "Инструкция навыка"),
     "run_skill_script": ("Проверяю результат навыка", "Скрипт навыка"),
     "skill_info": ("Сверяю версии навыка", "Версии навыка"),
@@ -74,6 +77,13 @@ class Card:
         return InlineKeyboardMarkup(inline_keyboard=[[button]])
 
 
+def titles(name: str) -> tuple[str, str]:
+    if name.startswith("mcp__"):
+        server = name.split("__")[1]
+        return f"Запрашиваю MCP {server}", f"MCP {server}"
+    return STEPS.get(name, ("Выполняю действие", "Действие"))
+
+
 def steps(db: sqlite3.Connection, task: int) -> list[sqlite3.Row]:
     return db.execute(
         """SELECT c.name, c.state,
@@ -106,8 +116,8 @@ def line(db: sqlite3.Connection, task: int) -> tuple[str, bool]:
         if summary[1]:
             return f"Сверил {summary[0]} из {summary[1]} страниц…", False
     if last["state"] == "started":
-        return STEPS.get(last["name"], ("Выполняю действие", ""))[0] + "…", False
-    name = STEPS.get(last["name"], ("", "Действие"))[1]
+        return titles(last["name"])[0] + "…", False
+    name = titles(last["name"])[1]
     result = "прежний результат" if last["previous"] else OUTCOMES[last["state"]]
     return f"{name} · {result} · Готовлю ответ…", False
 
@@ -182,7 +192,7 @@ def details(db: sqlite3.Connection, route: str, message: int, data: str) -> str:
     lines = [f"Задание {task}"]
     for call in reversed(calls):
         result = "без повтора" if call["previous"] else OUTCOMES[call["state"]]
-        lines.append(f"{STEPS.get(call['name'], ('', 'Действие'))[1]} · {result}")
+        lines.append(f"{titles(call['name'])[1]} · {result}")
     if not calls:
         lines.append("Вызовов инструментов пока нет.")
     return "\n".join(lines)[:200]

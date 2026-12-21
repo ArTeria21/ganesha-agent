@@ -30,6 +30,7 @@ from .routing import payment, split_model
 from .terminal import Terminal, printable
 
 LABELS = KEYS | {
+    "mcp_tokens": "Ключи MCP",
     "timezone": "Часовой пояс",
     "google_client_id": "ID клиента Google Web",
     "google_redirect_uri": "HTTPS callback Google",
@@ -286,7 +287,11 @@ class Wizard:
             ]
             choice = self.screen.menu(
                 "Ключи API и Telegram",
-                items + ["Google Web · вход из Telegram"],
+                items
+                + [
+                    "Google Web · вход из Telegram",
+                    f"MCP · ключи для {len(self.settings.mcp_tokens)} адресов",
+                ],
                 "Ключи необязательны. Наличие ключа не подтверждает доступ.",
                 "Используйте отдельного бота. Для Codex по подписке ключ не нужен.",
                 start=index,
@@ -296,9 +301,42 @@ class Wizard:
             index = choice
             if choice == len(names):
                 self.web_settings()
+            elif choice == len(names) + 1:
+                self.mcp_key()
             else:
                 name = names[choice]
                 self.edit(name, "Введите " + variable(name) + ".")
+
+    def mcp_key(self) -> None:
+        from .mcp_wire import endpoint
+
+        address = self.screen.field(
+            "Адрес MCP",
+            "Точный HTTPS-адрес публичного сервера без параметров и ключей.",
+            "Запись заменит таблицу из .env. Другие адреса из мастера сохранятся.",
+        )
+        if not address:
+            return
+        try:
+            if endpoint(address).host == "github.com":
+                raise ValueError
+        except ValueError:
+            raise Unavailable(
+                "Для ключа нужен публичный адрес MCP по HTTPS без параметров."
+            ) from None
+        value = self.screen.field(
+            "Ключ MCP · " + address,
+            "Введите отдельный Bearer без префикса. Минус удалит ключ для этого адреса.",
+            secret=True,
+        )
+        if not value:
+            return
+        saved = self.changes.get("mcp_tokens", self.config.saved.get("mcp_tokens", {})).copy()
+        if value == "-":
+            saved.pop(address, None)
+        else:
+            saved[address] = value
+        self.change(mcp_tokens=saved)
 
     def web_settings(self) -> None:
         names = ["google_client_id", "google_client_secret", "google_redirect_uri", "google_port"]

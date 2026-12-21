@@ -25,6 +25,7 @@ KEYS = {
     "google_client_secret": "Секрет Google Web",
 }
 OPTIONS = KEYS.keys() | {
+    "mcp_tokens",
     "google_client_id",
     "google_port",
     "google_redirect_uri",

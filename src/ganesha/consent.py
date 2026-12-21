@@ -134,7 +134,9 @@ def display(
     return Display(text, documents, rows[-1]["delivered"] + LIFETIME, digest, rows[0]["delivered"])
 
 
-def candidate(db: sqlite3.Connection, item: Input, before: int | None = None) -> int | None:
+def candidate(
+    db: sqlite3.Connection, item: Input, before: int | None = None, *, mail: bool = False
+) -> int | None:
     rows = db.execute(
         """SELECT i.* FROM inbox i LEFT JOIN routes r USING(route)
            WHERE i.actor='owner' AND i.route=? AND (? IS NULL OR i.id<?)
@@ -148,7 +150,8 @@ def candidate(db: sqlite3.Connection, item: Input, before: int | None = None) ->
         shown = int(row["id"])
         # Короткая оценка варианта не разрешает отправку и не меняет редакцию.
         if (
-            pos == 0
+            mail
+            and pos == 0
             and re.fullmatch(
                 r"(?:первый|второй|третий) лучше[.!]?",
                 Input.model_validate_json(row["payload"]).text.lower().strip(),
@@ -172,7 +175,7 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
     choice = explicit(item.text)
     if not choice and len(item.text) > 48:
         return
-    shown = candidate(db, item, job)
+    shown = candidate(db, item, job, mail=bool(choice and choice.kind in ("send", "draft")))
     before = (
         int(item.external_id)
         if item.route.startswith("telegram:") and item.external_id.isdigit()
@@ -180,9 +183,13 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
     )
     if not shown or not (seen := display(db, shown, before_message=before)):
         return
+    from .mcp_tools import proposal as mcp_proposal
     from .skill_request import proposal
 
-    choice = Choice("skill") if proposal(item.text, seen.text) else choice
+    if proposal(item.text, seen.text):
+        choice = Choice("skill")
+    elif mcp_proposal(item.text, seen.text):
+        choice = Choice("mcp")
     if not choice:
         return
     db.execute(
@@ -231,7 +238,7 @@ def click(
         reply_part=row["part"],
     )
     if (
-        candidate(db, item) != shown
+        candidate(db, item, mail=kind in ("send", "draft")) != shown
         or not (seen := display(db, shown))
         or db.execute("SELECT ?<=unixepoch()", (seen.expires,)).fetchone()[0]
     ):
