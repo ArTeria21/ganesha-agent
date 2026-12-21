@@ -18,20 +18,14 @@ from pydantic_ai.messages import (
 )
 
 from .inbox import Input
+from .json_data import json_object
 from .tools import Tool
 from .work import active, finish
 
 
-def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    values = dict(pairs)
-    if len(values) != len(pairs):
-        raise ValueError("Повторяющийся ключ в аргументах")
-    return values
-
-
 def arguments(call: ToolCallPart) -> dict[str, Any]:
     raw = call.args
-    value = json.loads(raw, object_pairs_hook=_unique_pairs) if isinstance(raw, str) else raw
+    value = json_object(raw) if isinstance(raw, str) else raw
     if not isinstance(value, dict):
         raise TypeError("Аргументы вызова должны быть объектом JSON")
     json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
