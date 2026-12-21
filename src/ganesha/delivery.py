@@ -4,7 +4,7 @@ import asyncio
 import math
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -15,7 +15,12 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from aiogram.types import BufferedInputFile, MessageEntity
+from aiogram.types import (
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MessageEntity,
+)
 
 from .artifacts import AttachFile, document_info
 from .db import Database
@@ -32,6 +37,7 @@ class Outgoing:
     topic: int | None
     kind: str
     formatting: str | None = None
+    login: str | None = field(default=None, repr=False)
 
 
 def mark(
@@ -151,6 +157,13 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
     if kind in ("document", "answer"):
         return Outgoing(job, part, body, topic, row["kind"])
     db.execute("UPDATE outbox SET state='sending' WHERE job=? AND part=?", (job, part))
+    if kind == "google":
+        from .google_login import link
+
+        url = link(db, job) if row["status"] in ("running", "done") else None
+        if not url:
+            body = "Ссылка входа в Google устарела. Для подключения запросите новую."
+        return Outgoing(job, part, body, topic, kind, login=url)
     style = row["markup"]
     if (
         not part
@@ -281,6 +294,13 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
                 entities=entities or None,
                 parse_mode=None,
                 disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="Войти в Google", url=outgoing.login)]
+                    ]
+                )
+                if outgoing.login
+                else None,
             )
         if (
             result.chat.id != address.owner

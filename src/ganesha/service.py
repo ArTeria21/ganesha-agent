@@ -9,7 +9,7 @@ from functools import partial
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
-from . import research
+from . import office, research
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .config import Settings
@@ -17,26 +17,53 @@ from .db import Database
 from .delivery import sender
 from .direct import Router
 from .engine import Engine
+from .google_api import DISCONNECT, disconnect
+from .google_login import GoogleConfigError, web_login
+from .inbox import Input
 from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
 from .memory import MEMORY_TOOLS
 from .telegram import Address, download, identify, poll
 from .tools import LOCAL_TOOLS, Tool
-from .work import recover
+from .work import finish, recover
 
 
 async def worker(engine: Engine, route: str) -> None:
     while True:
         event = engine.store.changed
         jobs = await engine.store.rows(
-            """SELECT id FROM inbox WHERE route=? AND status='queued'
-               AND actor='owner' ORDER BY id LIMIT 1""",
+            """SELECT id,actor FROM inbox WHERE route=? AND status='queued'
+               AND actor IN ('owner','control') ORDER BY id LIMIT 1""",
             route,
         )
-        if jobs:
+        if jobs and jobs[0]["actor"] == "owner":
             await engine.run(jobs[0]["id"])
         else:
             await event.wait()
+
+
+async def controls(store: Database, settings: Settings, address: Address) -> None:
+    """Единственный исполнитель команд. Отзыв не ждёт завершения беседы."""
+    while True:
+        event = store.changed
+        pending = await store.rows(
+            """SELECT id,payload FROM inbox WHERE actor='control' AND status='queued'
+               AND source=? AND route LIKE ? ORDER BY id LIMIT 1""",
+            address.source,
+            f"{address.source}:{address.owner}:%",
+        )
+        if not pending:
+            await event.wait()
+            continue
+        job, raw = pending[0]
+        command = DISCONNECT.fullmatch(Input.model_validate_json(raw).text)
+        result = "Команда недоступна."
+        if command:
+            try:
+                result = await disconnect(store, settings, command[1])
+            except (OSError, ValueError):
+                result = "Не удалось отключить Google. Проверьте локальный профиль."
+        await store.run(partial(finish, job=job, state="done", answer=result))
 
 
 async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> None:
@@ -45,9 +72,10 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     store.retry_transient = True
     await store.run(recover)
     started = set()
-    async with asyncio.TaskGroup() as tasks:
+    async with web_login(engine.settings, store), asyncio.TaskGroup() as tasks:
         if isinstance(engine.model, Router):
             tasks.create_task(catalogs(store, engine.settings), name="catalogs")
+        tasks.create_task(controls(store, engine.settings, address), name="controls")
         tasks.create_task(poll(bot, username, store, engine.settings), name="getUpdates")
         while True:
             event = store.changed
@@ -86,6 +114,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                 tools: tuple[type[Tool], ...] = (
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
+                    *office.READ_TOOLS,
                     AttachFile,
                     OpenMedia,
                     RememberVoice,
@@ -101,6 +130,8 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     await serve(engine, bot, address, username)
                 except* sqlite3.Error:
                     raise RuntimeError("Ошибка хранилища. Проверьте ganesha status.") from None
+                except* GoogleConfigError as errors:
+                    raise RuntimeError(str(errors.exceptions[0])) from None
                 except* (AiogramError, RuntimeError, TimeoutError):
                     raise RuntimeError(
                         "Приём остановлен. Проверьте бота, сеть и отсутствие второго poller."

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import AsyncGenerator, Callable, Coroutine
@@ -63,6 +64,7 @@ def sample(source: str, *args: str) -> bytes:
         pytest.skip("Для мультимедиа нужен ffmpeg")
     return subprocess.check_output(
         ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", source, *args, "pipe:1"],
+        env={"PATH": os.environ.get("PATH", os.defpath)},
         timeout=20,
     )
 

@@ -5,6 +5,7 @@ import fcntl
 import os
 import sqlite3
 import sys
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -44,6 +45,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA secure_delete=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         app = db.execute("PRAGMA application_id").fetchone()[0]
         empty = not version and not app and not db.execute("SELECT 1 FROM sqlite_schema").fetchone()
@@ -135,6 +137,7 @@ class Database:
         self.retry_transient = False
         self.changed = asyncio.Event()
         self.writes = asyncio.Lock()
+        self.credentials: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.browser = asyncio.Lock()
         self.programs = asyncio.Semaphore(2)
         self.readers = asyncio.Semaphore(4)

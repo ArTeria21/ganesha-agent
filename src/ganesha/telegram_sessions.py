@@ -122,7 +122,7 @@ def receive(
         ).fetchone()
     selecting = number and (to_menu or (not is_reply and shown and shown["immediate"]))
     if not upload and (re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text):
-        item = item.model_copy(update={"actor": "control"})
+        item = item.model_copy(update={"actor": "control", "text": text})
     job, fresh = insert(db, source, item)
     if not fresh:
         return
@@ -141,6 +141,11 @@ def receive(
             (job, upload.kind, upload.file_id, upload.name, upload.size, upload.album),
         )
     if item.actor == "owner":
+        return
+    from .google_api import DISCONNECT
+
+    if DISCONNECT.fullmatch(text):
+        # Команда адресована хосту. С этого момента новые обращения к профилю закрыты.
         return
     if text == "/new":
         switch(db, route, job, job)

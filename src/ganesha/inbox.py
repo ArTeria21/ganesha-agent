@@ -1,7 +1,8 @@
+import re
 import sqlite3
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from .db import Database
 from .work import interrupt
@@ -20,6 +21,17 @@ class Input(BaseModel):
     reply_to: int | None = None
     reply_part: int | None = None
     reply_media: int | None = None
+
+    @field_validator("text")
+    @classmethod
+    def hide_login(cls, value: str) -> str:
+        # Владелец может прислать саму ссылку в вопросе об ошибке входа.
+        return re.sub(
+            r"(?i)\bhttps?://(?:accounts\.google\.com/|[^/\s]+/oauth/google[?#]|"
+            r"127\.0\.0\.1:\d+/login/)\S*",
+            "[ссылка входа скрыта]",
+            value,
+        )
 
 
 def insert(db: sqlite3.Connection, source: str, item: Input) -> tuple[int, bool]:

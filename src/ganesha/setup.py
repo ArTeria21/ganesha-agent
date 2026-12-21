@@ -31,6 +31,9 @@ from .terminal import Terminal, printable
 
 LABELS = KEYS | {
     "timezone": "Часовой пояс",
+    "google_client_id": "ID клиента Google Web",
+    "google_redirect_uri": "HTTPS callback Google",
+    "google_port": "Локальный порт Google",
     "voice_mode": "Голос",
     "native_audio_models": "Модели для звука",
     "telegram_owner_id": "ID владельца",
@@ -143,7 +146,11 @@ class Wizard:
         if not value:
             return
         new: Any = value
-        if value == "-" and (secret or name in {"telegram_owner_id", "image_model"}):
+        if value == "-" and (
+            secret
+            or name
+            in {"telegram_owner_id", "image_model", "google_client_id", "google_redirect_uri"}
+        ):
             new = None
         elif name in ("tariffs", "parallel_rates"):
             new = json_object(value)
@@ -263,7 +270,7 @@ class Wizard:
                 self.edit(name, hints[name])
 
     def credentials(self) -> None:
-        names = [*KEYS, "telegram_owner_id"]
+        names = [k for k in KEYS if k != "google_client_secret"] + ["telegram_owner_id"]
         index = 0
         while True:
             items = [
@@ -272,7 +279,7 @@ class Wizard:
             ]
             choice = self.screen.menu(
                 "Ключи API и Telegram",
-                items,
+                items + ["Google Web · вход из Telegram"],
                 "Ключи необязательны. Наличие ключа не подтверждает доступ.",
                 "Используйте отдельного бота. Для Codex по подписке ключ не нужен.",
                 start=index,
@@ -280,8 +287,26 @@ class Wizard:
             if choice is None:
                 return
             index = choice
-            name = names[choice]
-            self.edit(name, "Введите " + variable(name) + ".")
+            if choice == len(names):
+                self.web_settings()
+            else:
+                name = names[choice]
+                self.edit(name, "Введите " + variable(name) + ".")
+
+    def web_settings(self) -> None:
+        names = ["google_client_id", "google_client_secret", "google_redirect_uri", "google_port"]
+        while True:
+            choice = self.screen.menu(
+                "Вход Google из Telegram",
+                [LABELS[k] + (" · задано" if getattr(self.settings, k) else " · —") for k in names],
+                "Нужно приложение Google Cloud типа Web application и HTTPS через обратный прокси.",
+                "URI вида https://ваш-домен/oauth/google должен совпадать с настройками приложения. Минус отключит URI.",
+                f"Прокси должен передавать исходный Host на 127.0.0.1:{self.settings.google_port}.",
+            )
+            if choice is None:
+                return
+            key = names[choice]
+            self.edit(key, "Введите " + variable(key) + ".")
 
     def summary(self) -> list[str]:
         s = self.settings
@@ -322,6 +347,17 @@ class Wizard:
             lines.append("Для STT нужен ключ OpenAI.")
         if s.voice_mode != "off" and not shutil.which("ffmpeg"):
             lines.append("Для голоса установите ffmpeg.")
+        if s.google_redirect_uri:
+            from .google_login import application
+            from .tools import ToolFailure
+
+            try:
+                application(s)
+            except ToolFailure as exc:
+                raise Unavailable(str(exc)) from None
+            lines.append(
+                f"Вход Google из Telegram · {s.google_redirect_uri} → 127.0.0.1:{s.google_port}"
+            )
         for name in ("telegram_owner_id", "image_model", "parallel_region"):
             if name in self.changes:
                 lines.append(f"{LABELS[name]} · {getattr(s, name) or 'выкл.'}")
@@ -438,7 +474,12 @@ class Wizard:
                     if path is None:
                         continue
                     if path:
-                        self.open(Installation.load(Path(path)))
+                        try:
+                            target = Installation.load(Path(path))
+                        except RuntimeError as err:
+                            self.screen.pause(str(err))
+                            continue
+                        self.open(target)
                     self.edit("timezone", "Сейчас · " + self.settings.timezone)
                 elif n == 2:
                     self.options()

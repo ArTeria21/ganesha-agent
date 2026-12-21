@@ -22,8 +22,12 @@ KEYS = {
     "google_api_key": "Gemini",
     "parallel_api_key": "Parallel",
     "telegram_bot_token": "Telegram",
+    "google_client_secret": "Секрет Google Web",
 }
 OPTIONS = KEYS.keys() | {
+    "google_client_id",
+    "google_port",
+    "google_redirect_uri",
     "telegram_owner_id",
     "timezone",
     "voice_mode",
@@ -163,6 +167,14 @@ async def install(
         if profile == "chat" or route:
             split_model(route)
     settings = config.settings(changes)
+    if settings.google_redirect_uri:
+        from .google_login import application
+        from .tools import ToolFailure
+
+        try:
+            application(settings)
+        except ToolFailure as exc:
+            raise ValueError(str(exc)) from None
     check_bot(choices, settings)
     raw = json.dumps(config.saved | changes, ensure_ascii=False, indent=2, allow_nan=False).encode()
     if len(raw) > 131072:

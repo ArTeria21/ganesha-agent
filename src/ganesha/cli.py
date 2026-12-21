@@ -78,12 +78,15 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     )
     if jobs:
         async with Router(settings, store) as model:
-            from . import research
+            from . import office, research
             from .memory import MEMORY_TOOLS
             from .tools import LOCAL_TOOLS
 
             engine = Engine(
-                settings, store, model, (*LOCAL_TOOLS, *MEMORY_TOOLS, *research.tools(settings))
+                settings,
+                store,
+                model,
+                (*LOCAL_TOOLS, *MEMORY_TOOLS, *office.READ_TOOLS, *research.tools(settings)),
             )
             for row in jobs:
                 await engine.run(row["id"])
@@ -140,6 +143,16 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             from .memory_files import start_files
 
             await store.run(lambda db: start_files(db, settings.home))
+        if command == "google":
+            from .google_api import disconnect, profile_id
+            from .google_auth import accounts
+
+            if args.action == "disconnect":
+                print(await disconnect(store, settings, args.profile))
+            else:
+                for path, account in (await asyncio.to_thread(accounts, settings.home)).items():
+                    print(f"{profile_id(path)} · {account.email} · {account.access()}")
+            return
         if command == "memory":
             await memory_command(args, store, settings)
         elif command in {"pair", "serve"}:
@@ -254,6 +267,9 @@ def main() -> None:
     for command in ("init", "status", "login", "continue", "pair", "serve"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
+    google = commands.add_parser("google").add_subparsers(dest="action", required=True)
+    google.add_parser("list")
+    google.add_parser("disconnect").add_argument("profile")
     memory = commands.add_parser("memory").add_subparsers(dest="action", required=True)
     for action in ("list", "rebuild"):
         memory.add_parser(action)

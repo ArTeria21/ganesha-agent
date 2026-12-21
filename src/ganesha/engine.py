@@ -343,6 +343,10 @@ class Engine:
         job = ctx.job
         tools = {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
+        if "gmail" in tools:
+            from .office import GUIDE
+
+            instructions = (instructions + "\n\n" + GUIDE).strip()
         now = datetime.now(ZoneInfo(self.settings.timezone))
         worker = asyncio.current_task()
         while (

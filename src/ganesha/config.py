@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     )
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     google_api_key: SecretStr | None = Field(default=None, validation_alias="GOOGLE_API_KEY")
+    google_client_id: str | None = Field(default=None, validation_alias="GOOGLE_CLIENT_ID")
+    google_client_secret: SecretStr | None = Field(
+        default=None, validation_alias="GOOGLE_CLIENT_SECRET"
+    )
+    google_redirect_uri: str | None = Field(default=None, validation_alias="GOOGLE_REDIRECT_URI")
+    google_port: int = Field(default=8765, ge=1, le=65535)
     parallel_api_key: SecretStr | None = Field(default=None, validation_alias="PARALLEL_API_KEY")
     parallel_region: Literal["us", "eu"] = "us"
     parallel_rates: dict[str, Decimal] = Field(default_factory=dict)

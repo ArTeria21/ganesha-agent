@@ -57,7 +57,13 @@ def accounts(home: Path) -> dict[Path, Account]:
     }
 
 
-def save(home: Path, account: Account, *, client: dict[str, Any] | None = None) -> None:
+def save(
+    home: Path,
+    account: Account,
+    *,
+    client: dict[str, Any] | None = None,
+    replace_client: bool = False,
+) -> None:
     folder = home / "google"
     folder.mkdir(mode=0o700, exist_ok=True)
     if folder.is_symlink() or folder.stat().st_mode & 0o077:
@@ -67,7 +73,9 @@ def save(home: Path, account: Account, *, client: dict[str, Any] | None = None) 
         atomic_write(target, json.dumps(client).encode())
     for path, existing in accounts(home).items():
         if existing.sub == account.sub:
-            if existing.client_id != account.client_id or set(existing.scope) - set(account.scope):
+            if (not replace_client and existing.client_id != account.client_id) or set(
+                existing.scope
+            ) - set(account.scope):
                 raise ValueError("Другой клиент или потеря прав. Существующий профиль сохранён.")
             atomic_write(path, account.model_dump_json().encode(), previous=checksum(path))
             return
@@ -105,13 +113,24 @@ def desktop(home: Path, source: Path | None) -> dict[str, Any]:
     }
 
 
-def authorize(config: dict[str, Any], redirect: str, scopes: set[str]) -> tuple[Flow, str, str]:
+def oauth(
+    config: dict[str, Any], redirect: str, scopes: set[str], *, verifier: str | None = None
+) -> Flow:
     flow = Flow.from_client_config(
-        config, scopes=sorted(scopes), redirect_uri=redirect, autogenerate_code_verifier=True
+        config,
+        scopes=sorted(scopes),
+        redirect_uri=redirect,
+        autogenerate_code_verifier=verifier is None,
+        code_verifier=verifier,
     )
     flow.oauth2session.trust_env = False
     # fetch_token передаёт неизвестные параметры в форму, а не HTTP-клиенту.
     flow.oauth2session.max_redirects = 0
+    return flow
+
+
+def authorize(config: dict[str, Any], redirect: str, scopes: set[str]) -> tuple[Flow, str, str]:
+    flow = oauth(config, redirect, scopes)
     url, state = flow.authorization_url(access_type="offline", prompt="select_account consent")
     if not url.startswith(AUTH + "?") or not state:
         raise ValueError("Некорректная ссылка входа")
