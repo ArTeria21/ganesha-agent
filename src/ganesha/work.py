@@ -125,7 +125,7 @@ def recover(db: sqlite3.Connection) -> None:
         "UPDATE outbox SET state='unknown',error='Прервано при отправке' WHERE state='sending'"
     )
     db.execute("""UPDATE outbox SET state='cancelled' WHERE state='pending'
-                  AND job IN (SELECT job FROM outbox WHERE state IN ('unknown','failed'))""")
+                  AND job IN (SELECT job FROM outbox WHERE part>=0 AND state IN ('unknown','failed'))""")
     for row in db.execute("SELECT id,stop FROM inbox WHERE status='running'").fetchall():
         job = row["id"]
         if row["stop"]:

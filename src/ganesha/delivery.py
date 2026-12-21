@@ -72,21 +72,24 @@ def mark(
             state,
         ),
     )
-    if changed.rowcount and state in ("unknown", "failed"):
+    if changed.rowcount and part >= 0 and state in ("unknown", "failed"):
         db.execute(
             """UPDATE outbox SET state='cancelled' WHERE job=? AND state='pending'""", (job,)
         )
 
 
-def documents(db: sqlite3.Connection, job: int) -> list[str]:
-    """Для каждого пути выбрать только последнюю попытку, даже если она не удалась."""
+def documents(db: sqlite3.Connection, job: int, *, attachments: bool = True) -> list[str]:
+    """Последняя попытка по пути и одна квитанция на каждую генерацию."""
     rows = db.execute(
         """SELECT result FROM (
             SELECT c.result,c.state,c.turn,c.ordinal,
-                   row_number() OVER (PARTITION BY c.target ORDER BY c.turn DESC,c.ordinal DESC) AS recent
-            FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=? AND c.name=? AND c.target IS NOT NULL
+                   row_number() OVER (PARTITION BY c.name,coalesce(c.target,c.result)
+                                ORDER BY c.turn DESC,c.ordinal DESC) AS recent
+            FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=? AND (
+                (? AND c.name=? AND c.target IS NOT NULL)
+                OR (c.name='generate_image' AND c.state='done' AND json_valid(c.result)))
         ) WHERE recent=1 AND state='done' ORDER BY turn,ordinal""",
-        (job, AttachFile.name),
+        (job, attachments, AttachFile.name),
     )
     return [r[0] for r in rows]
 
@@ -103,8 +106,11 @@ def prepare_parts(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, str | 
         ]
     if not parts:
         raise ValueError("Нет видимого текста")
-    if row["actor"] == "owner" and row["status"] == "done":
-        parts.extend(("document", payload, None) for payload in documents(db, job))
+    if row["actor"] == "owner" and row["status"] in ("done", "failed"):
+        parts.extend(
+            ("document", payload, None)
+            for payload in documents(db, job, attachments=row["status"] == "done")
+        )
     _, body, style = parts[0]
     db.execute("UPDATE outbox SET body=?,markup=? WHERE job=? AND part=0", (body, style, job))
     db.executemany(
@@ -248,7 +254,7 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
         started = await store.execute(
             """UPDATE outbox SET state='sending' WHERE job=? AND part=? AND state='pending'
                AND EXISTS (SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route
-                           WHERE i.id=outbox.job AND i.generation=r.generation AND i.status='done')""",
+                           WHERE i.id=outbox.job AND i.generation=r.generation AND i.status IN ('done','failed'))""",
             outgoing.job,
             outgoing.part,
         )
@@ -332,8 +338,9 @@ def retry_delivery(
     """Сверять только указанную владельцем часть. Отправкой по-прежнему владеет служба."""
     row = db.execute(
         """SELECT o.state,o.part FROM inbox i JOIN routes r ON i.route=r.route JOIN outbox o ON i.id=o.job
-        WHERE i.id=? AND i.status='done' AND i.actor='owner' AND i.generation=r.generation
-        AND o.state IN ('failed','unknown') AND NOT EXISTS (
+        WHERE i.id=? AND (i.status='done' OR (i.status='failed' AND EXISTS(
+         SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))) AND i.actor='owner' AND i.generation=r.generation
+        AND o.part>=0 AND o.state IN ('failed','unknown') AND NOT EXISTS (
             SELECT 1 FROM outbox WHERE job=i.id AND state IN ('sending','pending')) ORDER BY o.part LIMIT 1""",
         (job,),
     ).fetchone()

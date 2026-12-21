@@ -14,6 +14,7 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 
@@ -100,6 +101,7 @@ def record(
     response: ModelResponse,
     tools: dict[str, type[Tool]],
     consumed: int | None,
+    heard: tuple[int, ...] = (),
 ) -> None:
     if not active(db, job):
         return
@@ -124,6 +126,10 @@ def record(
             error,
         ),
     ).lastrowid
+    if heard and not error:
+        db.executemany(
+            "UPDATE media SET heard=coalesce(heard,?) WHERE job=?", [(turn, n) for n in heard]
+        )
     calls = response.tool_calls
     if len({c.tool_call_id for c in calls}) == len(calls) and all(
         c.tool_call_id.strip() for c in calls
@@ -173,7 +179,9 @@ def portable(response: ModelResponse) -> ModelResponse:
     )
 
 
-def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMessage], int | None]:
+def history(
+    db: sqlite3.Connection, job: int, model: str, media: dict[int, list[UserContent]] | None = None
+) -> tuple[list[ModelMessage], int | None]:
     messages: list[ModelMessage] = []
     consumed = None
     rows = db.execute(
@@ -187,7 +195,7 @@ def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMes
             reference = db.execute(
                 """SELECT o.body,o.kind FROM outbox o JOIN inbox i ON i.id=o.job
                    WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND i.actor!='control'
-                     AND o.state='sent' AND o.kind IN ('text','plain','document','answer')""",
+                     AND o.state='sent' AND o.kind IN ('text','plain','document','answer','transcript')""",
                 (prompt.reply_to, prompt.reply_part, prompt.route, item["id"]),
             ).fetchone()
             if reference and reference["body"]:
@@ -201,7 +209,15 @@ def history(db: sqlite3.Connection, job: int, model: str) -> tuple[list[ModelMes
                     file = document_info(reference["kind"], body)
                     body = f"Документ {file.name!r} · {file.size} Б · SHA-256 {file.digest}"
                 messages.append(ModelResponse([TextPart(f"{quote}\n{body}")], finish_reason="stop"))
-        messages.append(ModelRequest([UserPromptPart(prompt.text)]))
+        text = prompt.text
+        if prompt.reply_media:
+            text = f"В ответ на вложение №{prompt.reply_media}\n{text}"
+        extra = media.get(item["id"]) if media else None
+        if extra:
+            content: list[UserContent] = [text, *extra] if text else extra
+            messages.append(ModelRequest([UserPromptPart(content)]))
+        else:
+            messages.append(ModelRequest([UserPromptPart(text)]))
         for row in db.execute(
             "SELECT * FROM turns WHERE job=? AND problem IS NULL ORDER BY id", (item["id"],)
         ):

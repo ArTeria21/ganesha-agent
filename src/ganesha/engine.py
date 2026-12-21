@@ -12,6 +12,7 @@ from .costs import Unavailable
 from .db import Database
 from .direct import Direct, Router
 from .inbox import Input
+from .media import Download, media_content, prepare_media, processing_speech
 from .tools import (
     LOCAL_TOOLS,
     Context,
@@ -37,7 +38,11 @@ SYSTEM = """Ты Ganesha. Отвечай естественно, кратко и
 В итоговом ответе используй короткие абзацы. Ставь ссылки вида [источник](URL)
 рядом с утверждениями. В Telegram избегай таблиц, если владелец их не просил.
 Для передачи файла владельцу вызови attach_file в текущем задании, если инструмент
-доступен. Назови подготовленный файл, не утверждай, что он уже доставлен."""
+доступен. Назови подготовленный файл, не утверждай, что он уже доставлен.
+Вложения открывай адресно через open_media. Учитывай порядок, альбом, подпись и ответы.
+При первом прослушивании звука сразу вызови remember_voice. Не считай заметку согласием.
+Для точной цитаты, времени или адресата открой нужный оригинал либо уточни у владельца.
+По расшифровке нельзя судить об интонации. Поправка владельца важнее расшифровки."""
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -73,6 +78,16 @@ def reuse(
     db: sqlite3.Connection, job: int, turn: int, action: str, following: list[str]
 ) -> tuple[str, str] | None:
     """Сверка владельца действует до конца поручения, остальные результаты — до новой записи."""
+    # Повтор того же платного изображения до нового поручения не оплачиваем,
+    # в том числе если ответ был получен, но декодировать файл не удалось.
+    generated = db.execute(
+        """SELECT c.state,c.result FROM calls c JOIN turns t ON t.id=c.turn
+         JOIN inbox i ON i.id=t.job WHERE c.action=? AND c.name='generate_image'
+         AND c.state IN ('done','failed') AND i.task=(SELECT task FROM inbox WHERE id=?) LIMIT 1""",
+        (action, job),
+    ).fetchone()
+    if generated:
+        return generated["state"], generated["result"]
     last = db.execute(
         """SELECT c.turn,t.job FROM calls c JOIN turns t ON t.id=c.turn
         JOIN inbox i ON i.id=t.job WHERE i.task=(SELECT task FROM inbox WHERE id=?)
@@ -245,6 +260,7 @@ class Engine:
     store: Database
     model: Direct | Router
     tools: tuple[type[Tool], ...] = LOCAL_TOOLS
+    download: Download | None = None
 
     async def run(self, job: int) -> None:
         payload = await self.store.run(lambda db: claim(db, job))
@@ -262,7 +278,7 @@ class Engine:
     async def _watch(self, job: int, worker: asyncio.Task[None]) -> None:
         while not worker.done():
             changed = self.store.changed
-            if not await self.store.run(lambda db: active(db, job)):
+            if not await self.store.run(lambda db: active(db, job) or processing_speech(db, job)):
                 worker.cancel()
                 return
             await changed.wait()
@@ -273,6 +289,8 @@ class Engine:
             if message.actor != "owner":
                 raise PermissionError
             ctx = Context(self.settings, self.store, job, message)
+            if self.download:
+                await prepare_media(ctx, self.download)
             await self._loop(ctx)
         except asyncio.CancelledError:
             raise  # Остановка службы. На старте recover разбирает фактическую стадию.
@@ -294,14 +312,19 @@ class Engine:
         ):
             call = await self.store.run(lambda db: pending(db, job))
             if call:
-                if call[2] == "write":
+                _, index, effect, group = call
+                tool = tools.get(group[index].tool_name)
+                if effect == "write" and tool and tool.serialize:
                     async with self.store.writes:
                         await invoke(ctx, tools, *call)
                 else:
                     await invoke(ctx, tools, *call)
                 continue
             model = await self.model.select(job) if isinstance(self.model, Router) else self.model
-            messages, consumed = await self.store.run(partial(history, job=job, model=model.name))
+            media, heard = await media_content(ctx, model.name) if self.download else ({}, ())
+            messages, consumed = await self.store.run(
+                partial(history, job=job, model=model.name, media=media)
+            )
             messages.insert(0, ModelRequest([SystemPromptPart(SYSTEM)]))
             response = await model.request(messages, [t.definition() for t in tools.values()])
             await self.store.run(
@@ -312,5 +335,6 @@ class Engine:
                     response=response,
                     tools=tools,
                     consumed=consumed,
+                    heard=heard,
                 )
             )

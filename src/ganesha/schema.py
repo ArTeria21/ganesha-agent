@@ -137,5 +137,23 @@ CREATE TABLE costs (
 CREATE INDEX recent_costs ON costs(profile,started);
 CREATE INDEX tested_models ON costs(model,state,id);
 """,
+    """
+CREATE TABLE media (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    kind TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    name TEXT,
+    size INTEGER,
+    album TEXT,
+    mode TEXT,
+    artifact TEXT,
+    mime TEXT,
+    seconds REAL,
+    charge INTEGER REFERENCES costs,
+    transcript TEXT,
+    note TEXT,
+    heard INTEGER REFERENCES turns
+);
+""",
 )
 VERSION = len(MIGRATIONS)

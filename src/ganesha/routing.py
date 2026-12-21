@@ -31,12 +31,7 @@ def payment(route: str) -> str:
     return "подписка" if route.startswith("openai-codex:") else "платный API"
 
 
-def available(db: sqlite3.Connection, settings: Settings, route: str) -> tuple[str, str]:
-    provider, name = split_model(route)
-    if provider == "openrouter" and "/" not in name:
-        raise Unavailable(
-            "Для OpenRouter нужен полный ID с провайдером, например openrouter:openai/gpt-6.3-astra."
-        )
+def check_profile(db: sqlite3.Connection, settings: Settings, provider: str) -> None:
     if provider != "openai-codex":
         try:
             settings.api_key(provider)
@@ -44,6 +39,15 @@ def available(db: sqlite3.Connection, settings: Settings, route: str) -> tuple[s
             raise Unavailable(str(exc)) from None
         if db.execute("SELECT 1 FROM catalogs WHERE provider=? AND denied", (provider,)).fetchone():
             raise Unavailable("Доступ отклонён. Проверьте ключ и обновите каталог.")
+
+
+def available(db: sqlite3.Connection, settings: Settings, route: str) -> tuple[str, str]:
+    provider, name = split_model(route)
+    if provider == "openrouter" and "/" not in name:
+        raise Unavailable(
+            "Для OpenRouter нужен полный ID с провайдером, например openrouter:openai/gpt-6.3-astra."
+        )
+    check_profile(db, settings, provider)
     known = db.execute(
         """SELECT count(*),sum(operation IN ('chat','unknown')),max(CASE WHEN operation='chat' THEN json_extract(details,'$.visible') END) FROM models WHERE provider=? AND model=?""",
         (provider, name),

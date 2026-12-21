@@ -1,6 +1,7 @@
 import os
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -42,6 +43,11 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     google_api_key: SecretStr | None = Field(default=None, validation_alias="GOOGLE_API_KEY")
     codex_cli: str = "codex"
+    voice_mode: Literal["off", "stt", "native"] = "off"
+    stt_model: str = "gpt-4o-mini-transcribe"
+    native_audio_models: str = ""
+    album_wait: float = Field(default=0.8, ge=0, le=10)
+    image_model: str | None = None
     timezone: str = "Europe/Vienna"
     telegram_bot_token: SecretStr | None = None
     telegram_owner_id: int | None = Field(default=None, gt=0)

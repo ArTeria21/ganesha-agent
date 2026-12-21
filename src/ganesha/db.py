@@ -77,6 +77,9 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute(
             "SELECT job,profile,model,started,state,ceiling,amount,input_tokens,output_tokens,error FROM costs LIMIT 0"
         )
+        db.execute(
+            "SELECT job,kind,file_id,name,size,album,mode,artifact,mime,seconds,charge,transcript,note,heard FROM media LIMIT 0"
+        )
         with db:
             check_fts(db)
         return db

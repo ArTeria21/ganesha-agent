@@ -62,6 +62,7 @@ class Tool(BaseModel, ABC):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: ClassVar[str]
     file_parameter: ClassVar[str | None] = None
+    serialize: ClassVar[bool] = True
     _source: FileSource | None = None
     effect: ClassVar[Literal["read", "write"]] = "write"
 

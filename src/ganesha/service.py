@@ -3,6 +3,8 @@
 import asyncio
 import signal
 import sqlite3
+from dataclasses import replace
+from functools import partial
 
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
@@ -14,7 +16,9 @@ from .db import Database
 from .delivery import sender
 from .direct import Router
 from .engine import Engine
-from .telegram import Address, identify, poll
+from .media import OpenMedia, RememberVoice
+from .media_api import GenerateImage
+from .telegram import Address, download, identify, poll
 from .tools import LOCAL_TOOLS
 from .work import recover
 
@@ -34,6 +38,7 @@ async def worker(engine: Engine, route: str) -> None:
 
 
 async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> None:
+    engine = replace(engine, download=engine.download or partial(download, bot))
     store = engine.store
     store.retry_transient = True
     await store.run(recover)
@@ -76,7 +81,13 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
             async with Router(settings, store) as model:
-                engine = Engine(settings, store, model, (*LOCAL_TOOLS, AttachFile))
+                tools = (*LOCAL_TOOLS, AttachFile, OpenMedia, RememberVoice)
+                engine = Engine(
+                    settings,
+                    store,
+                    model,
+                    (*tools, GenerateImage) if settings.image_model else tools,
+                )
                 try:
                     await serve(engine, bot, address, username)
                 except* sqlite3.Error:

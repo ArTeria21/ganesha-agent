@@ -6,8 +6,10 @@ import secrets
 import sqlite3
 import sys
 import time
+from collections.abc import Buffer as BytesLike
 from dataclasses import dataclass
 from functools import partial
+from io import BytesIO
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
@@ -22,8 +24,11 @@ from aiogram.exceptions import (
 from aiogram.types import Message, Update
 
 from .config import Settings
+from .costs import Unavailable
 from .db import Database
 from .inbox import Input
+from .media import Upload
+from .media_codec import MAX_INPUT
 from .progress import save_click
 from .telegram_sessions import receive
 
@@ -84,6 +89,46 @@ class Text:
     text: str
     reply: int | None
     query: str | None = None
+    upload: Upload | None = None
+    owner_reply: int | None = None
+
+
+def attachment(message: Message) -> Upload | None:
+    if message.photo:
+        pic = max(message.photo, key=lambda p: p.width * p.height)
+        return Upload("photo", pic.file_id, pic.file_size, message.media_group_id)
+    if voice := message.voice:
+        return Upload("voice", voice.file_id, voice.file_size, message.media_group_id)
+    if audio := message.audio:
+        return Upload(
+            "audio", audio.file_id, audio.file_size, message.media_group_id, audio.file_name
+        )
+    if doc := message.document:
+        return Upload("document", doc.file_id, doc.file_size, message.media_group_id, doc.file_name)
+    return None
+
+
+async def download(bot: Bot, file_id: str) -> bytes:
+    class Buffer(BytesIO):
+        def write(self, data: BytesLike, /) -> int:
+            if self.tell() + memoryview(data).nbytes > MAX_INPUT:
+                raise Unavailable("Вложение превышает 20 МБ.")
+            return super().write(data)
+
+    try:
+        async with asyncio.timeout(90):
+            info = await bot.get_file(file_id)
+            if info.file_size and info.file_size > MAX_INPUT:
+                raise Unavailable("Вложение превышает 20 МБ.")
+            if not info.file_path:
+                raise Unavailable("Файл Telegram недоступен.")
+            buf = Buffer()
+            await bot.download_file(info.file_path, destination=buf, timeout=60)
+            return buf.getvalue()
+    except Unavailable:
+        raise
+    except Exception:  # noqa: BLE001 — ошибка транспорта может содержать URL с токеном
+        raise Unavailable("Не удалось загрузить вложение из Telegram.") from None
 
 
 def extract(update: Update, bot: int, username: str) -> Text | None:
@@ -124,8 +169,9 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
     previous = 0 if reply or message.external_reply else None
     if reply and reply.from_user and reply.from_user.id == bot and reply.chat.id == message.chat.id:
         previous = reply.message_id
-    body = message.text or ""
-    if name := re.match(r"^(/[a-zA-Z0-9_]{1,32})@(\w+)(?=\s|$)", body):
+    upload = attachment(message)
+    body = (message.caption if upload else message.text) or ""
+    if not upload and (name := re.match(r"^(/[a-zA-Z0-9_]{1,32})@(\w+)(?=\s|$)", body)):
         if name[2].casefold() != username.casefold():
             return None
         body = name[1] + body[name.end() :]
@@ -136,6 +182,10 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         message.message_thread_id,
         body,
         previous,
+        upload=upload,
+        owner_reply=reply.message_id
+        if reply and personal(reply) and reply.chat.id == message.chat.id
+        else None,
     )
 
 
@@ -176,8 +226,10 @@ def save_packet(
         if address is None:
             if owner and event.owner != owner:
                 continue
-            if not code or not secrets.compare_digest(
-                event.text.encode(), f"/start {code}".encode()
+            if (
+                event.upload
+                or not code
+                or not secrets.compare_digest(event.text.encode(), f"/start {code}".encode())
             ):
                 continue
             address = Address(bot, event.owner)
@@ -198,7 +250,18 @@ def save_packet(
             if event.reply
             else None
         )
+        parent = (
+            db.execute(
+                """SELECT i.id FROM inbox i JOIN routes r ON r.route=i.route
+            JOIN media m ON m.job=i.id WHERE i.source=? AND i.external_id=? AND i.route=?
+                AND i.actor='owner' AND i.session=r.session""",
+                (source, str(event.owner_reply), route),
+            ).fetchone()
+            if event.owner_reply
+            else None
+        )
         item = Input(
+            reply_media=parent[0] if parent else None,
             external_id=str(event.message),
             route=route,
             actor="owner",
@@ -213,6 +276,7 @@ def save_packet(
             item,
             zone,
             settings=settings,
+            upload=event.upload,
             is_reply=event.reply is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
         )

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .config import Settings
 from .inbox import Input, insert
+from .media import Upload, retry_input
 from .routing import model_menu
 from .work import finish
 
@@ -58,6 +59,7 @@ def menu(db: sqlite3.Connection, source: str, route: str, job: int, zone: ZoneIn
     lines = ["Выберите номер разговора или напишите /resume 3."]
     for number, row in enumerate(rows, 1):
         title = " ".join(Input.model_validate_json(row["payload"]).text.split())[:48]
+        title = title or "Вложение"
         stamp = datetime.fromtimestamp(row["received"], zone).strftime("%d.%m %H:%M")
         topic = row["route"].rsplit(":", 1)[1]
         where = f"тема {topic}" if topic != "0" else "личка"
@@ -103,6 +105,7 @@ def receive(
     is_reply: bool,
     to_menu: bool,
     settings: Settings | None = None,
+    upload: Upload | None = None,
 ) -> None:
     route = item.route
     text = item.text.strip()
@@ -117,7 +120,7 @@ def receive(
             (route,),
         ).fetchone()
     selecting = number and (to_menu or (not is_reply and shown and shown["immediate"]))
-    if re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text:
+    if not upload and (re.match(r"^/[a-zA-Z0-9_]{1,32}(?=\s|$)", text) or selecting or not text):
         item = item.model_copy(update={"actor": "control"})
     job, fresh = insert(db, source, item)
     if not fresh:
@@ -131,6 +134,11 @@ def receive(
                   (SELECT session,generation FROM routes WHERE route=?) WHERE id=?""",
         (route, job),
     )
+    if upload:
+        db.execute(
+            "INSERT INTO media(job,kind,file_id,name,size,album) VALUES (?,?,?,?,?,?)",
+            (job, upload.kind, upload.file_id, upload.name, upload.size, upload.album),
+        )
     if item.actor == "owner":
         return
     if text == "/new":
@@ -142,6 +150,10 @@ def receive(
         answer = "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
     elif settings and re.match(r"^/model(?:\s|$)", text):
         answer = model_menu(db, settings, text[6:].strip())
+    elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):
+        if retry_input(db, item, job, int(match[1])):
+            return
+        answer = "Можно повторить только последнее неразобранное вложение в этой беседе."
     elif text == "/resume":
         answer = menu(db, source, route, job, zone)
     elif number:

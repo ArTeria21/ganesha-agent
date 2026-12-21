@@ -18,6 +18,7 @@ class Input(BaseModel):
     update_id: int | None = None
     reply_to: int | None = None
     reply_part: int | None = None
+    reply_media: int | None = None
 
 
 def insert(db: sqlite3.Connection, source: str, item: Input) -> tuple[int, bool]:
