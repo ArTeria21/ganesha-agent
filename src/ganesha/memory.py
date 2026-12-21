@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from .compact import CompactContext, EnableTools
 from .recall import ADDRESS, Data, ReadMemory, SearchMemory, access, entry, prompt, read, room, text
 from .tools import Context, Rejected, TransactionTool
 
@@ -252,4 +253,4 @@ class Chronicle(TransactionTool):
         return text({"address": prior["address"], "decision": self.action})
 
 
-MEMORY_TOOLS = (ReadMemory, SearchMemory, WriteMemory, Chronicle)
+MEMORY_TOOLS = (ReadMemory, SearchMemory, WriteMemory, Chronicle, CompactContext, EnableTools)

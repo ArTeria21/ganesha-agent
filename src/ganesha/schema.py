@@ -257,5 +257,31 @@ CREATE TRIGGER index_memory AFTER INSERT ON memories BEGIN
         replace(replace(new.name||char(10)||new.body||char(10)||new.cue,'ё','е'),'Ё','Е'));
 END;
 """,
+    """
+CREATE TABLE context_views (
+    id INTEGER PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES inbox,
+    model TEXT NOT NULL,
+    preferred TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    metrics TEXT NOT NULL,
+    forms TEXT NOT NULL,
+    groups_json TEXT NOT NULL,
+    tools TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'sending',
+    created INTEGER NOT NULL DEFAULT (unixepoch()),
+    reply INTEGER UNIQUE REFERENCES turns,
+    input_tokens INTEGER,
+    output_tokens INTEGER
+);
+CREATE INDEX views_for_job ON context_views(job,id);
+CREATE INDEX views_for_route ON context_views(model,id) WHERE state='done';
+CREATE TABLE continuations (
+    source INTEGER PRIMARY KEY REFERENCES turns,
+    reply INTEGER NOT NULL REFERENCES turns,
+    digest TEXT NOT NULL
+);
+""",
 )
 VERSION = len(MIGRATIONS)

@@ -31,6 +31,7 @@ class Entry(BaseModel):
     outputs: list[str] | None = None
     tools: bool | None = None
     context: int | None = None
+    output_limit: int | None = None
     pricing: dict[str, Any] | None = None
     efforts: list[str] | None = None
 
@@ -142,12 +143,19 @@ async def api_models(client: httpx2.AsyncClient, provider: str, key: str | None)
                 if "generateContent" in r.get("supportedGenerationMethods", [])
                 else "other",
                 context=r.get("inputTokenLimit"),
+                output_limit=r.get("outputTokenLimit"),
             )
             for r in rows
         ]
     operation = "unknown" if provider == "openai" else "chat"
     return [
-        Entry(model=r["id"], operation=operation, visible=True, context=r.get("max_input_tokens"))
+        Entry(
+            model=r["id"],
+            operation=operation,
+            visible=True,
+            context=r.get("max_input_tokens"),
+            output_limit=r.get("max_output_tokens"),
+        )
         for r in rows
     ]
 

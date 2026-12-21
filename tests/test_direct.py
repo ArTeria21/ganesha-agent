@@ -61,6 +61,7 @@ def stream(request: httpx2.Request, *, compact: bool = False) -> httpx2.Response
             "output_index": 0,
             "content_index": 0,
             "delta": "Ответ",
+            "safety_buffering": False,
             "logprobs": [],
         },
         {"type": "response.output_item.done", "item": item, "output_index": 0},
@@ -570,6 +571,28 @@ def wire(compact: bool, defect: str) -> str:
     change_text(events, defect)
     change_group(events, defect)
     lifecycle(events, defect)
+    if defect.startswith("live_"):
+        for stage in (events[0], events[1], events[-1]):
+            stage["safety_buffering"] = "no" if defect == "live_buffer" else False
+        verdict = {
+            "results": [{"category_flags": {"REFUSED": defect == "live_flag"}}],
+            "is_blocked": defect == "live_block",
+        }
+        check = {"protection_type": "test", "outputs": [verdict]}
+        metadata = {
+            "prompt": {"omnimod": check},
+            "generation": {},
+            "tool_call": {},
+            "tool_response": {},
+        }
+        events.insert(
+            -1,
+            {
+                "type": "response.metadata",
+                "response_id": "unrelated" if defect == "live_id" else "resp_2",
+                "metadata": {"openai_chatgpt_moderation_metadata": metadata},
+            },
+        )
     for i, e in enumerate(events, start=int(defect == "one_based")):
         e["sequence_number"] = i + int(defect == "gap" and i > 2)
     if defect == "repeated_delta_number":
@@ -610,8 +633,13 @@ VALID = [
     "bare",
     "moderated",
     "attributed",
+    "live_metadata",
 ]
 BAD = [
+    "live_id",
+    "live_block",
+    "live_buffer",
+    "live_flag",
     "delta",
     "incomplete",
     "snapshot",

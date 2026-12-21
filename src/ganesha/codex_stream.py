@@ -3,7 +3,7 @@
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from openai import AsyncStream
 from openai._streaming import ServerSentEvent, SSEDecoder
@@ -11,6 +11,7 @@ from openai.types import responses as r
 from openai.types.responses.response import ToolChoice
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter
+from pydantic_ai.exceptions import ModelRequestRejectedError
 from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models.openai import OpenAIResponsesStreamedResponse
 from pydantic_ai.models.openai_codex import OpenAICodexModel
@@ -21,6 +22,13 @@ type Object = dict[str, Any]
 
 # Вложенные события следуют схеме SDK.
 event_schema = TypeAdapter(Annotated[r.ResponseStreamEvent, Field(discriminator="type")])
+CONTEXT_CODES = {
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_window_exceeded",
+    "prompt_too_long",
+    "input_too_long",
+}
 STAGES = {
     "response.created",
     "response.queued",
@@ -50,6 +58,35 @@ class Usage(r.ResponseUsage):
         cache_write_tokens=0, cached_tokens=0
     )
     output_tokens_details: OutputTokensDetails = OutputTokensDetails(reasoning_tokens=0)
+
+
+class SafetyResult(BaseModel):
+    category_flags: dict[str, bool]
+
+
+class SafetyOutput(BaseModel):
+    results: list[SafetyResult]
+    is_blocked: bool
+
+
+class SafetyCheck(BaseModel):
+    protection_type: str
+    outputs: list[SafetyOutput]
+
+
+class SafetyMetadata(BaseModel):
+    openai_chatgpt_moderation_metadata: dict[
+        Literal["prompt", "generation", "tool_call", "tool_response"], dict[str, SafetyCheck]
+    ]
+
+    def check(self) -> None:
+        for checks in self.openai_chatgpt_moderation_metadata.values():
+            for check in checks.values():
+                for output in check.outputs:
+                    if output.is_blocked or any(
+                        any(r.category_flags.values()) for r in output.results
+                    ):
+                        raise AmbiguousStream
 
 
 class CodexResponse(r.Response):
@@ -281,13 +318,37 @@ class CheckedDecoder(SSEDecoder):
             if sse.event and sse.event != event["type"]:
                 raise AmbiguousStream
             self.accept(event)
+            if event["type"] == "response.metadata":
+                # Событие Codex проверено здесь. В SDK у него нет типа ответа.
+                return None
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise AmbiguousStream from exc
         return sse
 
     def accept(self, event: Object) -> None:
-        # Нумерация с 0 или 1 однозначна, поскольку первым допускается только created.
         number = event["sequence_number"]
+        if event["type"] == "response.failed":
+            # Codex возвращает и одиночный отказ без created, model и output.
+            # Данные отказа никогда не становятся ответом или группой вызовов.
+            response = event["response"]
+            error = response["error"]
+            if (
+                type(number) is int
+                and number >= 0
+                and (self.number is None or number == self.number + 1)
+                and not self.items
+                and self.status not in ("completed", "incomplete")
+                and response["status"] == "failed"
+                and not response.get("output")
+                and (not self.response_id or response["id"] == self.response_id)
+                and (not self.model or response.get("model", self.model) == self.model)
+                and error["code"] in CONTEXT_CODES
+            ):
+                raise ModelRequestRejectedError(
+                    self.model or "codex", "Отказ до начала ответа", body=error
+                )
+            raise AmbiguousStream
+        # Нумерация с 0 или 1 однозначна, поскольку первым допускается только created.
         if (
             type(number) is not int
             or (number not in (0, 1) if self.number is None else number != self.number + 1)
@@ -298,16 +359,30 @@ class CheckedDecoder(SSEDecoder):
         self.number = number
         action = event["type"]
         if action in STAGES:
-            if event.keys() - {"type", "sequence_number", "response"}:
+            if (
+                event.keys() - {"type", "sequence_number", "response", "safety_buffering"}
+                or type(event.get("safety_buffering", False)) is not bool
+            ):
                 raise AmbiguousStream
             self.lifecycle(action, event["response"])
             return
         if self.status != "in_progress":
             raise AmbiguousStream
+        if action == "response.metadata":
+            if event.keys() != {"type", "sequence_number", "response_id", "metadata"} or (
+                event["response_id"] != self.response_id
+            ):
+                raise AmbiguousStream
+            SafetyMetadata.model_validate(event["metadata"], strict=True, extra="forbid").check()
+            return
         # До сборки объектов SDK, где true превращается в 1, а type может
         # расходиться с фактическим классом части. Codex дополняет дельты
         # шумом для выравнивания размера. Дубли имени и ID сверяет Item.
         fields = event.copy()
+        if action == "response.output_text.delta" and isinstance(
+            fields.get("safety_buffering"), bool
+        ):
+            del fields["safety_buffering"]
         if action.endswith(".delta") and isinstance(fields.get("obfuscation"), str):
             del fields["obfuscation"]
         if action in (

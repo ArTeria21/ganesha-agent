@@ -18,6 +18,16 @@ class Tariff(BaseModel):
     request: Decimal = Field(default=Decimal(0), ge=0)
 
 
+class ModelLimits(BaseModel):
+    """Подтверждённые границы для точного маршрута модели в токенах."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    total: int | None = Field(default=None, gt=0)
+    input: int | None = Field(default=None, gt=0)
+    output: int | None = Field(default=None, gt=0)
+    working: int = Field(default=0, ge=0)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="GANESHA_",
@@ -35,6 +45,7 @@ class Settings(BaseSettings):
     live_tests: str = ""
     live_budget_usd: Decimal = Field(default=Decimal(0), ge=0)
     max_tokens: int = Field(default=8192, gt=0, le=1_000_000)
+    windows: dict[str, ModelLimits] = Field(default_factory=dict)
     tariffs: dict[str, Tariff] = Field(default_factory=dict)
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     openrouter_api_key: SecretStr | None = Field(

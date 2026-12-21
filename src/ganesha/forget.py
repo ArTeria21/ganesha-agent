@@ -75,10 +75,10 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
     ):
         graph[ref].add(f"event:{job}")
     # Явные ссылки остаются и в аргументах отклонённого вызова.
-    for job, body in db.execute(
-        """SELECT t.job,t.response FROM turns t WHERE length(t.response)>0 AND EXISTS (
+    for turn, job, body in db.execute(
+        """SELECT t.id,t.job,t.response FROM turns t WHERE length(t.response)>0 AND EXISTS (
              SELECT 1 FROM calls c WHERE c.turn=t.id AND c.name IN
-             ('open_source','open_media','read_memory','write_memory','chronicle'))"""
+             ('open_source','open_media','read_memory','write_memory','chronicle','compact_context'))"""
     ):
         for part in json.loads(body)[0]["parts"]:
             name = part.get("tool_name")
@@ -88,6 +88,7 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                 "read_memory",
                 "write_memory",
                 "chronicle",
+                "compact_context",
             ):
                 continue
             args = part.get("args")
@@ -97,6 +98,19 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                 except (ValueError, TypeError):
                     continue
             if not isinstance(args, dict):
+                continue
+            if name == "compact_context":
+                # Номер revision здесь относится к показу, не к заметке памяти.
+                groups = args.get("groups")
+                if isinstance(groups, list):
+                    for (origin,) in db.execute(
+                        """SELECT t.job FROM turns t JOIN inbox i ON i.id=t.job
+                           WHERE t.id<? AND t.id IN (SELECT value FROM json_each(?) WHERE type='integer')
+                             AND (i.route,i.session,i.actor)=(SELECT route,session,actor FROM inbox WHERE id=?)
+                             AND EXISTS (SELECT 1 FROM calls c WHERE c.turn=t.id)""",
+                        (turn, json.dumps(groups), job),
+                    ):
+                        graph[f"event:{origin}"].add(f"event:{job}")
                 continue
             refs = args.get("refs")
             if isinstance(refs, list):
@@ -231,6 +245,12 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
         db.execute(
             """UPDATE outbox SET body='',file_id=NULL,markup=NULL,error=NULL,
                     state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job=?""",
+            (job,),
+        )
+        db.execute("DELETE FROM context_views WHERE job=?", (job,))
+        db.execute(
+            """DELETE FROM continuations WHERE source IN (SELECT id FROM turns WHERE job=?1)
+                   OR reply IN (SELECT id FROM turns WHERE job=?1)""",
             (job,),
         )
         db.execute("DELETE FROM media WHERE job=?", (job,))

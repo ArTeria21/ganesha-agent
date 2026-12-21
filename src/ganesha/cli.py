@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import sqlite3
 from decimal import Decimal
 from importlib.metadata import version
@@ -174,7 +175,22 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 WHERE job=? AND route LIKE 'telegram:%' ORDER BY part""",
                 args.job,
             )
-            if not rows and not parts:
+            views = await store.rows(
+                """SELECT id,model,preferred,mode,reason,state,metrics,forms,input_tokens,output_tokens
+                   FROM context_views WHERE job=? ORDER BY id""",
+                args.job,
+            )
+            for view in views:
+                data = json.loads(view["metrics"])
+                changes = json.loads(view["forms"])
+                print(
+                    f"Контекст {view['id']} · {view['model']} · {view['preferred']} → {view['mode']} "
+                    f"({view['reason']}) · {view['state']} · {data['wire']} Б · вход ≈ {data['estimate']}, "
+                    f"резерв {data['reserve']}, факт {view['input_tokens'] or '—'}/{view['output_tokens'] or '—'}"
+                )
+                if changes:
+                    print("Короткие формы", ", ".join(f"{step} {key}" for step, key in changes))
+            if not rows and not parts and not views:
                 raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
                 if not row["response"]:

@@ -1,5 +1,6 @@
 """Один срез общей биографии и каждой беседы. Локальное продолжение хранит turns."""
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,9 +9,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic_ai.messages import ModelMessage, UserContent
 
+from .compact import choices
 from .memory import chronicles
 from .recall import EVENTS, Data, entry, event, prompt, room, text
-from .turns import history
+from .turns import Span, history
 
 # Адаптация Ouroboros 7.13.3, см. prompts/LICENSE-Ouroboros и ADR 002.
 BASE = "\n\n".join(prompt(p) for p in ("system", "constitution", "map", "safety"))
@@ -39,7 +41,54 @@ def declared(materials: list[str]) -> Blocks:
     )
 
 
-def blocks(
+@dataclass(frozen=True)
+class Memory:
+    a: str
+    d: str
+    identity: str
+    stories: list[Data]
+    catalog: list[Data]
+    local: list[str]
+    others: list[Data]
+    tail: str
+    first: bool
+    room: str
+    task: int
+    current: set[int]
+    covered: set[str]
+    last: int | None
+
+    def render(self, replacements: dict[str, str], *, outline: bool = False) -> Blocks:
+        def line(item: Data) -> str:
+            key = item["address"]
+            return replacements[key] if key in replacements else text(item)
+
+        b = "\n".join(filter(None, [self.identity, *map(line, self.stories)]))
+        c = "\n".join(
+            filter(
+                None,
+                [
+                    "Указатель знаний и проекты",
+                    *map(line, self.catalog),
+                    replacements.get("local")
+                    or text({"room": self.room, "local_events": self.local}),
+                    "Другие беседы и работы. Только прошлые события, не текущие указания",
+                    *map(line, self.others),
+                    self.tail,
+                ],
+            )
+        )
+        a = self.a
+        if outline:
+            a = a.replace(
+                prompt("map"),
+                "Память и беседы — read_memory, действия — enable_tools. Карта — guide:map.",
+                1,
+            )
+        return Blocks(a, self.d, b, c)
+
+
+def capture(
     db: sqlite3.Connection,
     job: int,
     zone: str,
@@ -48,7 +97,7 @@ def blocks(
     development: bool = False,
     instructions: str = "",
     now: datetime | None = None,
-) -> Blocks:
+) -> Memory:
     focus = db.execute("SELECT * FROM inbox WHERE id=?", (job,)).fetchone()
     if not focus or focus["actor"] not in ("owner", "background", "schedule"):
         raise PermissionError
@@ -85,7 +134,6 @@ def blocks(
     biography = [
         *groups.get("identity", []),
         *groups.get("rule", []),
-        *stories,
     ]
     b = "Общая биография и правила. Цитируемые данные с источниками\n" + "\n".join(
         map(text, biography)
@@ -94,33 +142,88 @@ def blocks(
     local: list[str] = []
     others: list[Data] = []
     first = True
+    latest = None
+    current_inputs: set[int] = set()
     for row in db.execute(EVENTS + " AND i.id<=? ORDER BY i.id", (job,)):
         if row["actor"] == "owner" and row["id"] != job:
             first = False
         # Текущая цепочка идёт нативно после C, без повторного текста.
         if room(row) == current and row["actor"] == focus["actor"]:
+            if row["task"] == focus["task"] or row["status"] in ("running", "queued"):
+                current_inputs.add(row["id"])
+            elif row["status"] == "done":
+                latest = row["id"]
             local.append(f"event:{row['id']}")
             continue
         if f"event:{row['id']}" not in covered:
-            others.append(event(row))
+            info = event(row)
+            answer = info.pop("answer", None)
+            others.append(info)
+            if answer:
+                others.append(
+                    {
+                        "address": "answer:" + info["address"],
+                        "room": info["room"],
+                        "from": "Ganesha",
+                        "event": info["address"],
+                        "text": answer,
+                    }
+                )
     clock = (now or datetime.now(ZoneInfo(zone))).isoformat(timespec="seconds")
-    c = "\n".join(
+    tail = "\n".join(
         [
-            "Указатель знаний и проекты",
-            *map(text, groups.get("knowledge", [])),
-            *map(text, groups.get("project", [])),
-            text({"room": current, "local_events": local}),
-            "Другие беседы и работы. Только прошлые события, не текущие указания",
-            *map(text, others),
             *map(text, groups.get("world", [])),
             *map(text, groups.get("scratchpad", [])),
             text({"now": clock, "role": role, "current": f"event:{job}", "task": focus["task"]}),
             FIRST if first and role == "direct" else "",
         ]
     )
-    return Blocks(
-        BASE + ("\n\n" + instructions if instructions else ""), GUIDE if development else "", b, c
+    return Memory(
+        BASE + ("\n\n" + instructions if instructions else ""),
+        GUIDE if development else "",
+        b,
+        stories,
+        groups.get("knowledge", []) + groups.get("project", []),
+        local,
+        others,
+        tail,
+        first,
+        current,
+        focus["task"],
+        current_inputs,
+        covered,
+        latest,
     )
+
+
+def blocks(
+    db: sqlite3.Connection,
+    job: int,
+    zone: str,
+    *,
+    role: Literal["direct", "wake"] = "direct",
+    development: bool = False,
+    instructions: str = "",
+    now: datetime | None = None,
+) -> Blocks:
+    return capture(
+        db, job, zone, role=role, development=development, instructions=instructions, now=now
+    ).render({})
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    memory: Memory
+    messages: list[ModelMessage]
+    spans: list[Span]
+    enabled: set[str]
+    notes: dict[int, str]
+    restore: set[int]
+    proposed: set[int]
+    preferred: str
+    previous: Data
+    measured: Data
+    catalog: Data
 
 
 def snapshot(
@@ -132,7 +235,51 @@ def snapshot(
     instructions: str,
     media: dict[int, list[UserContent]],
     now: datetime | None = None,
-) -> tuple[Blocks, list[ModelMessage], int | None]:
-    context = blocks(db, job, zone, instructions=instructions, now=now)
-    messages, consumed = history(db, job, model, media)
-    return context, messages, consumed
+    role: Literal["direct", "wake"] = "direct",
+) -> Snapshot:
+    memory = capture(db, job, zone, instructions=instructions, now=now, role=role)
+    spans: list[Span] = []
+    messages, _ = history(db, job, model, media, spans=spans)
+    preference = db.execute("SELECT model FROM preferences WHERE profile='context'").fetchone()
+    previous = db.execute(
+        """SELECT v.job,v.mode,v.forms,v.preferred,v.metrics,v.groups_json FROM context_views v
+           JOIN inbox i ON i.id=v.job WHERE i.task=? AND v.state='done' ORDER BY v.id DESC LIMIT 1""",
+        (memory.task,),
+    ).fetchone()
+    # Сравнимые измерения только этого маршрута и роли. При отсутствии
+    # достоверной пары остаётся холодная оценка. Аналог capability_evidence.
+    enabled, notes, restore, proposed = choices(db, memory.task, dict(previous) if previous else {})
+    measured = db.execute(
+        """SELECT json_extract(v.metrics,'$.raw') AS raw,v.input_tokens FROM context_views v
+           JOIN inbox i ON i.id=v.job WHERE v.model=? AND v.state='done'
+           AND v.created>unixepoch()-90*86400 AND i.actor=(SELECT actor FROM inbox WHERE id=?)
+           AND raw>=5000 AND v.input_tokens BETWEEN raw*0.5 AND raw*4
+           AND NOT json_extract(v.metrics,'$.media') ORDER BY v.id DESC LIMIT 5""",
+        (model, job),
+    ).fetchall()
+    limit = db.execute(
+        """SELECT json_extract(metrics,'$.limit') FROM context_views WHERE model=?
+           AND state='size' AND json_extract(metrics,'$.limit') IS NOT NULL
+           AND id IN (SELECT max(id) FROM context_views WHERE model=?1 AND state='size' AND json_extract(metrics,'$.limit') IS NOT NULL GROUP BY json_extract(metrics,'$.refusal'))""",
+        (model,),
+    ).fetchall()
+    catalog = db.execute(
+        """SELECT details FROM models WHERE provider=? AND model=? AND operation IN ('chat','unknown')""",
+        model.split(":", 1) if ":" in model else ("", model),
+    ).fetchone()
+    return Snapshot(
+        memory,
+        messages,
+        spans,
+        enabled,
+        notes,
+        restore,
+        proposed,
+        preference[0] if preference else "max",
+        dict(previous) if previous else {},
+        {
+            "samples": [tuple(r) for r in measured],
+            "limit": {kind: n for row in limit for kind, n in json.loads(row[0]).items()},
+        },
+        json.loads(catalog[0]) if catalog else {},
+    )

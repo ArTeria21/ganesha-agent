@@ -117,6 +117,7 @@ def claim(db: sqlite3.Connection, job: int) -> str | None:
 
 def recover(db: sqlite3.Connection) -> None:
     """Вызывать при старте под блокировкой, до запуска обработчиков."""
+    db.execute("UPDATE context_views SET state='unknown' WHERE state='sending'")
     db.execute("UPDATE costs SET state='unknown',error='Запрос прерван' WHERE state='reserved'")
     db.execute("UPDATE web SET state='unknown',error='Запрос прерван' WHERE state='started'")
     # Повтор правки по номеру не создаёт нового сообщения.

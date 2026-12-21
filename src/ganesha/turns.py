@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
@@ -102,13 +103,18 @@ def record(
     tools: dict[str, type[Tool]],
     consumed: int | None,
     heard: tuple[int, ...] = (),
+    view: int | None = None,
 ) -> None:
     if not active(db, job):
+        if view:
+            db.execute("UPDATE context_views SET state='cancelled' WHERE id=?", (view,))
         return
     error = problem(response)
     if not error:
         try:
             if replay(db, job, model, response, consumed):
+                if view:
+                    db.execute("UPDATE context_views SET state='replayed' WHERE id=?", (view,))
                 return
         except ValueError:
             error = "Повтор ID с неоднозначным содержимым"
@@ -126,6 +132,31 @@ def record(
             error,
         ),
     ).lastrowid
+    if view is not None:
+        receipt = db.execute(
+            """UPDATE context_views SET state=?,reply=?,input_tokens=?,output_tokens=?
+               WHERE id=? AND model=? AND job=? AND state='sending' RETURNING groups_json""",
+            (
+                "denied" if error else "done",
+                turn,
+                response.usage.input_tokens,
+                response.usage.output_tokens,
+                view,
+                model,
+                job,
+            ),
+        ).fetchone()
+        if not receipt:
+            raise ValueError("Нет ожидающей записи контекста")
+        if not error:
+            db.executemany(
+                "INSERT OR IGNORE INTO continuations(source,reply,digest) VALUES (?,?,?)",
+                [
+                    (int(key), turn, info["digest"])
+                    for key, info in json.loads(receipt[0]).items()
+                    if info["native"] and info["protected"] and info["form"] == "full"
+                ],
+            )
     if heard and not error:
         db.executemany(
             "UPDATE media SET heard=coalesce(heard,?) WHERE job=?", [(turn, n) for n in heard]
@@ -179,8 +210,33 @@ def portable(response: ModelResponse) -> ModelResponse:
     )
 
 
+@dataclass(frozen=True)
+class Span:
+    """Неделимый диапазон сообщений одного ввода или ответа с результатами."""
+
+    start: int
+    end: int
+    job: int
+    turn: int = 0
+    digest: str = ""
+    native: bool = False
+    protected: bool = False
+
+
+def group_digest(row: sqlite3.Row, results: list[sqlite3.Row]) -> str:
+    fields = [[r["ordinal"], r["call_id"], r["name"], r["state"], r["result"]] for r in results]
+    return sha256(
+        json.dumps([row["model"], row["digest"], fields], ensure_ascii=False).encode()
+    ).hexdigest()
+
+
 def history(
-    db: sqlite3.Connection, job: int, model: str, media: dict[int, list[UserContent]] | None = None
+    db: sqlite3.Connection,
+    job: int,
+    model: str,
+    media: dict[int, list[UserContent]] | None = None,
+    *,
+    spans: list[Span] | None = None,
 ) -> tuple[list[ModelMessage], int | None]:
     messages: list[ModelMessage] = []
     consumed = None
@@ -190,6 +246,7 @@ def history(
         (job, job),
     )
     for item in rows:
+        start = len(messages)
         prompt = Input.model_validate_json(item["payload"])
         if prompt.reply_to:
             reference = db.execute(
@@ -218,16 +275,22 @@ def history(
             messages.append(ModelRequest([UserPromptPart(content)]))
         else:
             messages.append(ModelRequest([UserPromptPart(text)]))
+        if spans is not None:
+            spans.append(Span(start, len(messages), item["id"]))
         for row in db.execute(
-            "SELECT * FROM turns WHERE job=? AND problem IS NULL ORDER BY id", (item["id"],)
+            """SELECT t.*,c.digest AS confirmed FROM turns t
+            LEFT JOIN continuations c ON t.id=c.source
+            WHERE t.job=? AND t.problem IS NULL ORDER BY t.id""",
+            (item["id"],),
         ):
+            start = len(messages)
             response = decode(row)
             results = db.execute(
                 "SELECT * FROM calls WHERE turn=? ORDER BY ordinal", (row["id"],)
             ).fetchall()
-            if [r["call_id"] for r in results] != [
-                c.tool_call_id for c in response.tool_calls
-            ] or any(r["result"] is None for r in results):
+            if [(r["ordinal"], r["call_id"], r["name"]) for r in results] != [
+                (i, c.tool_call_id, c.tool_name) for i, c in enumerate(response.tool_calls)
+            ] or any(r["result"] is None or r["state"] in ("pending", "started") for r in results):
                 raise ValueError("Не все вызовы получили результат")
             native = model == row["model"]
             messages.append(response if native else portable(response))
@@ -245,14 +308,19 @@ def history(
                         ]
                     )
                 )
-                if (
-                    native
-                    and not db.execute(
-                        "SELECT 1 FROM turns WHERE consumed=? AND model=?", (row["id"], model)
-                    ).fetchone()
-                ):
-                    consumed = row["id"]
+            digest = group_digest(row, results) if results else ""
+            if row["confirmed"] and digest != row["confirmed"]:
+                raise ValueError("Контрольная сумма продолжения изменилась")
+            protected = bool(results and not row["confirmed"])
+            if native and protected:
+                consumed = row["id"]
+            if spans is not None:
+                spans.append(
+                    Span(start, len(messages), item["id"], row["id"], digest, native, protected)
+                )
         if item["status"] in {"cancelled", "failed", "uncertain", "resolved"}:
             note = item["answer"] or "Задание отменено."
             messages.append(ModelResponse([TextPart(note)], finish_reason="stop"))
+            if spans is not None:
+                spans.append(Span(len(messages) - 1, len(messages), item["id"], -1))
     return messages, consumed

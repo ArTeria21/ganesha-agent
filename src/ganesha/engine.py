@@ -8,11 +8,12 @@ from functools import partial
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart
+from pydantic_ai.messages import ToolCallPart
 
 from . import research, sources
 from .config import Settings
 from .context import snapshot
+from .context_request import ask
 from .costs import Unavailable
 from .db import Database
 from .direct import Direct, Router
@@ -30,7 +31,7 @@ from .tools import (
     bind_source,
     folded,
 )
-from .turns import arguments, decode, record
+from .turns import arguments, decode
 from .work import UNCERTAIN, active, claim, finish, settle
 
 
@@ -359,7 +360,7 @@ class Engine:
                 continue
             model = await self.model.select(job) if isinstance(self.model, Router) else self.model
             media, heard = await media_content(ctx, model.name) if self.download else ({}, ())
-            view, messages, consumed = await self.store.run(
+            snap = await self.store.run(
                 partial(
                     snapshot,
                     job=job,
@@ -371,17 +372,5 @@ class Engine:
                 )
             )
             if "open_source" in tools and (pictures := await sources.screenshots(ctx)):
-                messages.append(pictures)
-            messages.insert(0, ModelRequest([SystemPromptPart(view.system())]))
-            response = await model.request(messages, [t.definition() for t in tools.values()])
-            await self.store.run(
-                partial(
-                    record,
-                    job=job,
-                    model=model.name,
-                    response=response,
-                    tools=tools,
-                    consumed=consumed,
-                    heard=heard,
-                )
-            )
+                snap.messages.append(pictures)
+            await ask(ctx, model, snap, tools, heard)

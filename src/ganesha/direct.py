@@ -1,6 +1,7 @@
 """Адаптер одного запроса. Инструменты выполняет хост."""
 
 import asyncio
+import re
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -11,7 +12,12 @@ import httpx2
 from openai import AsyncOpenAI
 from pydantic import TypeAdapter
 from pydantic_ai.direct import model_request, model_request_stream
-from pydantic_ai.exceptions import ModelConnectionError
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelRequestRejectedError,
+)
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.providers.openai_codex import (
@@ -22,7 +28,7 @@ from pydantic_ai.providers.openai_codex import (
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
-from .codex_stream import AmbiguousStream, CodexModel
+from .codex_stream import CONTEXT_CODES, AmbiguousStream, CodexModel
 from .config import Settings
 from .costs import Unavailable, account, reserve, settle_cost
 from .db import Database
@@ -176,6 +182,79 @@ def paid_model(provider: str, name: str, key: str, client: httpx2.AsyncClient) -
     raise Unavailable("Неизвестный маршрут API.")
 
 
+# Адаптация классификации context_budget Ouroboros, см. prompts/LICENSE-Ouroboros.
+LIMIT = re.compile(
+    r"(?:(context (?:window|length)|maximum (?:input|prompt) (?:length|tokens?))\s*(?:of|is|:)?"
+    r"\s*\(?\s*([\d,]+)\s*tokens?\b|tokens\s*>\s*([\d,]+)\s*maximum"
+    r"|maximum number of tokens allowed\s*\(([\d,]+)\)"
+    r"|input length and max_tokens exceed context limit:\s*[\d,]+\s*\+\s*[\d,]+\s*>\s*([\d,]+))"
+)
+
+
+@dataclass(frozen=True)
+class Refusal:
+    kind: str
+    limit: int | None = None
+
+
+def refused(exc: Exception) -> Refusal | None:
+    if isinstance(exc, TooLarge):
+        return exc.reason
+    if not isinstance(
+        exc, (ModelContextWindowExceededError, ModelRequestRejectedError, ModelHTTPError)
+    ):
+        return None
+    status = getattr(exc, "status_code", None) or getattr(exc.__cause__, "status_code", None)
+    if status not in (400, 413, 422, None) or exc.in_stream:
+        return None
+    body = exc.body
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    obj = body if isinstance(body, dict) else {}
+    code = str(exc.provider_error_code or obj.get("code", "")).lower()
+    message = str(obj.get("message", getattr(exc, "message", ""))).lower()
+    if code == "string_above_max_length":
+        return Refusal("string")
+    match = LIMIT.search(message)
+    if code not in CONTEXT_CODES:
+        if status == 413 or "body too large" in message:
+            return Refusal("body")
+        if "input length and max_tokens exceed context limit" not in message and any(
+            t in message
+            for t in ("max_tokens", "maximum output", "output tokens", "max_output_tokens")
+        ):
+            return None
+        if not (
+            match
+            or isinstance(exc, ModelContextWindowExceededError)
+            or any(
+                t in message
+                for t in (
+                    "context length",
+                    "maximum context",
+                    "context window",
+                    "exceed context limit",
+                    "prompt is too long",
+                    "input is too long",
+                    "input token count exceeds",
+                )
+            )
+        ):
+            return None
+    if match:
+        n = (match[2] or match[3] or match[4] or match[5]).replace(",", "")
+        if n and len(n) <= 10:
+            kind = "total" if match[5] or (match[1] or "").startswith("context") else "input"
+            return Refusal(kind, int(n) or None)
+    return Refusal("total")
+
+
+class TooLarge(Unavailable):
+    def __init__(self, reason: Refusal):
+        self.reason = reason
+        super().__init__("Модель отклонила размер запроса.")
+
+
 def explain(exc: Exception) -> str:
     code = getattr(exc, "status_code", None)
     if code in (401, 403):
@@ -217,7 +296,16 @@ class Request:
             raise
         except Exception as exc:  # noqa: BLE001 — SDK может включить токен в сообщение
             message = explain(exc)
-            denied = getattr(exc, "status_code", None) in (400, 401, 403, 404, 422, 429)
+            limit = refused(exc)
+            denied = limit is not None or getattr(exc, "status_code", None) in (
+                400,
+                401,
+                403,
+                404,
+                413,
+                422,
+                429,
+            )
             await self.store.run(
                 lambda db: settle_cost(
                     db,
@@ -235,6 +323,8 @@ class Request:
                     provider,
                     message,
                 )
+            if limit:
+                raise TooLarge(limit) from None
             raise Unavailable(message) from None
         await self.store.run(lambda db: account(db, self.settings, number, self.name, response))
         return response

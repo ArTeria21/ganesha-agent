@@ -104,8 +104,11 @@ def access(db: sqlite3.Connection, job: int) -> sqlite3.Row:
 
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     focus = access(db, job) if job is not None else None
-    if address == "guide:development":
-        return {"address": address, "body": prompt("guide")}
+    if address in ("guide:development", "guide:map"):
+        return {
+            "address": address,
+            "body": prompt("guide" if address == "guide:development" else "map"),
+        }
     if not re.fullmatch(ADDRESS, address):
         raise ToolFailure("Ожидается адрес event:N, memo:N, media:N, source:N или artifacts:N.")
     kind, number = address.split(":")

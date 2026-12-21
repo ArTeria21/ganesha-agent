@@ -88,6 +88,10 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute("SELECT task,name,data FROM research LIMIT 0")
         db.execute("SELECT installation,erased,erased_source,exported FROM memory_state LIMIT 0")
         db.execute("SELECT id,name,body,previous,refs,verdict,display FROM current_memory LIMIT 0")
+        db.execute(
+            "SELECT id,job,model,preferred,mode,reason,metrics,forms,groups_json,tools,state,created,reply,input_tokens,output_tokens FROM context_views LIMIT 0"
+        )
+        db.execute("SELECT source,reply,digest FROM continuations LIMIT 0")
         with db:
             check_fts(db)
             if version < 8:
@@ -100,6 +104,24 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             from .forget import restore
 
             restore(db, path)
+            if 2 <= version < 9:
+                from .turns import group_digest
+
+                # До схемы 9 явная квитанция была только у последней
+                # нативной группы в запросе. Остальные остаются защищены.
+                for row in db.execute(
+                    """SELECT t.*,r.id AS reply FROM turns t JOIN turns r
+                       ON r.consumed=t.id AND r.model=t.model
+                       WHERE t.problem IS NULL AND r.problem IS NULL"""
+                ):
+                    results = db.execute(
+                        "SELECT * FROM calls WHERE turn=? ORDER BY ordinal", (row["id"],)
+                    ).fetchall()
+                    if results and all(r["result"] is not None for r in results):
+                        db.execute(
+                            "INSERT OR IGNORE INTO continuations VALUES (?,?,?)",
+                            (row["id"], row["reply"], group_digest(row, results)),
+                        )
         return db
     except BaseException:
         db.close()

@@ -107,12 +107,33 @@ def model_menu(db: sqlite3.Connection, settings: Settings, args: str) -> str:
         lines.extend(
             [
                 "/model list [фильтр] · /model refresh · /model usage",
+                "/model context [max|low|nano] · размер контекста",
                 "/model провайдер:модель — выбрать для разговора",
                 "/model фон провайдер:модель — для фона, off выключает",
                 "Для API этот выбор разрешает платные запросы и передачу контекста выбранному поставщику. Фон ограничен бюджетом.",
             ]
         )
         return "\n".join(lines)
+    if words[0] == "context":
+        if len(words) == 2 and words[1] in ("max", "low", "nano"):
+            db.execute(
+                """INSERT INTO preferences VALUES('context',?)
+                ON CONFLICT(profile) DO UPDATE SET model=excluded.model""",
+                (words[1],),
+            )
+        elif len(words) != 1:
+            return "Для выбора укажите /model context max, low или nano."
+        row = db.execute("SELECT model FROM preferences WHERE profile='context'").fetchone()
+        answer = f"Выбран режим {row[0] if row else 'max'}. Действует со следующего запроса."
+        last = db.execute("""SELECT job,model,mode,reason,state,input_tokens,output_tokens,
+                      json_extract(metrics,'$.estimate'),json_extract(metrics,'$.reserve'),json_array_length(forms)
+                      FROM context_views ORDER BY id DESC LIMIT 1""").fetchone()
+        if last:
+            job, model, mode, why, state, used, generated, estimate, reserve, changed = last
+            answer += f"\nЗадание {job} · {model} · {mode} ({why}) · {state}\nВход ≈ {estimate}, резерв {reserve}, замен {changed}."
+            if used:
+                answer += f" Получено от модели {used}/{generated} токенов."
+        return answer
     if words[0] == "list":
         return catalog_text(db, " ".join(words[1:]))
     if words == ["usage"]:
