@@ -188,5 +188,74 @@ CREATE TABLE research (
     PRIMARY KEY(task,name)
 );
 """,
+    """
+CREATE TABLE memory_state (
+    installation TEXT PRIMARY KEY,
+    erased INTEGER NOT NULL DEFAULT 0,
+    erased_source INTEGER NOT NULL DEFAULT 0,
+    exported INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO memory_state(installation) VALUES (lower(hex(randomblob(16))));
+CREATE TABLE memories (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    previous INTEGER REFERENCES memories,
+    author TEXT NOT NULL,
+    job INTEGER REFERENCES inbox,
+    written INTEGER NOT NULL DEFAULT (unixepoch()),
+    happened TEXT,
+    body TEXT NOT NULL,
+    cue TEXT NOT NULL,
+    refs TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    room TEXT
+);
+CREATE INDEX memory_versions ON memories(name,id);
+CREATE TABLE judgements (
+    id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL REFERENCES memories,
+    job INTEGER NOT NULL REFERENCES inbox,
+    written INTEGER NOT NULL DEFAULT (unixepoch()),
+    decision TEXT NOT NULL
+);
+CREATE INDEX latest_judgement ON judgements(revision,id);
+CREATE VIEW current_memory AS
+SELECT m.*,
+    (SELECT decision FROM judgements j WHERE j.revision=m.id
+        AND decision IN ('accept','withdraw') ORDER BY j.id DESC LIMIT 1) AS verdict,
+    (SELECT decision FROM judgements j WHERE j.revision=m.id
+        AND decision IN ('show','hide') ORDER BY j.id DESC LIMIT 1) AS display
+FROM memories m WHERE m.kind!='deleted'
+    AND m.id=(SELECT max(id) FROM memories WHERE name=m.name);
+
+CREATE VIRTUAL TABLE history_fts USING fts5(body, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE knowledge_fts USING fts5(body, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE artifacts_fts USING fts5(body, tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE unindexed (job INTEGER PRIMARY KEY REFERENCES inbox);
+INSERT INTO unindexed SELECT id FROM inbox WHERE actor!='control';
+CREATE TRIGGER index_input AFTER INSERT ON inbox WHEN new.actor!='control' BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.id);
+END;
+CREATE TRIGGER index_answer AFTER UPDATE OF answer,status ON inbox WHEN new.actor!='control' BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.id);
+END;
+CREATE TRIGGER index_upload AFTER INSERT ON media BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.job);
+END;
+CREATE TRIGGER index_delivery AFTER INSERT ON outbox WHEN new.kind='document' BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.job);
+END;
+CREATE TRIGGER index_note AFTER UPDATE ON media BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.job);
+END;
+CREATE TRIGGER index_source AFTER INSERT ON sources BEGIN
+    INSERT OR IGNORE INTO unindexed SELECT job FROM web WHERE id=new.request AND job IS NOT NULL;
+END;
+CREATE TRIGGER index_memory AFTER INSERT ON memories BEGIN
+    INSERT INTO knowledge_fts(rowid,body) VALUES(new.id,
+        replace(replace(new.name||char(10)||new.body||char(10)||new.cue,'ё','е'),'Ё','Е'));
+END;
+""",
 )
 VERSION = len(MIGRATIONS)

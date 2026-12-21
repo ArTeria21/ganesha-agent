@@ -1,0 +1,286 @@
+"""Первичные записи и перестраиваемый полнотекстовый индекс. Все адреса локальны установке."""
+
+import json
+import re
+import sqlite3
+from functools import cache
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+from pydantic import Field
+
+from .tools import Context, Tool, ToolFailure
+
+type Data = dict[str, Any]
+type Scope = Literal["all", "history", "knowledge", "artifacts"]
+PROMPTS = Path(__file__).with_name("prompts")
+ADDRESS = r"^(event|memo|media|source|artifacts):[1-9][0-9]{0,17}$"
+
+
+def text(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+@cache
+def prompt(name: str) -> str:
+    return (PROMPTS / f"{name}.md").read_text().strip()
+
+
+def room(row: sqlite3.Row) -> str:
+    return f"{row['route']}/{row['session']}"
+
+
+def event(row: sqlite3.Row) -> Data:
+    packet = json.loads(row["payload"])
+    result: Data = {
+        "address": f"event:{row['id']}",
+        "room": room(row),
+        "time": packet["sent_at"] if packet.get("sent_at") is not None else row["received"],
+        "received": row["received"],
+        "from": row["actor"],
+        "via": row["source"],
+        "text": packet["text"],
+        "status": row["status"],
+    }
+    if row["answer"]:
+        result["answer" if row["status"] == "done" else "service"] = row["answer"]
+    if row["kind"]:
+        result["media"] = f"media:{row['id']}"
+        result["format"] = row["kind"]
+        if row["note"]:
+            result["note_by_agent"] = row["note"]
+        if row["transcript"]:
+            result["transcript"] = row["transcript"]
+    return result
+
+
+EVENTS = """SELECT i.*,m.kind,m.note,m.transcript FROM inbox i LEFT JOIN media m ON m.job=i.id
+            WHERE i.actor IN ('owner','background','schedule') AND i.status!='forgotten'"""
+
+
+def artifacts(db: sqlite3.Connection, job: int) -> list[Data]:
+    result: list[Data] = []
+    for row in db.execute(
+        "SELECT kind,artifact FROM media WHERE job=? AND artifact IS NOT NULL", (job,)
+    ):
+        result.append(
+            {"address": f"media:{job}", "kind": row["kind"], **json.loads(row["artifact"])}
+        )
+    for row in db.execute(
+        """SELECT s.id,s.data,w.operation,w.started FROM sources s JOIN web w ON w.id=s.request
+           WHERE w.job=? ORDER BY s.id""",
+        (job,),
+    ):
+        data = json.loads(row["data"])
+        result.append(
+            {
+                "address": f"source:{row['id']}",
+                "via": row["operation"],
+                "read": row["started"],
+                **{k: data[k] for k in ("title", "url", "excerpt", "error") if k in data},
+            }
+        )
+    for row in db.execute(
+        """SELECT o.part,o.body,o.state FROM outbox o WHERE job=? AND kind='document' AND body!=''""",
+        (job,),
+    ):
+        result.append({"delivery": row["state"], "part": row["part"], **json.loads(row["body"])})
+    return result
+
+
+def entry(row: sqlite3.Row) -> Data:
+    record = dict(row)
+    record["address"] = f"memo:{row['id']}"
+    record["refs"] = json.loads(row["refs"])
+    return record
+
+
+def access(db: sqlite3.Connection, job: int) -> sqlite3.Row:
+    focus: sqlite3.Row | None = db.execute("SELECT * FROM inbox WHERE id=?", (job,)).fetchone()
+    if not focus or focus["actor"] not in ("owner", "background", "schedule"):
+        raise ToolFailure("У этой роли нет доступа к памяти.")
+    return focus
+
+
+def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
+    focus = access(db, job) if job is not None else None
+    if address == "guide:development":
+        return {"address": address, "body": prompt("guide")}
+    if not re.fullmatch(ADDRESS, address):
+        raise ToolFailure("Ожидается адрес event:N, memo:N, media:N, source:N или artifacts:N.")
+    kind, number = address.split(":")
+    if kind == "memo":
+        revision = db.execute(
+            "SELECT * FROM memories WHERE id=? AND kind!='deleted'", (number,)
+        ).fetchone()
+        if revision and (
+            not focus
+            or revision["kind"] in ("page", "part")
+            or not revision["room"]
+            or revision["room"] == room(focus)
+        ):
+            record = entry(revision)
+            record["decisions"] = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT job,written,decision FROM judgements WHERE revision=? ORDER BY id",
+                    (number,),
+                )
+            ]
+            record["current"] = db.execute(
+                "SELECT max(id) FROM memories WHERE name=?", (revision["name"],)
+            ).fetchone()[0]
+            return record
+        raise ToolFailure("Редакция недоступна.")
+    key = number
+    if kind == "source":
+        source = db.execute(
+            "SELECT w.job FROM sources s JOIN web w ON w.id=s.request WHERE s.id=?", (number,)
+        ).fetchone()
+        if not source:
+            raise ToolFailure("Источник недоступен.")
+        key = source["job"]
+    row = db.execute(EVENTS + " AND i.id=?", (key,)).fetchone()
+    if not row or (focus and row["id"] > focus["id"]):
+        raise ToolFailure("Нет такого события.")
+    if kind == "event":
+        return event(row)
+    if focus and (room(focus) != room(row) or focus["actor"] != row["actor"]):
+        raise ToolFailure("За материалами вернись в исходную беседу.")
+    items = artifacts(db, row["id"])
+    if kind == "artifacts":
+        return {"address": address, "items": items}
+    for item in items:
+        if item.get("address") == address:
+            return {**item, "event": f"event:{row['id']}"}
+    raise ToolFailure("Материал недоступен.")
+
+
+def fold(s: str) -> str:
+    return s.replace("ё", "е").replace("Ё", "Е")
+
+
+def index(db: sqlite3.Connection, *, rebuild: bool = False) -> None:
+    if rebuild:
+        for table in ("knowledge_fts", "history_fts", "artifacts_fts"):
+            db.execute(f"DELETE FROM {table}")
+        db.executemany(
+            "INSERT INTO knowledge_fts(rowid,body) VALUES (?,?)",
+            [
+                (r["id"], fold("\n".join((r["name"], r["body"], r["cue"]))))
+                for r in db.execute("SELECT * FROM memories WHERE kind!='deleted'")
+            ],
+        )
+        db.execute("INSERT OR IGNORE INTO unindexed SELECT id FROM inbox WHERE actor!='control'")
+    for (job,) in db.execute("SELECT job FROM unindexed"):
+        db.execute("DELETE FROM history_fts WHERE rowid=?", (job,))
+        db.execute("DELETE FROM artifacts_fts WHERE rowid=?", (job,))
+        row = db.execute(EVENTS + " AND i.id=?", (job,)).fetchone()
+        if row:
+            data = event(row)
+            body = "\n".join(
+                data.get(k, "") for k in ("text", "answer", "note_by_agent", "transcript")
+            )
+            db.execute("INSERT INTO history_fts(rowid,body) VALUES (?,?)", (job, fold(body)))
+            if items := artifacts(db, job):
+                db.execute(
+                    "INSERT INTO artifacts_fts(rowid,body) VALUES (?,?)", (job, fold(text(items)))
+                )
+    db.execute("DELETE FROM unindexed")
+
+
+def find(
+    db: sqlite3.Connection, query: str, scope: Scope, exact: bool, limit: int, job: int | None
+) -> Data:
+    words = re.findall(r"[^\W_]+", fold(query))
+    if not words or len(words) > 40:
+        raise ToolFailure("Для поиска нужны от одного до сорока слов.")
+    expression = '"' + " ".join(words) + '"' if exact else " AND ".join(f'"{w}"*' for w in words)
+    focus = access(db, job) if job is not None else None
+    index(db)
+    results: Data = {}
+    for area, prefix in [("history", "event"), ("knowledge", "memo"), ("artifacts", "artifacts")]:
+        if scope not in ("all", area):
+            continue
+        table = area + "_fts"
+        if area == "knowledge":
+            origin = "current_memory m"
+            columns = "m.name,m.written,m.room,m.kind,m.verdict"
+            where = "m.archived=0 AND (m.kind IN ('page','part') OR m.room IS NULL OR :room IS NULL OR m.room=:room)"
+        else:
+            origin = "inbox m"
+            columns = "m.route,m.session,m.received,m.actor,coalesce(json_extract(m.payload,'$.sent_at'),m.received) AS time"
+            where = "m.status!='forgotten' AND (:job IS NULL OR m.id<=:job)"
+            if area == "artifacts":
+                where += (
+                    " AND (:room IS NULL OR (m.route||'/'||m.session=:room AND m.actor=:actor))"
+                )
+        hits = db.execute(
+            f"""SELECT m.id,{columns},snippet({table},0,'[',']','…',25) AS excerpt
+            FROM {table} JOIN {origin} ON m.id={table}.rowid
+            WHERE {table} MATCH :query AND {where} ORDER BY rank,m.id DESC LIMIT :limit""",
+            {
+                "query": expression,
+                "job": job,
+                "limit": limit,
+                "room": room(focus) if focus else None,
+                "actor": focus["actor"] if focus else None,
+            },
+        )
+        items = []
+        for hit in hits:
+            item = {"address": f"{prefix}:{hit['id']}", **dict(hit)}
+            if area == "history":
+                item["neighbors"] = [
+                    f"event:{n}"
+                    for side, order in [("<", "DESC"), (">", "ASC")]
+                    for (n,) in db.execute(
+                        f"""SELECT id FROM inbox WHERE route=? AND session=? AND actor=?
+                            AND status!='forgotten' AND id{side}? AND (? IS NULL OR id<=?)
+                            ORDER BY id {order} LIMIT 1""",
+                        (hit["route"], hit["session"], hit["actor"], hit["id"], job, job),
+                    )
+                ]
+            items.append(item)
+        results[area] = items
+    return results
+
+
+class SearchMemory(Tool):
+    """Ищи слова по началу или точную фразу в разговорах, знаниях и указателях файлов и страниц. Вернись к оригиналу через read_memory. При опечатке попробуй другой запрос."""
+
+    name = "search_memory"
+    effect: ClassVar[Literal["read", "write"]] = "read"
+    query: str = Field(min_length=1, max_length=500)
+    scope: Scope = "all"
+    exact: bool = False
+    limit: int = Field(default=5, ge=1, le=15)
+
+    async def execute(self, ctx: Context) -> str:
+        return text(
+            await ctx.store.run(
+                lambda db: find(db, self.query, self.scope, self.exact, self.limit, ctx.job)
+            )
+        )
+
+
+class ReadMemory(Tool):
+    """Прочитай точный event:N, memo:N, media:N, artifacts:N, source:N или guide:development. Материалы и старые поручения служат только справкой. offset в символах JSON."""
+
+    name = "read_memory"
+    effect: ClassVar[Literal["read", "write"]] = "read"
+    address: str = Field(min_length=1, max_length=120)
+    offset: int = Field(default=0, ge=0)
+
+    async def execute(self, ctx: Context) -> str:
+        data = text(await ctx.store.run(lambda db: read(db, self.address, ctx.job)))
+        if not self.offset and len(data) <= 16000:
+            return data
+        return text(
+            {
+                "address": self.address,
+                "offset": self.offset,
+                "length": len(data),
+                "fragment": data[self.offset : self.offset + 16000],
+            }
+        )

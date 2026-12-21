@@ -184,7 +184,10 @@ def finish(
     for i, item in enumerate(items):
         k = fresh[i] if operation == "extract" else fresh[0]
         number = db.execute(
-            "INSERT INTO sources(request,cache_key,data) VALUES (?,?,?)",
+            # Копия может предшествовать удалённому источнику. Его адрес остаётся занят.
+            """INSERT INTO sources(id,request,cache_key,data)
+               SELECT max(erased_source,coalesce((SELECT max(id) FROM sources),0))+1,?,?,?
+               FROM memory_state""",
             (visit.id, k, compact(item)),
         ).lastrowid
         assert number
@@ -254,7 +257,8 @@ async def source(ctx: Context, number: int) -> tuple[Data, Path]:
     rows = await ctx.store.rows(
         """SELECT s.data,w.started,w.operation FROM sources s JOIN web w ON w.id=s.request
         JOIN inbox i ON i.id=w.job JOIN inbox current ON current.id=? WHERE s.id=?
-        AND i.route=current.route AND i.session=current.session AND i.actor=current.actor AND i.id<=current.id""",
+        AND i.route=current.route AND i.session=current.session AND i.actor=current.actor
+        AND i.status!='forgotten' AND i.id<=current.id""",
         ctx.job,
         number,
     )

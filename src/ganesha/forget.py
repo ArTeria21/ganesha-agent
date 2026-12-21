@@ -1,0 +1,325 @@
+"""Явное забывание в остановленной установке. Сначала сохраняем границу восстановления."""
+
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from hashlib import sha256
+from pathlib import Path
+
+from .files import atomic_write, read_regular
+from .json_data import json_object
+from .memory import BOOK
+from .memory_files import LIMIT, folder, location
+from .recall import Data, index, read, text
+from .tools import ToolFailure
+
+Object = tuple[int, str]
+
+
+def file_refs(db: sqlite3.Connection) -> set[Object]:
+    refs: set[Object] = set()
+    for job, doc in db.execute(
+        """SELECT job,artifact FROM media WHERE artifact IS NOT NULL
+           UNION ALL SELECT t.job,c.result FROM calls c JOIN turns t ON t.id=c.turn
+           WHERE c.name IN ('generate_image','attach_file') AND c.state='done'
+           UNION ALL SELECT job,body FROM outbox WHERE kind='document' AND body!=''"""
+    ):
+        if doc and doc.startswith("{"):
+            refs.add((job, "objects/" + json.loads(doc)["digest"]))
+    for job, day, payload in db.execute(
+        "SELECT w.job,w.started/86400,s.data FROM sources s JOIN web w ON w.id=s.request"
+    ):
+        data = json.loads(payload)
+        for k in ("image", "version"):
+            if k in data:
+                refs.add((job, f"sources/{day}/objects/{data[k]['digest']}"))
+    return refs
+
+
+def links(db: sqlite3.Connection) -> dict[str, set[str]]:
+    """Замыкание лишь по явным связям. Подбор слов из пересказов здесь недопустим."""
+    graph: dict[str, set[str]] = defaultdict(set)
+
+    def join(a: str, b: str) -> None:
+        graph[a].add(b)
+        graph[b].add(a)
+
+    for job, task, reply, media in db.execute(
+        """SELECT id,task,json_extract(payload,'$.reply_to'),json_extract(payload,'$.reply_media')
+           FROM inbox WHERE actor!='control' AND status!='forgotten'"""
+    ):
+        for parent in (reply, media):
+            if parent:
+                graph[f"event:{parent}"].add(f"event:{job}")
+        join(f"event:{task}", f"event:{job}")
+        join(f"media:{job}", f"event:{job}")
+        join(f"artifacts:{job}", f"event:{job}")
+    for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
+        join(f"source:{source}", f"event:{job}")
+    for rev, prior, job, refs in db.execute(
+        "SELECT id,previous,job,refs FROM memories WHERE kind!='deleted'"
+    ):
+        if prior:
+            graph[f"memo:{prior}"].add(f"memo:{rev}")
+        if job:
+            graph[f"event:{job}"].add(f"memo:{rev}")
+        for ref in json.loads(refs):
+            graph[ref].add(f"memo:{rev}")
+    # Результат чтения мог остаться в нативном продолжении или в следующем ответе.
+    for ref, job in db.execute(
+        """SELECT j.value,t.job FROM calls c JOIN turns t ON t.id=c.turn,
+        json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
+        WHERE c.state='done' AND j.key='address' AND j.type='text'
+        AND c.name IN ('read_memory','write_memory','search_memory','chronicle')"""
+    ):
+        graph[ref].add(f"event:{job}")
+    # Явные ссылки остаются и в аргументах отклонённого вызова.
+    for job, body in db.execute(
+        """SELECT t.job,t.response FROM turns t WHERE length(t.response)>0 AND EXISTS (
+             SELECT 1 FROM calls c WHERE c.turn=t.id AND c.name IN
+             ('open_source','open_media','read_memory','write_memory','chronicle'))"""
+    ):
+        for part in json.loads(body)[0]["parts"]:
+            name = part.get("tool_name")
+            if name not in (
+                "open_source",
+                "open_media",
+                "read_memory",
+                "write_memory",
+                "chronicle",
+            ):
+                continue
+            args = part.get("args")
+            if isinstance(args, str):
+                try:
+                    args = json_object(args)
+                except (ValueError, TypeError):
+                    continue
+            if not isinstance(args, dict):
+                continue
+            refs = args.get("refs")
+            if isinstance(refs, list):
+                for ref in refs:
+                    if isinstance(ref, str):
+                        graph[ref].add(f"event:{job}")
+            if isinstance(args.get("address"), str):
+                graph[args["address"]].add(f"event:{job}")
+            for key, prefix in (
+                ("source", "source"),
+                ("number", "media"),
+                ("revision", "memo"),
+                ("previous", "memo"),
+            ):
+                if isinstance(args.get(key), int):
+                    graph[f"{prefix}:{args[key]}"].add(f"event:{job}")
+    return graph
+
+
+def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
+    if not re.fullmatch(r"(event|memo|media|source):[1-9]\d{0,17}", address):
+        raise RuntimeError("Укажите event:N, memo:N, media:N или source:N")
+    try:
+        read(db, address, None)
+    except ToolFailure as e:
+        raise RuntimeError(str(e)) from None
+    graph = links(db)
+    stack = [address]
+    seen = set()
+    while stack:
+        key = stack.pop()
+        if key not in seen:
+            seen.add(key)
+            stack.extend(graph[key] - seen)
+    jobs = sorted(int(k[6:]) for k in seen if k.startswith("event:"))
+    revisions = sorted(int(k[5:]) for k in seen if k.startswith("memo:"))
+    if db.execute(
+        """SELECT 1 FROM inbox WHERE id IN (SELECT value FROM json_each(?))
+           AND status IN ('queued','running','uncertain')""",
+        (text(jobs),),
+    ).fetchone():
+        raise RuntimeError("Сначала завершите, остановите или сверьте затронутые задания")
+    files = sorted({obj for job, obj in file_refs(db) if job in jobs})
+    exports = {}
+    for (key,) in db.execute(
+        "SELECT DISTINCT name FROM memories WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name",
+        (text(revisions),),
+    ):
+        if not re.fullmatch(BOOK, key):
+            continue
+        file = location(path.parent.parent, key)
+        digest = None
+        try:
+            data = read_regular(file, LIMIT)
+        except FileNotFoundError:
+            pass
+        else:
+            if len(data) > LIMIT:
+                raise RuntimeError("Сохраните слишком длинную правку перед удалением")
+            digest = sha256(data).hexdigest()
+        exports[sha256(file.name.encode()).hexdigest()] = digest
+    inputs = [
+        list(row)
+        for row in db.execute(
+            """SELECT id,source,external_id,route,actor FROM inbox
+           WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+            (text(jobs),),
+        )
+    ]
+    installation, seq = db.execute("SELECT installation,erased FROM memory_state").fetchone()
+    return {
+        "installation": installation,
+        "sequence": seq + 1,
+        "jobs": inputs,
+        "revisions": revisions,
+        "source_end": max((int(k[7:]) for k in seen if k.startswith("source:")), default=0),
+        "objects": files,
+        "files": exports,
+    }
+
+
+def clean_files(db: sqlite3.Connection, path: Path, record: Data) -> None:
+    state = path.parent.resolve()
+    live = {p for _, p in file_refs(db)}
+    for obj in set(record["objects"]) - live:
+        if not re.fullmatch(r"(sources/[0-9]+/)?objects/[0-9a-f]{64}", obj):
+            raise RuntimeError("Неверная запись удаления")
+        target = state / obj
+        if target.parent.resolve() != target.parent:
+            raise RuntimeError("Подменён каталог объектов")
+        target.unlink(missing_ok=True)
+    if record["files"]:
+        for file in folder(state.parent).glob("*.md"):
+            if sha256(file.name.encode()).hexdigest() in record["files"]:
+                file.unlink(missing_ok=True)
+
+
+def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
+    # Не удаляем ID входа, квитанции, состояния вызовов и хэши эффектов.
+    for job, source, external, route, actor in record["jobs"]:
+        # Резервная копия может быть старше самого входа. Защита от повтора нужна и тогда.
+        prior = db.execute("SELECT source,external_id FROM inbox WHERE id=?", (job,)).fetchone()
+        if not prior:
+            db.execute(
+                """INSERT INTO inbox(id,source,external_id,route,actor,task,payload,status)
+                   VALUES (?,?,?,?,?,?,?,'forgotten')""",
+                (
+                    job,
+                    source,
+                    external,
+                    route,
+                    actor,
+                    job,
+                    text({"external_id": external, "route": route, "actor": actor, "text": ""}),
+                ),
+            )
+        elif tuple(prior) != (source, external):
+            raise RuntimeError("Журнал удалений расходится с копией входов")
+        db.execute(
+            """UPDATE inbox SET payload=json_set(payload,'$.text',''),
+                    answer=NULL,status='forgotten' WHERE id=?""",
+            (job,),
+        )
+        db.execute(
+            """UPDATE calls SET result='',target=NULL,requested=NULL
+                      WHERE turn IN (SELECT id FROM turns WHERE job=?)""",
+            (job,),
+        )
+        db.execute(
+            """UPDATE turns SET response=x'',problem='Удалено владельцем' WHERE job=?""", (job,)
+        )
+        db.execute(
+            """UPDATE outbox SET body='',file_id=NULL,markup=NULL,error=NULL,
+                    state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job=?""",
+            (job,),
+        )
+        db.execute("DELETE FROM media WHERE job=?", (job,))
+        db.execute("DELETE FROM research WHERE task=?", (job,))
+        db.execute(
+            "UPDATE sources SET data='{}' WHERE request IN (SELECT id FROM web WHERE job=?)", (job,)
+        )
+        db.execute("UPDATE web SET usage=NULL,refs=NULL,error=NULL WHERE job=?", (job,))
+    if record["jobs"]:
+        # Ранее показанные заголовки диалогов могли содержать фрагмент удалённого.
+        db.execute("""UPDATE outbox SET body='',markup=NULL, state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job IN
+                    (SELECT id FROM inbox WHERE actor='control' AND answer LIKE 'Выберите номер разговора%')""")
+        db.execute(
+            "UPDATE inbox SET answer=NULL WHERE actor='control' AND answer LIKE 'Выберите номер разговора%'"
+        )
+        db.execute("UPDATE routes SET menu=NULL,choices=NULL")
+    for rev in record["revisions"]:
+        db.execute("DELETE FROM judgements WHERE revision=?", (rev,))
+        db.execute(
+            """INSERT INTO memories(id,name,kind,author,body,cue,archived,refs)
+                VALUES (?1,'deleted/'||?1,'deleted','','','',1,'[]')
+                ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind='deleted',body='',cue='',
+                   archived=1,happened=NULL,refs='[]'""",
+            (rev,),
+        )
+    index(db, rebuild=True)
+    clean_files(db, path, record)
+    db.execute(
+        "UPDATE memory_state SET erased=?,erased_source=max(erased_source,?)",
+        (record["sequence"], record["source_end"]),
+    )
+
+
+def directory(path: Path) -> Path:
+    return path.with_suffix(".erasures")
+
+
+def restore(db: sqlite3.Connection, path: Path) -> None:
+    root = directory(path)
+    installation, applied = db.execute("SELECT installation,erased FROM memory_state").fetchone()
+    if not root.exists() and not applied:
+        return
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError("Отсутствует актуальный журнал удалений.")
+    entries = list(root.glob("*.json"))
+    if len(entries) < applied:
+        raise RuntimeError("Установите последний журнал удалений перед восстановлением")
+    for seq in range(max(1, applied), len(entries) + 1):
+        record = json.loads(read_regular(root.resolve() / f"{seq}.json", 10_000_000))
+        if record["installation"] != installation or record["sequence"] != seq:
+            raise RuntimeError("Журнал удалений относится к другой установке")
+        if seq > applied:
+            apply(db, path, record)
+
+
+def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str | None) -> str:
+    record = plan(db, path, address)
+    lines = [f"К удалению заданий — {len(record['jobs'])}, редакций — {len(record['revisions'])}."]
+    for job, *_ in record["jobs"]:
+        stamp, words = db.execute(
+            """SELECT datetime(coalesce(json_extract(i.payload,'$.sent_at'),i.received),'unixepoch'),
+                 coalesce(nullif(trim(json_extract(i.payload,'$.text')),''),m.transcript,m.note,m.name,m.kind,'')
+                 FROM inbox i LEFT JOIN media m ON m.job=i.id WHERE i.id=?""",
+            (job,),
+        ).fetchone()
+        lines.append(f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}")
+    for revision in record["revisions"]:
+        key, kind, stamp, body = db.execute(
+            "SELECT name,kind,datetime(written,'unixepoch'),body FROM memories WHERE id=?",
+            (revision,),
+        ).fetchone()
+        lines.append(
+            f"memo:{revision} · {key} · {kind} · {stamp} UTC · {body.partition(chr(10))[0][:60]!r}"
+        )
+    if record["files"]:
+        lines.append("Удаляются и рабочие Markdown-файлы этих заметок, включая правки без импорта.")
+    token = sha256(text([record, lines]).encode()).hexdigest()[:16]
+    if not confirmation:
+        lines.append(f"Сверьте список. Для удаления повторите с --confirm {token}")
+        return "\n".join(lines)
+    if token != confirmation:
+        raise RuntimeError("Состав удаления изменился. Получите новый список без --confirm.")
+    root = directory(path)
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or root.stat().st_mode & 0o077:
+        raise RuntimeError("Нужен приватный журнал удалений")
+    data = text(record).encode()
+    if len(data) > 10_000_000:
+        raise RuntimeError("Слишком большой объём удаления")
+    atomic_write(root / f"{record['sequence']}.json", data)
+    apply(db, path, record)
+    return f"Локальные записи очищены. Сохраните журнал удалений отдельно от резервной копии. Граница {record['sequence']}."

@@ -185,7 +185,7 @@ def history(
     messages: list[ModelMessage] = []
     consumed = None
     rows = db.execute(
-        """SELECT id,payload,status,answer FROM inbox WHERE id<=? AND (route,session,actor)=
+        """SELECT id,payload,status,answer FROM inbox WHERE status!='forgotten' AND id<=? AND (route,session,actor)=
            (SELECT route,session,actor FROM inbox WHERE id=?) ORDER BY id""",
         (job, job),
     )

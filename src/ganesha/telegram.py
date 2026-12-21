@@ -91,6 +91,7 @@ class Text:
     query: str | None = None
     upload: Upload | None = None
     owner_reply: int | None = None
+    sent_at: int | None = None
 
 
 def attachment(message: Message) -> Upload | None:
@@ -183,6 +184,7 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         body,
         previous,
         upload=upload,
+        sent_at=int(message.date.timestamp()),
         owner_reply=reply.message_id
         if reply and personal(reply) and reply.chat.id == message.chat.id
         else None,
@@ -267,6 +269,7 @@ def save_packet(
             actor="owner",
             text="/start" if re.match(r"^/start\s", event.text.strip()) else event.text,
             update_id=event.update,
+            sent_at=event.sent_at,
             reply_to=ref["job"] if ref else None,
             reply_part=ref["part"] if ref else None,
         )

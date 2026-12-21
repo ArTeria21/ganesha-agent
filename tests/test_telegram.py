@@ -253,7 +253,7 @@ async def test_topic_control_during_request(
     cancelled = asyncio.Event()
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if "долгая" in repr(messages):
+        if "долгая" in repr(messages[-1]):
             started.set()
             try:
                 await asyncio.Event().wait()

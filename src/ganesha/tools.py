@@ -85,6 +85,16 @@ class Tool(BaseModel, ABC):
     async def execute(self, ctx: Context) -> str: ...
 
 
+class TransactionTool(Tool):
+    """Изменить только локальную базу. Движок фиксирует изменение вместе с результатом."""
+
+    @abstractmethod
+    def apply(self, db: sqlite3.Connection, ctx: Context) -> str: ...
+
+    async def execute(self, ctx: Context) -> str:
+        return await ctx.store.run(lambda db: self.apply(db, ctx))
+
+
 def project_path(settings: Settings, name: str, *, source: FileSource | None = None) -> Path:
     raw = Path(name).expanduser()
     root = settings.project_root()

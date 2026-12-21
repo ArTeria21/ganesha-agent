@@ -16,6 +16,7 @@ class Input(BaseModel):
     actor: Literal["owner", "background", "schedule", "peer", "control"]
     text: str
     update_id: int | None = None
+    sent_at: int | None = None
     reply_to: int | None = None
     reply_part: int | None = None
     reply_media: int | None = None

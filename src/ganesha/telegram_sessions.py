@@ -46,9 +46,10 @@ def switch(db: sqlite3.Connection, route: str, session: int, job: int) -> None:
 
 def menu(db: sqlite3.Connection, source: str, route: str, job: int, zone: ZoneInfo) -> str:
     rows = db.execute(
-        """SELECT first.session, first.route, first.payload, last.received FROM
+        """SELECT first.session, first.route, first.payload,
+                  coalesce(json_extract(last.payload,'$.sent_at'),last.received) AS stamp FROM
            (SELECT min(id) AS start,max(id) AS end FROM inbox
-            WHERE source=? AND actor='owner' GROUP BY session ORDER BY end DESC LIMIT 10) s
+            WHERE source=? AND actor='owner' AND status!='forgotten' GROUP BY session ORDER BY end DESC LIMIT 10) s
            JOIN inbox first ON first.id=s.start JOIN inbox last ON last.id=s.end
            ORDER BY last.id DESC""",
         (source,),
@@ -60,7 +61,7 @@ def menu(db: sqlite3.Connection, source: str, route: str, job: int, zone: ZoneIn
     for number, row in enumerate(rows, 1):
         title = " ".join(Input.model_validate_json(row["payload"]).text.split())[:48]
         title = title or "Вложение"
-        stamp = datetime.fromtimestamp(row["received"], zone).strftime("%d.%m %H:%M")
+        stamp = datetime.fromtimestamp(row["stamp"], zone).strftime("%d.%m %H:%M")
         topic = row["route"].rsplit(":", 1)[1]
         where = f"тема {topic}" if topic != "0" else "личка"
         lines.append(f"{number}. {title} · {stamp} · {where}")

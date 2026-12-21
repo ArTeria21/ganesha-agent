@@ -747,7 +747,7 @@ async def test_failed_database_operation_not_connection_error(
     def fail(*args: object, **kwargs: object) -> None:
         raise sqlite3.OperationalError("disk is full")
 
-    monkeypatch.setattr("ganesha.engine.history", fail)
+    monkeypatch.setattr("ganesha.context.history", fail)
     with pytest.raises(sqlite3.OperationalError, match="disk is full"):
         await Engine(settings, store, Script().direct).run(await enqueue(store))
 

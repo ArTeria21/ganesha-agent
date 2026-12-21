@@ -19,6 +19,7 @@ from .direct import Router
 from .engine import Engine
 from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
+from .memory import MEMORY_TOOLS
 from .telegram import Address, download, identify, poll
 from .tools import LOCAL_TOOLS, Tool
 from .work import recover
@@ -84,6 +85,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
             async with Router(settings, store) as model:
                 tools: tuple[type[Tool], ...] = (
                     *LOCAL_TOOLS,
+                    *MEMORY_TOOLS,
                     AttachFile,
                     OpenMedia,
                     RememberVoice,

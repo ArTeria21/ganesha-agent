@@ -77,13 +77,52 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     if jobs:
         async with Router(settings, store) as model:
             from . import research
+            from .memory import MEMORY_TOOLS
             from .tools import LOCAL_TOOLS
 
-            engine = Engine(settings, store, model, (*LOCAL_TOOLS, *research.tools(settings)))
+            engine = Engine(
+                settings, store, model, (*LOCAL_TOOLS, *MEMORY_TOOLS, *research.tools(settings))
+            )
             for row in jobs:
                 await engine.run(row["id"])
     if not await show_local(store) or (text is None and not previous_ok):
         raise SystemExit(1)
+
+
+async def memory_command(args: argparse.Namespace, store: Database, settings: Settings) -> None:
+    from . import memory_files
+    from .forget import forget
+    from .recall import find, index, read, text
+    from .tools import ToolFailure
+
+    name = args.action
+    try:
+        if name == "list":
+            for row in await store.rows(
+                "SELECT id,name,archived,verdict FROM current_memory ORDER BY name"
+            ):
+                print(f"memo:{row[0]} · {row[1]} · {row[3] or ('архив' if row[2] else 'текущая')}")
+        elif name == "read":
+            print(text(await store.run(lambda db: read(db, args.address, None))))
+        elif name == "find":
+            print(
+                text(await store.run(lambda db: find(db, args.query, "all", args.exact, 10, None)))
+            )
+        elif name == "forget":
+            print(await store.run(lambda db: forget(db, store.path, args.address, args.confirm)))
+        elif name == "rebuild":
+            await store.run(lambda db: index(db, rebuild=True))
+            print("Индекс перестроен")
+        else:
+            if name == "import":
+                print(
+                    await store.run(
+                        lambda db: memory_files.import_file(db, settings.home, args.key)
+                    )
+                )
+            print(await store.run(lambda db: memory_files.export(db, settings.home, args.key)))
+    except ToolFailure as exc:
+        raise RuntimeError(str(exc)) from None
 
 
 async def run(args: argparse.Namespace, settings: Settings) -> None:
@@ -95,7 +134,13 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             from .sources import expire
 
             await asyncio.to_thread(expire, settings.home, settings.source_days)
-        if command in {"pair", "serve"}:
+        if create:
+            from .memory_files import start_files
+
+            await store.run(lambda db: start_files(db, settings.home))
+        if command == "memory":
+            await memory_command(args, store, settings)
+        elif command in {"pair", "serve"}:
             from .service import telegram
 
             await telegram(store, settings, pair=command == "pair")
@@ -132,11 +177,16 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             if not rows and not parts:
                 raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
+                if not row["response"]:
+                    print("Содержание действия удалено", row["resolution"] or "нужна сверка")
+                    continue
                 call = decode(row).tool_calls[row["ordinal"]]
                 print(call.tool_name, repr(arguments(call)), row["resolution"] or "нужна сверка")
             for part in parts:
                 label = "Текст"
-                if part["kind"] in ("document", "answer"):
+                if not part["body"]:
+                    label = "Содержимое удалено"
+                elif part["kind"] in ("document", "answer"):
                     from .artifacts import document_info
 
                     file = document_info(part["kind"], part["body"])
@@ -183,6 +233,18 @@ def main() -> None:
     for command in ("init", "status", "login", "continue", "pair", "serve"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
+    memory = commands.add_parser("memory").add_subparsers(dest="action", required=True)
+    for action in ("list", "rebuild"):
+        memory.add_parser(action)
+    for action in ("export", "import"):
+        memory.add_parser(action).add_argument("key")
+    memory.add_parser("read").add_argument("address")
+    find = memory.add_parser("find")
+    find.add_argument("query")
+    find.add_argument("--exact", action="store_true")
+    purge = memory.add_parser("forget")
+    purge.add_argument("address")
+    purge.add_argument("--confirm")
     commands.add_parser("model").add_argument("words", nargs="*")
     commands.add_parser("probe").add_argument("route")
     cost = commands.add_parser("resolve-cost")

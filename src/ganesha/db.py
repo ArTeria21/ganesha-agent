@@ -43,6 +43,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
     try:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         app = db.execute("PRAGMA application_id").fetchone()[0]
         empty = not version and not app and not db.execute("SELECT 1 FROM sqlite_schema").fetchone()
@@ -85,8 +86,20 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         )
         db.execute("SELECT id,request,cache_key,data FROM sources LIMIT 0")
         db.execute("SELECT task,name,data FROM research LIMIT 0")
+        db.execute("SELECT installation,erased,erased_source,exported FROM memory_state LIMIT 0")
+        db.execute("SELECT id,name,body,previous,refs,verdict,display FROM current_memory LIMIT 0")
         with db:
             check_fts(db)
+            if version < 8:
+                from .memory import seed
+
+                seed(db)
+                if sqlite3.sqlite_version_info >= (3, 42, 0):
+                    for table in ("knowledge_fts", "history_fts", "artifacts_fts"):
+                        db.execute(f"INSERT INTO {table}({table},rank) VALUES('secure-delete',1)")
+            from .forget import restore
+
+            restore(db, path)
         return db
     except BaseException:
         db.close()
