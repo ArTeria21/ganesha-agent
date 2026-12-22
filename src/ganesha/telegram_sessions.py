@@ -12,6 +12,16 @@ from .media import Upload, retry_input
 from .routing import model_menu
 from .work import finish
 
+COMMANDS = (
+    ("new", "Начать новый разговор в этой теме"),
+    ("resume", "Вернуться к недавнему разговору"),
+    ("model", "Посмотреть и выбрать модель"),
+    ("jobs", "Открыть задания и расписание"),
+    ("check", "Показать версию и проверить обновления"),
+    ("update", "Подготовить обновление и показать изменения"),
+    ("stop", "Остановить работу в этой теме"),
+)
+
 
 def stop(db: sqlite3.Connection, route: str, closed: list[int] | None = None) -> bool:
     # В closed попадут реплики, закрытые в очереди. До движка они уже не дойдут.
@@ -173,7 +183,7 @@ def receive(
     coding_reply = bool(
         item.reply_to
         and not upload
-        and text not in ("/new", "/resume")
+        and text not in ("/new", "/resume", "/check")
         and not text.startswith(("/stop", "/release", "/update"))
         and db.execute(
             """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
@@ -235,7 +245,7 @@ def receive(
             "После /stop и /new отчёт нужно показать заново · /release show ИДЕНТИФИКАТОР. "
             "Подготовить новое обновление · /update"
         )
-    elif settings and re.match(r"^/update(?:\s|$)", text):
+    elif settings and (text == "/check" or re.match(r"^/update(?:\s|$)", text)):
         from .telegram_update import request
 
         answer = request(db, source, job, item)
@@ -272,7 +282,7 @@ def receive(
     elif not text:
         answer = "Не удалось прочитать сообщение. Пришлите текст."
     else:
-        answer = "Доступны /new, /resume, /model, /jobs, /update и /stop."
+        answer = "Доступны " + ", ".join(f"/{name}" for name, _ in COMMANDS) + "."
     finish(db, job, "done", answer)
     if text == "/resume":
         db.execute(

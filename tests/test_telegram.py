@@ -10,8 +10,15 @@ from zoneinfo import ZoneInfo
 import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.methods import GetMe, GetUpdates, SendMessage, TelegramMethod
-from aiogram.types import BotFullInfo, Update
+from aiogram.methods import (
+    GetMe,
+    GetUpdates,
+    SendMessage,
+    SetChatMenuButton,
+    SetMyCommands,
+    TelegramMethod,
+)
+from aiogram.types import BotCommandScopeChat, BotFullInfo, MenuButtonCommands, Update
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -65,6 +72,7 @@ class Wire(AiohttpSession):
         self.errors: list[int] = []
         self.ident = 1000
         self.retry_after = 17
+        self.menu: list[SetMyCommands | SetChatMenuButton] = []
 
     async def make_request[T](
         self,
@@ -79,6 +87,9 @@ class Wire(AiohttpSession):
                 if f.is_required() and f.annotation is bool
             }
             return cast(T, BotFullInfo.model_validate({**flags, **BOT, "has_topics_enabled": True}))
+        if isinstance(method, SetMyCommands | SetChatMenuButton):
+            self.menu.append(method)
+            return cast(T, True)
         if isinstance(method, GetUpdates):
             assert method.allowed_updates == ["message", "callback_query"]
             self.offsets.put_nowait(method.offset)
@@ -149,6 +160,7 @@ async def test_bind_only_after_challenge(
     monkeypatch.setattr("ganesha.telegram.secrets.token_urlsafe", lambda n: CODE)
     with pytest.raises(RuntimeError, match="pair"):
         await identify(wire.bot, store, settings, False)
+    assert not wire.menu
     secret = f"/start {CODE}"
     other: dict[str, Any] = {"from": dict(USER, id=44), "chat": {"id": 44, "type": "private"}}
     wire.input.put_nowait(
@@ -163,12 +175,60 @@ async def test_bind_only_after_challenge(
     assert len(entries) == 2 and entries[0]["route"] == ADDRESS.route(11)
     assert [j["actor"] for j in entries] == ["owner", "control"]
     assert all(CODE not in j["payload"] for j in entries)
+    commands, button = wire.menu
+    assert isinstance(commands, SetMyCommands) and isinstance(commands.scope, BotCommandScopeChat)
+    assert commands.scope.chat_id == ADDRESS.owner
+    assert [c.command for c in commands.commands] == [
+        "new",
+        "resume",
+        "model",
+        "jobs",
+        "check",
+        "update",
+        "stop",
+    ]
+    assert all(c.description for c in commands.commands)
+    assert isinstance(button, SetChatMenuButton) and button.chat_id == ADDRESS.owner
+    assert isinstance(button.menu_button, MenuButtonCommands)
     assert await identify(wire.bot, store, settings, True) == (ADDRESS, "synthetic_bot")
+    wire.menu.clear()
     settings.telegram_owner_id = 44
     with pytest.raises(RuntimeError, match="владелец"):
         await identify(wire.bot, store, settings, False)
     with pytest.raises(RuntimeError, match="бота"):
         await identify(Bot("654:FAKE", session=wire), store, settings, False)
+    assert not wire.menu
+
+
+@pytest.mark.parametrize(
+    ("ident", "thread", "plain"), [(7, None, True), (7, 8, False), (91, 7, True)]
+)
+def test_topic_creation_reply(ident: int, thread: int | None, plain: bool) -> None:
+    anchor = message(ident, "", thread, forum_topic_created={"name": "Тема", "icon_color": 123})
+    incoming = update(12, "/check", 7, is_topic_message=True, reply_to_message=anchor)
+    event = extract(incoming, 321, "synthetic_bot")
+    assert event and (event.reply is None) == plain and (event.owner_reply is None) == plain
+
+
+async def test_menu_retries_on_start_after_timeout(
+    settings: Settings,
+    store: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    wire = Wire()
+    await bind(store)
+
+    async def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError("synthetic-secret")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wire.bot, "set_chat_menu_button", unavailable)
+        assert await identify(wire.bot, store, settings, False) == (ADDRESS, "synthetic_bot")
+        assert "меню" in caplog.text and "synthetic-secret" not in caplog.text
+    wire.menu.clear()
+    await identify(wire.bot, store, settings, False)
+    assert len(wire.menu) == 2
 
 
 @pytest.mark.parametrize(
