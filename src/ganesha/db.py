@@ -110,6 +110,10 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             version,pid,thread,turn,session_file,baseline,fingerprint,changes,events,answer,exit_code,stamp
             FROM coding LIMIT 0""")
         db.execute("SELECT job,run,kind,packet,reply,used FROM coding_notes LIMIT 0")
+        db.execute(
+            "SELECT job,root,peer,binding,remote,context,method,message_id,state,result FROM delegations LIMIT 0"
+        )
+        db.execute("SELECT job,remote,context,fingerprint,waiting FROM peer_inputs LIMIT 0")
         with db:
             check_fts(db)
             if version < 8:

@@ -63,6 +63,8 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
            UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
              ON p.version=v.id AND p.opened=1
            UNION SELECT source,job FROM mcp_bindings WHERE opened=1
+           UNION SELECT root,job FROM delegations
+           UNION SELECT job,root FROM delegations
            UNION SELECT previous,job FROM coding WHERE previous IS NOT NULL
            UNION SELECT run,job FROM coding_notes
            UNION SELECT run,reply FROM coding_notes WHERE reply IS NOT NULL
@@ -75,6 +77,7 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
            WHERE c.state='done' AND j.type='integer' AND (
                 (c.name IN ('skill_info','read_skill','install_skill') AND j.key='skill_source_job')
              OR (c.name IN ('mcp_info','connect_mcp','manage_mcp') AND j.key='mcp_source_job')
+             OR (c.name IN ('a2a_action','a2a_task') AND j.key='a2a_job')
              OR (c.name IN ('coding_status','coding_control') AND j.key='coding_job'))"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
@@ -156,10 +159,15 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
 def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
     if not re.fullmatch(r"(event|memo|media|source):[1-9]\d{0,17}", address):
         raise RuntimeError("Укажите event:N, memo:N, media:N или source:N")
-    try:
-        read(db, address, None)
-    except ToolFailure as e:
-        raise RuntimeError(str(e)) from None
+    # Входящая задача видна локальной команде удаления, но не находится в памяти владельца.
+    if not (
+        address.startswith("event:")
+        and db.execute("SELECT 1 FROM peer_inputs WHERE job=?", (address[6:],)).fetchone()
+    ):
+        try:
+            read(db, address, None)
+        except ToolFailure as e:
+            raise RuntimeError(str(e)) from None
     graph = links(db)
     stack = [address]
     seen = set()
@@ -299,6 +307,8 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
         )
         db.execute("DELETE FROM coding_notes WHERE job=?1 OR reply=?1", (job,))
         db.execute("DELETE FROM coding WHERE job=?", (job,))
+        db.execute("DELETE FROM delegations WHERE job=?", (job,))
+        db.execute("DELETE FROM peer_inputs WHERE job=?", (job,))
         db.execute("DELETE FROM mcp_bindings WHERE job=?1 OR source=?1", (job,))
         db.execute("DELETE FROM mcp_servers WHERE source=?", (job,))
         db.execute("DELETE FROM skill_bindings WHERE job=?", (job,))

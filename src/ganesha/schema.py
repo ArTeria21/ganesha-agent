@@ -395,5 +395,28 @@ CREATE TABLE coding_notes (
 );
 CREATE INDEX coding_replies ON coding_notes(run,used,reply);
 """,
+    """
+CREATE TABLE delegations (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    root INTEGER NOT NULL REFERENCES inbox,
+    peer TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    remote TEXT,
+    context TEXT,
+    method TEXT,
+    message_id TEXT,
+    state TEXT,
+    result TEXT
+);
+CREATE INDEX delegated ON delegations(root,job);
+CREATE TABLE peer_inputs (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    remote TEXT NOT NULL,
+    context TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    waiting INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX peer_tasks ON peer_inputs(remote,job);
+""",
 )
 VERSION = len(MIGRATIONS)

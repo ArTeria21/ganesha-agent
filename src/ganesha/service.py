@@ -9,7 +9,7 @@ from functools import partial
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
-from . import office, research
+from . import a2a, a2a_server, office, research
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .coding import CODING_TOOLS
@@ -76,7 +76,11 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     store.retry_transient = True
     await store.run(recover)
     started = set()
-    async with web_login(engine.settings, store), asyncio.TaskGroup() as tasks:
+    async with (
+        web_login(engine.settings, store),
+        a2a_server.listen(engine.settings, store, engine.model),
+        asyncio.TaskGroup() as tasks,
+    ):
         if isinstance(engine.model, Router):
             tasks.create_task(catalogs(store, engine.settings), name="catalogs")
         tasks.create_task(supervise(engine.settings, store), name="coding")
@@ -121,6 +125,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
                     *MCP_TOOLS,
+                    *a2a.tools(settings),
                     *(CODING_TOOLS if settings.coder != "off" else ()),
                     *office.owner_tools(),
                     AttachFile,
@@ -138,7 +143,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     await serve(engine, bot, address, username)
                 except* sqlite3.Error:
                     raise RuntimeError("Ошибка хранилища. Проверьте ganesha status.") from None
-                except* GoogleConfigError as errors:
+                except* (GoogleConfigError, a2a_server.ServerError) as errors:
                     raise RuntimeError(str(errors.exceptions[0])) from None
                 except* (AiogramError, RuntimeError, TimeoutError):
                     raise RuntimeError(

@@ -26,6 +26,8 @@ KEYS = {
 }
 OPTIONS = KEYS.keys() | {
     "mcp_tokens",
+    "a2a_peers",
+    "a2a_server",
     "coder",
     "pi_model",
     "coding_seconds",

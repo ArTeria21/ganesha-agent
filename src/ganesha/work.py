@@ -46,7 +46,8 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
     # Сам вызов может лишь читать данные. Ниже учитываем фактический старт записи.
     db.execute(
         """UPDATE calls SET state='cancelled',result='Вызов отменён' WHERE state='started'
-           AND name IN (SELECT value FROM json_each(?)) AND turn IN (SELECT id FROM turns WHERE job=?)""",
+           AND (name IN (SELECT value FROM json_each(?)) OR (name='a2a_action' AND action IS NULL))
+           AND turn IN (SELECT id FROM turns WHERE job=?)""",
         (json.dumps(CONFIRMED + PREPARED), job),
     )
     db.execute(
@@ -149,6 +150,12 @@ def recover(db: sqlite3.Connection) -> None:
     # переотправки. Новое обращение к справочнику не требует ручной сверки.
     db.execute("""UPDATE calls SET state='failed',result='Чтение MCP прервано. Вызов не повторялся.'
         WHERE state='started' AND effect='read' AND name GLOB 'mcp__*'""")
+    # До фиксации action участнику A2A не отправляли команду.
+    db.execute("""UPDATE calls SET state='failed',result='Проверка A2A прервана, команда не отправлена.'
+        WHERE name='a2a_action' AND action IS NULL AND state='started'""")
+    # Начатый ответ входящему участнику мог быть оплачен. Не заказываем его второй раз.
+    db.execute("""UPDATE inbox SET status='failed',answer='Подготовка ответа прервана.'
+                WHERE actor='peer' AND status='running'""")
     # Подготовка пакета не переключает версию. Не платим ещё раз за прерванную проверку.
     db.execute(
         """UPDATE calls SET state='rejected',result='Проверка прервана, версия не установлена. Нужен новый запрос.'

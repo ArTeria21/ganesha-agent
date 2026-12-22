@@ -35,7 +35,7 @@ from .turns import arguments, decode, problem
 from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
 
 # Их журнал уже различает поручения и поправки по входу владельца.
-JOURNALED = CONFIRMED + PREPARED + ("coding_control", "start_coding")
+JOURNALED = CONFIRMED + PREPARED + ("coding_control", "start_coding", "a2a_action")
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -160,6 +160,15 @@ def complete(
     result: str,
     source: FileSource | None = None,
 ) -> None:
+    if (
+        state == "failed"
+        and db.execute(
+            """SELECT 1 FROM calls WHERE turn=? AND ordinal=?
+              AND name='a2a_action' AND action IS NOT NULL""",
+            (turn, index),
+        ).fetchone()
+    ):
+        state, result = "unknown", UNCERTAIN
     if (
         state != "done"
         and db.execute(
@@ -389,6 +398,10 @@ class Engine:
                 tools.pop("apply_mail", None)
             if kind not in ("event", "create", "delete", "accept", "decline", "move", "edit"):
                 tools.pop("apply_event", None)
+        if "a2a_task" in tools:
+            from .a2a import options as a2a_options
+
+            instructions += "\n\n" + a2a_options(self.settings, ctx.message, tools)
         if "coding_status" in tools:
             from .coding import options
 

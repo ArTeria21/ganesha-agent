@@ -190,6 +190,10 @@ def receive(
             from .consent import capture
 
             capture(db, job, item)
+            if settings:
+                from . import a2a
+
+                a2a.capture(db, settings, job, item)
         return
     from .google_api import DISCONNECT
 

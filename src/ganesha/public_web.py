@@ -1,9 +1,10 @@
-"""Публичные GET без учётных данных. Каждый переход проходит проверку заново."""
+"""Проверка публичных адресов. Для интеграций с Bearer допускается только точный адрес."""
 
 import asyncio
 import ipaddress
 import re
 import socket
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urljoin
@@ -176,3 +177,50 @@ class TextPage(HTMLParser):
         if self.links:
             text += "\n\nСсылки на странице\n" + "\n".join(self.links)
         return text
+
+
+class LimitedStream(httpx2.AsyncByteStream):
+    def __init__(self, stream: httpx2.AsyncByteStream) -> None:
+        self.stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        size = 0
+        async for block in self.stream:
+            size += len(block)
+            if size > 1_000_000:
+                raise ValueError("Слишком большой ответ сервиса")
+            yield block
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+class Pinned(httpx2.AsyncHTTPTransport):
+    """SDK может следовать перенаправлениям даже при follow_redirects=False."""
+
+    def __init__(self, site: httpx2.URL, ip: str, bearer: str) -> None:
+        super().__init__(trust_env=False)
+        self.site = site
+        self.ip = ip
+        self.bearer = bearer
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url != self.site:
+            raise ValueError("Изменился адрес сервиса")
+        request.headers.pop("cookie", None)
+        request.headers["Host"] = self.site.netloc.decode("ascii")
+        request.headers["Accept-Encoding"] = "identity"
+        if self.bearer:
+            request.headers["Authorization"] = "Bearer " + self.bearer
+        request.extensions["sni_hostname"] = self.site.raw_host.decode("ascii")
+        request.url = self.site.copy_with(host=self.ip)
+        response = await super().handle_async_request(request)
+        if (
+            response.is_redirect
+            or response.headers.get("content-encoding", "identity") != "identity"
+        ):
+            await response.aclose()
+            raise ValueError("Перенаправление или сжатый ответ сервиса")
+        assert isinstance(response.stream, httpx2.AsyncByteStream)
+        response.stream = LimitedStream(response.stream)
+        return response

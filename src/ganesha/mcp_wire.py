@@ -51,53 +51,6 @@ def endpoint(value: str) -> httpx2.URL:
     return site
 
 
-class LimitedStream(httpx2.AsyncByteStream):
-    def __init__(self, stream: httpx2.AsyncByteStream) -> None:
-        self.stream = stream
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        size = 0
-        async for block in self.stream:
-            size += len(block)
-            if size > LIMIT:
-                raise ValueError("Слишком большой ответ MCP")
-            yield block
-
-    async def aclose(self) -> None:
-        await self.stream.aclose()
-
-
-class Pinned(httpx2.AsyncHTTPTransport):
-    """SDK может следовать перенаправлениям даже при follow_redirects=False."""
-
-    def __init__(self, site: httpx2.URL, ip: str, bearer: str) -> None:
-        super().__init__(trust_env=False)
-        self.site = site
-        self.ip = ip
-        self.bearer = bearer
-
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        if request.url != self.site:
-            raise ValueError("Изменился адрес MCP")
-        request.headers.pop("cookie", None)
-        request.headers["Host"] = self.site.netloc.decode("ascii")
-        request.headers["Accept-Encoding"] = "identity"
-        if self.bearer:
-            request.headers["Authorization"] = "Bearer " + self.bearer
-        request.extensions["sni_hostname"] = self.site.raw_host.decode("ascii")
-        request.url = self.site.copy_with(host=self.ip)
-        response = await super().handle_async_request(request)
-        if (
-            response.is_redirect
-            or response.headers.get("content-encoding", "identity") != "identity"
-        ):
-            await response.aclose()
-            raise ValueError("Перенаправление или сжатый ответ MCP")
-        assert isinstance(response.stream, httpx2.AsyncByteStream)
-        response.stream = LimitedStream(response.stream)
-        return response
-
-
 def prepare() -> None:
     # Первый импорт SDK и валидатора тяжёлый. Не задерживаем другие беседы.
     import jsonschema  # noqa: F401
@@ -148,7 +101,7 @@ async def session(settings: Settings, server: Connection) -> AsyncIterator[tuple
             token = profile.get_secret_value() if profile else ""
             http = await stack.enter_async_context(
                 httpx2.AsyncClient(
-                    transport=Pinned(site, await public_web.destination(site), token),
+                    transport=public_web.Pinned(site, await public_web.destination(site), token),
                     trust_env=False,
                     follow_redirects=False,
                     timeout=12,

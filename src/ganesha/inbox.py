@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
+from .config import Settings
 from .db import Database
 from .work import interrupt
 
@@ -26,7 +27,7 @@ class Input(BaseModel):
     @field_validator("text")
     @classmethod
     def hide_login(cls, value: str) -> str:
-        if re.search(r"(?i)\bmcp\b", value):
+        if re.search(r"(?i)\b(?:mcp|a2a)\b", value):
             from .mcp_tools import redact
 
             value = redact(value)
@@ -67,7 +68,12 @@ def insert(db: sqlite3.Connection, source: str, item: Input) -> tuple[int, bool]
 
 
 async def accept(
-    store: Database, source: str, items: list[Input], *, offset: int | None = None
+    store: Database,
+    source: str,
+    items: list[Input],
+    *,
+    offset: int | None = None,
+    settings: Settings | None = None,
 ) -> list[int]:
     """Сохранить проверенный адаптером пакет. После отмены перечитать position.
 
@@ -85,6 +91,10 @@ async def accept(
                 from .consent import capture
 
                 capture(db, job, item)
+            if fresh and settings and item.actor == "owner":
+                from . import a2a
+
+                a2a.capture(db, settings, job, item)
             ids.append(job)
         if offset is not None:
             db.execute(

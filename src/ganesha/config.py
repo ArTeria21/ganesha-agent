@@ -2,10 +2,18 @@ import os
 import re
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +35,59 @@ class ModelLimits(BaseModel):
     input: int | None = Field(default=None, gt=0)
     output: int | None = Field(default=None, gt=0)
     working: int = Field(default=0, ge=0)
+
+
+type AgentName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,47}$")]
+
+
+def bearer(value: SecretStr) -> SecretStr:
+    token = value.get_secret_value()
+    if not 10 <= len(token) <= 8192 or not re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", token):
+        raise ValueError("Нужен отдельный ключ Bearer без префикса")
+    return value
+
+
+type AgentToken = Annotated[SecretStr, AfterValidator(bearer)]
+
+
+class Endpoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, frozen=True)
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def exact_url(cls, value: str) -> str:
+        from .public_web import public_url
+
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9]\d{0,4})/[a-zA-Z0-9_/-]+", value)
+        if match and 1024 <= int(match[1]) <= 65535:
+            return value
+        url = public_url(value)
+        if url.scheme != "https" or "?" in value or "#" in value or str(url) != value:
+            raise ValueError("Нужен точный HTTPS-адрес участника A2A")
+        return value
+
+
+class Peer(Endpoint):
+    token: AgentToken
+
+
+class AgentServer(Endpoint):
+    port: int = Field(default=8766, ge=1024, le=65535)
+    clients: dict[AgentName, AgentToken] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_local(self) -> "AgentServer":
+        if self.url.startswith("http:") and self.url != f"http://127.0.0.1:{self.port}/rpc":
+            raise ValueError("Укажите для локального A2A адрес /rpc с тем же портом")
+        return self
+
+    @field_validator("clients")
+    @classmethod
+    def distinct(cls, values: dict[str, SecretStr]) -> dict[str, SecretStr]:
+        if len(set(values.values())) != len(values):
+            raise ValueError("Нужны разные ключи участников A2A")
+        return values
 
 
 class Settings(BaseSettings):
@@ -67,6 +128,8 @@ class Settings(BaseSettings):
     chromium: Path | None = None
     sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     mcp_tokens: dict[str, SecretStr] = Field(default_factory=dict)
+    a2a_peers: dict[AgentName, Peer] = Field(default_factory=dict)
+    a2a_server: AgentServer | None = None
     codex_cli: str = "codex"
     coder: Literal["codex", "pi", "off"] = "codex"
     pi_cli: str = "pi"

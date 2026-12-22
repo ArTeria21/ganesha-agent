@@ -37,6 +37,13 @@ def status(db: sqlite3.Connection) -> str:
             "SELECT job,runner,state FROM coding WHERE state IN ('queued','preparing','starting','running','check')"
         )
     ]
+    incoming = [
+        f"event:{r[0]}"
+        for r in db.execute(
+            """SELECT task FROM inbox WHERE actor='peer' AND status!='forgotten'
+                 GROUP BY task ORDER BY max(id) DESC LIMIT 10"""
+        )
+    ]
     delivery = [
         f"{r['job']}/{r['part'] + 1} {r['state']}"
         for r in db.execute(
@@ -50,6 +57,7 @@ def status(db: sqlite3.Connection) -> str:
     return (
         f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
+        + ("\nПоследние входящие A2A · " + ", ".join(incoming) if incoming else "")
         + ("\nПоручения CLI (ganesha inspect) · " + ", ".join(coding) if coding else "")
         + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
         + ("\nДоставка (задание/часть): " + ", ".join(delivery) if delivery else "")
@@ -82,14 +90,14 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     await store.run(recover)
     if text is not None:
         item = Input(external_id=uuid4().hex, route="local", actor="owner", text=text)
-        await accept(store, "terminal", [item])
+        await accept(store, "terminal", [item], settings=settings)
     previous_ok = await show_local(store)
     jobs = await store.rows(
         "SELECT id FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
     )
     if jobs:
         async with Router(settings, store) as model:
-            from . import office, research
+            from . import a2a, office, research
             from .mcp_tools import MCP_TOOLS
             from .memory import MEMORY_TOOLS
             from .skills import SKILL_TOOLS
@@ -104,6 +112,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
                     *MCP_TOOLS,
+                    *a2a.tools(settings),
                     *office.owner_tools(),
                     *research.tools(settings),
                 ),
@@ -206,6 +215,15 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             )
             from .coding import summary
 
+            remote = await store.rows(
+                """SELECT d.job,root,peer,method,message_id AS messageId,remote AS taskId,
+                     context AS contextId,d.state,json_extract(i.payload,'$.text') AS request
+                     FROM delegations d JOIN inbox i ON i.id=d.job
+                     WHERE d.job=?1 OR root=?1 ORDER BY d.job""",
+                args.job,
+            )
+            for record in remote:
+                print("A2A", json.dumps(dict(record), ensure_ascii=False))
             runs = await store.rows("SELECT * FROM coding WHERE job=?", args.job)
             for run in runs:
                 print(
@@ -249,14 +267,15 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 )
                 if changes:
                     print("Короткие формы", ", ".join(f"{step} {key}" for step, key in changes))
-            if not rows and not parts and not views and not changes and not runs:
+            if not rows and not parts and not views and not changes and not runs and not remote:
                 raise RuntimeError("У задания нет действий с неизвестным результатом или доставки")
             for row in rows:
                 if not row["response"]:
                     print("Содержание действия удалено", row["resolution"] or "нужна сверка")
                     continue
                 call = decode(row).tool_calls[row["ordinal"]]
-                print(call.tool_name, repr(arguments(call)), row["resolution"] or "нужна сверка")
+                params = "" if call.tool_name == "a2a_action" else repr(arguments(call)) + " "
+                print(call.tool_name, params + (row["resolution"] or "нужна сверка"))
             for part in parts:
                 label = "Текст"
                 if not part["body"]:

@@ -31,6 +31,8 @@ from .terminal import Terminal, printable
 
 LABELS = KEYS | {
     "mcp_tokens": "Ключи MCP",
+    "a2a_peers": "Участники A2A",
+    "a2a_server": "Сервер A2A",
     "coder": "Исполнитель CLI",
     "pi_model": "Своя модель Pi",
     "coding_seconds": "Лимит CLI, секунд",
@@ -320,6 +322,8 @@ class Wizard:
                 + [
                     "Google Web · вход из Telegram",
                     f"MCP · ключи для {len(self.settings.mcp_tokens)} адресов",
+                    f"A2A · участники · {len(self.settings.a2a_peers)}",
+                    "A2A · сервер · " + ("настроен" if self.settings.a2a_server else "выключен"),
                 ],
                 "Ключи необязательны. Наличие ключа не подтверждает доступ.",
                 "Используйте отдельного бота. Для Codex по подписке ключ не нужен.",
@@ -332,9 +336,30 @@ class Wizard:
                 self.web_settings()
             elif choice == len(names) + 1:
                 self.mcp_key()
+            elif choice in (len(names) + 2, len(names) + 3):
+                self.agent_profile("a2a_peers" if choice == len(names) + 2 else "a2a_server")
             else:
                 name = names[choice]
                 self.edit(name, "Введите " + variable(name) + ".")
+
+    def agent_profile(self, name: str) -> None:
+        value = self.screen.field(
+            LABELS[name],
+            "Вставьте JSON целиком по образцу " + variable(name) + " в .env.example.",
+            "Минус отключит. Enter оставит прежнюю настройку.",
+            "Сервер использует модель и бюджет фона."
+            if name == "a2a_server"
+            else "Только доверенные текстовые помощники.",
+            secret=True,
+        )
+        if value:
+            self.change(
+                **{
+                    name: json_object(value)
+                    if value != "-"
+                    else ({} if name == "a2a_peers" else None)
+                }
+            )
 
     def mcp_key(self) -> None:
         from .mcp_wire import endpoint
@@ -414,6 +439,12 @@ class Wizard:
                     LABELS[key]
                     + (" · сохранить ключ" if self.changes[key] else " · отключить ключ")
                 )
+        if s.a2a_server:
+            lines.append(
+                f"A2A · сервер на 127.0.0.1, порт {s.a2a_server.port}. Использует модель фона."
+                if background
+                else "A2A · для ответов сервера выберите модель фона."
+            )
         if s.voice_mode == "native" and chat not in {
             m.strip() for m in s.native_audio_models.split(",")
         }:
