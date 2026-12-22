@@ -9,7 +9,7 @@ from functools import partial
 from aiogram import Bot
 from aiogram.exceptions import AiogramError
 
-from . import a2a, a2a_server, office, research
+from . import a2a, a2a_server, office, research, schedule, scheduler
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .coding import CODING_TOOLS
@@ -83,6 +83,7 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     ):
         if isinstance(engine.model, Router):
             tasks.create_task(catalogs(store, engine.settings), name="catalogs")
+        tasks.create_task(scheduler.serve(engine.settings, store), name="scheduler")
         tasks.create_task(supervise(engine.settings, store), name="coding")
         tasks.create_task(controls(store, engine.settings, address), name="controls")
         tasks.create_task(poll(bot, username, store, engine.settings), name="getUpdates")
@@ -125,6 +126,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
                     *MCP_TOOLS,
+                    *schedule.TOOLS,
                     *a2a.tools(settings),
                     *(CODING_TOOLS if settings.coder != "off" else ()),
                     *office.owner_tools(),

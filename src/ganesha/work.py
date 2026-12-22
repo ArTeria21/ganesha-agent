@@ -77,6 +77,16 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
         from .consent import with_receipts
 
         answer = with_receipts(db, job, answer, state)
+    if answer and state == "failed":
+        from .schedule import describe
+
+        for (result,) in db.execute(
+            """SELECT result FROM calls c JOIN turns t ON t.id=c.turn
+               WHERE t.job=? AND c.name='schedule_job' AND c.state='done' AND NOT c.reused
+               ORDER BY c.turn,c.ordinal""",
+            (job,),
+        ):
+            answer += "\nУже применено · " + describe(json.loads(result))
     row = db.execute(
         """UPDATE inbox SET status=?,answer=? WHERE id=? RETURNING route,actor""",
         (state, answer, job),
@@ -143,6 +153,9 @@ def claim(db: sqlite3.Connection, job: int) -> str | None:
 
 def recover(db: sqlite3.Connection) -> None:
     """Вызывать при старте под блокировкой, до запуска обработчиков."""
+    from .scheduler import recover as recover_timers
+
+    recover_timers(db)
     db.execute("UPDATE context_views SET state='unknown' WHERE state='sending'")
     db.execute("UPDATE costs SET state='unknown',error='Запрос прерван' WHERE state='reserved'")
     db.execute("UPDATE web SET state='unknown',error='Запрос прерван' WHERE state='started'")

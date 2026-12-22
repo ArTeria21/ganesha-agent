@@ -52,11 +52,24 @@ def status(db: sqlite3.Connection) -> str:
                                          ORDER BY job DESC,part LIMIT 10)"""
         )
     ]
+    from .timetable import local
+
+    scheduled = db.execute("SELECT count(*) FROM runs WHERE ended IS NULL").fetchone()[0]
+    upcoming = db.execute(
+        """SELECT id,next_at,zone FROM plans p WHERE state='on' AND next_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM runs WHERE plan=p.id AND ended IS NULL)
+           ORDER BY next_at,p.id LIMIT 1"""
+    ).fetchone()
+    queue = f"Расписания · в работе {scheduled}"
+    if upcoming:
+        number, due, zone = upcoming
+        queue += f" · ближайшее №{number} · {local(due, zone)} {zone}"
     seen = db.execute("""SELECT received,position FROM telegram JOIN offsets
                         ON source='telegram:'||bot""").fetchone()
     return (
         f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
+        f"\n{queue}"
         + ("\nПоследние входящие A2A · " + ", ".join(incoming) if incoming else "")
         + ("\nПоручения CLI (ganesha inspect) · " + ", ".join(coding) if coding else "")
         + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
@@ -97,7 +110,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     )
     if jobs:
         async with Router(settings, store) as model:
-            from . import a2a, office, research
+            from . import a2a, office, research, schedule
             from .mcp_tools import MCP_TOOLS
             from .memory import MEMORY_TOOLS
             from .skills import SKILL_TOOLS
@@ -112,6 +125,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
                     *MEMORY_TOOLS,
                     *SKILL_TOOLS,
                     *MCP_TOOLS,
+                    *schedule.TOOLS,
                     *a2a.tools(settings),
                     *office.owner_tools(),
                     *research.tools(settings),
@@ -288,6 +302,27 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 print(
                     f"{part['part'] + 1}. {label} · {part['state']} · {part['message_id'] or part['error'] or '—'}"
                 )
+        elif command == "jobs":
+            from .inbox import insert
+            from .schedule import menu
+
+            def manage(db: sqlite3.Connection) -> str:
+                words = " ".join(args.words)
+                job, _ = insert(
+                    db,
+                    "terminal",
+                    Input(
+                        actor="control",
+                        route="jobs",
+                        text="/jobs " + words,
+                        external_id=uuid4().hex,
+                    ),
+                )
+                result = menu(db, settings, "local", job, words)
+                db.execute("UPDATE inbox SET status='done' WHERE id=?", (job,))
+                return result
+
+            print(await store.run(manage))
         elif command == "model":
             from .catalog import refresh_all
             from .routing import model_menu
@@ -347,6 +382,7 @@ def main() -> None:
     purge.add_argument("address")
     purge.add_argument("--confirm")
     commands.add_parser("model").add_argument("words", nargs="*")
+    commands.add_parser("jobs").add_argument("words", nargs="*")
     commands.add_parser("probe").add_argument("route")
     cost = commands.add_parser("resolve-cost")
     cost.add_argument("number", type=int)

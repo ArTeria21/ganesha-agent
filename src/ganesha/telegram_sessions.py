@@ -167,7 +167,7 @@ def receive(
     if not fresh:
         return
     db.execute(
-        "INSERT INTO routes(route,session,generation) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        "INSERT INTO routes(route,session,generation) VALUES (?,?,?) ON CONFLICT DO UPDATE SET session=excluded.session,generation=excluded.generation WHERE routes.session=0",
         (route, job, job),
     )
     db.execute(
@@ -205,6 +205,14 @@ def receive(
         answer = "Новый разговор."
     elif match := re.fullmatch(r"/stop(?: (all|[1-9]\d{0,17}))?", text):
         answer = stop_request(db, route, job, match[1])
+    elif settings and re.match(r"^/jobs(?:\s|$)", text):
+        from .schedule import menu as schedules
+
+        answer = (
+            schedules(db, settings, route, job, text[5:])
+            if item.unquoted
+            else "Отправьте команду без цитаты."
+        )
     elif settings and re.match(r"^/model(?:\s|$)", text):
         answer = model_menu(db, settings, text[6:].strip())
     elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):
@@ -223,7 +231,7 @@ def receive(
     elif not text:
         answer = "Не удалось прочитать сообщение. Пришлите текст."
     else:
-        answer = "Доступны /new, /resume, /model и /stop."
+        answer = "Доступны /new, /resume, /model, /jobs и /stop."
     finish(db, job, "done", answer)
     if text == "/resume":
         db.execute(

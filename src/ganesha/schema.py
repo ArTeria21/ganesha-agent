@@ -418,5 +418,41 @@ CREATE TABLE peer_inputs (
 );
 CREATE INDEX peer_tasks ON peer_inputs(remote,job);
 """,
+    """
+CREATE TABLE plans (
+    id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    route TEXT NOT NULL,
+    next_at INTEGER,
+    state TEXT NOT NULL DEFAULT 'on',
+    template TEXT UNIQUE
+);
+CREATE TABLE plan_inputs (
+    plan INTEGER NOT NULL REFERENCES plans,
+    job INTEGER NOT NULL REFERENCES inbox,
+    PRIMARY KEY(plan,job)
+);
+CREATE TABLE runs (
+    job INTEGER PRIMARY KEY REFERENCES inbox,
+    plan INTEGER NOT NULL REFERENCES plans,
+    revision INTEGER NOT NULL,
+    due INTEGER NOT NULL,
+    manual INTEGER REFERENCES inbox,
+    started INTEGER,
+    ended INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    alert_profile TEXT UNIQUE
+);
+CREATE UNIQUE INDEX one_run ON runs(plan) WHERE ended IS NULL;
+CREATE UNIQUE INDEX one_slot ON runs(plan,revision,due) WHERE manual IS NULL;
+CREATE INDEX run_history ON runs(plan,job);
+""",
 )
 VERSION = len(MIGRATIONS)

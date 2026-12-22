@@ -398,6 +398,10 @@ class Engine:
                 tools.pop("apply_mail", None)
             if kind not in ("event", "create", "delete", "accept", "decline", "move", "edit"):
                 tools.pop("apply_event", None)
+        if "schedule_job" in tools:
+            from .schedule import GUIDE as schedule_guide
+
+            instructions += "\n\n" + schedule_guide
         if "a2a_task" in tools:
             from .a2a import options as a2a_options
 

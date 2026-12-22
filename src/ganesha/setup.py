@@ -7,6 +7,7 @@ import shlex
 import shutil
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from importlib.metadata import version
 from pathlib import Path
@@ -476,6 +477,68 @@ class Wizard:
             lines.append("Будут созданы приватные папки, база и стартовые заметки.")
         return lines
 
+    def daily_access(self) -> None:
+        from .google_api import profile_id
+        from .google_auth import accounts
+        from .schedule import ScheduleJob, describe
+        from .tools import ToolFailure
+
+        settings = self.settings
+        found = list(accounts(settings.home).items())
+        if not self.choices.owner or not found:
+            self.screen.pause("Сначала подключите Telegram и Google.")
+            return
+        which = self.screen.menu(
+            "Ежедневная проверка доступа",
+            [account.email for _, account in found],
+            "Только обновление доступа. Без модели, чтения писем и событий.",
+        )
+        if which is None:
+            return
+        key = profile_id(found[which][0])
+        value = self.screen.field(
+            "Время по зоне " + settings.timezone, "Укажите часы и минуты, например 09:30."
+        )
+        if not value:
+            return
+        import re
+
+        if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", value):
+            self.screen.pause("Укажите местное время в формате ЧЧ:ММ.")
+            return
+        h, m = map(int, value.split(":"))
+        if not self.screen.confirm(
+            "Создать задание",
+            f"{found[which][1].email} · {value} · {settings.timezone}",
+            "Об ошибке сообщу в личку Telegram. Расписание меняется через /jobs.",
+            action="Создать",
+        ):
+            return
+
+        async def create() -> str:
+            change = ScheduleJob(
+                action="create", kind="google_access", body=key, rule=f"{m} {h} * * *"
+            )
+            async with Database(settings.database) as store:
+
+                def apply(db: sqlite3.Connection) -> str:
+                    from .installation import current
+
+                    if current(db) != self.choices:
+                        raise Unavailable("Установка изменилась. Выберите задание заново.")
+                    return describe(
+                        change.change(
+                            db, settings, "local", None, int(time.time()), template="google:" + key
+                        )
+                    )
+
+                return await store.run(apply)
+
+        try:
+            self.screen.pause(asyncio.run(create()))
+        except ToolFailure as exc:
+            self.screen.pause(str(exc))
+
     def integrations(self) -> None:
         if self.changes or self.routes or not self.settings.database.exists():
             self.screen.pause("Сначала примените локальные настройки.")
@@ -490,11 +553,15 @@ class Wizard:
                 "Войти в Google · выбрать права",
                 "Проба беседы · " + payment(route),
                 "Войти в Codex CLI · исполнитель",
+                "Расписание · проверять доступ Google раз в сутки",
             ],
             *connected(current, self.choices),
             "Для входа нужен приватный терминал.",
         )
         if n is None:
+            return
+        if n == 5:
+            self.daily_access()
             return
         source = None
         extra: set[str] = set()

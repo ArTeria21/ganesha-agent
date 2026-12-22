@@ -364,3 +364,66 @@ async def test_lost_personal_event(
             )
         )[0][0]
     )
+
+
+@pytest.mark.parametrize("interrupt", ["menu", "timer", "other", "reply"])
+async def test_reminder_between_calendar_proposal_and_decision(
+    settings: Settings, store: Database, agenda: Agenda, interrupt: str
+) -> None:
+    from test_telegram import running
+
+    from ganesha import schedule, scheduler
+
+    script = CalendarScript(request("delete"))
+    app = engine(settings, store, script)
+    wire = Wire()
+    await show(app, wire)
+    sent = wire.sent.get_nowait()
+    origin = message(wire.ident, sent.text, TOPIC, **{"from": BOT})
+    route = ADDRESS.route(12) if interrupt == "other" else ROUTE
+    plan = schedule.ScheduleJob(action="create", kind="reminder", body="Пробежка", rule="every 1h")
+    await store.run(lambda c: plan.change(c, settings, route, None, 200))
+    if interrupt == "menu":
+        async with running(app, wire):
+            await wire.input.put([update(3, "/jobs 1", TOPIC)])
+            assert "Пробежка" in (await wire.sent.get()).text
+    else:
+        await store.run(lambda c: scheduler.tick(c, 4000))
+        assert await deliver(wire.bot, store, ADDRESS, route) == 0
+        assert "Пробежка" in wire.sent.get_nowait().text
+    await packet(
+        store, update(4, "Удали", TOPIC, reply_to_message=origin if interrupt == "reply" else None)
+    )
+    job = (await store.rows("SELECT id FROM inbox WHERE external_id='40'"))[0][0]
+    await app.run(job)
+    assert len(agenda.updates) == int(interrupt in ("other", "reply"))
+
+
+async def test_progress_update_after_event_does_not_change_choice(
+    settings: Settings, store: Database, agenda: Agenda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_progress import ProgressWire
+    from test_telegram import bind
+
+    wire = ProgressWire()
+    wire.ident = 20
+    monkeypatch.setattr("ganesha.progress.SHOW_AFTER", 0)
+    monkeypatch.setattr("ganesha.delivery.EDIT_INTERVAL", 0)
+
+    class WithProgress(CalendarScript):
+        async def ask(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not self.requests:
+                await deliver(wire.bot, store, ADDRESS, ROUTE)
+            return await super().ask(messages, info)
+
+    app = engine(settings, store, WithProgress(request("move")))
+    await bind(store, update(2, "Предложи перенос", TOPIC))
+    await app.run(1)
+    assert wire.sent.get_nowait().disable_notification
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    assert "Тренировка" in wire.sent.get_nowait().text
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    assert "Ответ готов" in (wire.edits.get_nowait().text or "")
+    await packet(store, update(3, "Да, переноси", TOPIC))
+    await app.run(3)
+    assert len(agenda.updates) == 1

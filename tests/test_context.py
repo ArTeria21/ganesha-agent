@@ -648,6 +648,7 @@ async def test_migrate_consumed_groups(settings: Settings) -> None:
         assert (await db.rows("SELECT consumed FROM turns WHERE id=2"))[0][0] == 1
     with sqlite3.connect(settings.database) as old:
         old.executescript(
+            "DROP TABLE runs; DROP TABLE plan_inputs; DROP TABLE plans;"
             "DROP TABLE peer_inputs; DROP TABLE delegations;"
             "DROP TABLE coding_notes; DROP TABLE coding;"
             "DROP TABLE mcp_bindings; DROP TABLE mcp_servers;"

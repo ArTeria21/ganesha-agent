@@ -55,7 +55,8 @@ def event(row: sqlite3.Row) -> Data:
 
 
 EVENTS = """SELECT i.*,m.kind,m.note,m.transcript FROM inbox i LEFT JOIN media m ON m.job=i.id
-            WHERE i.actor IN ('owner','background','schedule') AND i.status!='forgotten'"""
+            WHERE i.actor IN ('owner','background','schedule') AND i.status!='forgotten'
+            AND i.source!='timer'"""
 
 
 def artifacts(db: sqlite3.Connection, job: int) -> list[Data]:

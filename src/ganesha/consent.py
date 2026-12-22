@@ -194,6 +194,21 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
     )
     if not shown or not (seen := display(db, shown, before_message=before)):
         return
+    # Уведомление или меню в этой теме меняет смысл короткого «удали».
+    # Reply и кнопка явно указывают на нужный показ.
+    if (
+        not item.reply_to
+        and db.execute(
+            """SELECT 1 FROM outbox o JOIN inbox i ON i.id=o.job
+           WHERE o.route=? AND o.part>=0 AND i.actor IN ('control','schedule','background')
+             AND i.source!='progress'
+             AND ((o.state='sent' AND o.delivered>=?)
+                  OR (o.job>? AND o.state IN ('sending','unknown'))
+                  OR (o.job>? AND i.actor='control' AND json_extract(i.payload,'$.text')='/jobs'))""",
+            (item.route, seen.first, shown, shown),
+        ).fetchone()
+    ):
+        return
     from .mcp_tools import proposal as mcp_proposal
     from .skill_request import proposal
 

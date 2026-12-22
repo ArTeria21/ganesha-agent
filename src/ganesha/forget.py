@@ -63,6 +63,12 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
            UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
              ON p.version=v.id AND p.opened=1
            UNION SELECT source,job FROM mcp_bindings WHERE opened=1
+           UNION SELECT a.job,b.job FROM plan_inputs a JOIN plan_inputs b USING(plan)
+           UNION SELECT a.job,r.job FROM plan_inputs a JOIN runs r USING(plan)
+           UNION SELECT a.job,t.job FROM calls c JOIN turns t ON t.id=c.turn,
+                json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
+                JOIN plan_inputs a ON j.value=a.plan
+                WHERE c.name IN ('schedule_job','scheduled_jobs') AND j.key='id' AND j.type='integer'
            UNION SELECT root,job FROM delegations
            UNION SELECT job,root FROM delegations
            UNION SELECT previous,job FROM coding WHERE previous IS NOT NULL
@@ -78,6 +84,7 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                 (c.name IN ('skill_info','read_skill','install_skill') AND j.key='skill_source_job')
              OR (c.name IN ('mcp_info','connect_mcp','manage_mcp') AND j.key='mcp_source_job')
              OR (c.name IN ('a2a_action','a2a_task') AND j.key='a2a_job')
+             OR (c.name='scheduled_jobs' AND j.key='run_job')
              OR (c.name IN ('coding_status','coding_control') AND j.key='coding_job'))"""
     ):
         graph[f"event:{parent}"].add(f"event:{job}")
@@ -162,7 +169,11 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
     # Входящая задача видна локальной команде удаления, но не находится в памяти владельца.
     if not (
         address.startswith("event:")
-        and db.execute("SELECT 1 FROM peer_inputs WHERE job=?", (address[6:],)).fetchone()
+        and db.execute(
+            """SELECT 1 FROM peer_inputs WHERE job=?1 UNION SELECT 1 FROM runs WHERE job=?1
+                        UNION SELECT 1 FROM plan_inputs WHERE job=?1""",
+            (address[6:],),
+        ).fetchone()
     ):
         try:
             read(db, address, None)
@@ -264,6 +275,9 @@ def remaining_skills(db: sqlite3.Connection, record: Data) -> dict[str, int]:
 
 
 def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
+    from .schedule import remove
+    from .scheduler import forget_run
+
     for name, version in remaining_skills(db, record).items():
         db.execute("UPDATE skills SET version=? WHERE skill=?", (version, name))
     # Не удаляем ID входа, квитанции, состояния вызовов и хэши эффектов.
@@ -307,6 +321,10 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
         )
         db.execute("DELETE FROM coding_notes WHERE job=?1 OR reply=?1", (job,))
         db.execute("DELETE FROM coding WHERE job=?", (job,))
+        for (number,) in db.execute("SELECT plan FROM plan_inputs WHERE job=?", (job,)):
+            remove(db, number)
+        db.execute("DELETE FROM plan_inputs WHERE job=?", (job,))
+        forget_run(db, job)
         db.execute("DELETE FROM delegations WHERE job=?", (job,))
         db.execute("DELETE FROM peer_inputs WHERE job=?", (job,))
         db.execute("DELETE FROM mcp_bindings WHERE job=?1 OR source=?1", (job,))
@@ -328,9 +346,9 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
     if record["jobs"]:
         # Ранее показанные заголовки диалогов могли содержать фрагмент удалённого.
         db.execute("""UPDATE outbox SET body='',markup=NULL, state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job IN
-                    (SELECT id FROM inbox WHERE actor='control' AND answer LIKE 'Выберите номер разговора%')""")
+                    (SELECT id FROM inbox WHERE actor='control' AND (answer LIKE 'Выберите номер разговора%' OR json_extract(payload,'$.text') LIKE '/jobs%'))""")
         db.execute(
-            "UPDATE inbox SET answer=NULL WHERE actor='control' AND answer LIKE 'Выберите номер разговора%'"
+            "UPDATE inbox SET answer=NULL WHERE actor='control' AND (answer LIKE 'Выберите номер разговора%' OR json_extract(payload,'$.text') LIKE '/jobs%')"
         )
         db.execute("UPDATE routes SET menu=NULL,choices=NULL")
     for rev in record["revisions"]:
@@ -384,6 +402,11 @@ def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str |
         ).fetchone()
         lines.append(f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}")
     for job, *_ in record["jobs"]:
+        for (number,) in db.execute(
+            "SELECT plan FROM plan_inputs JOIN plans ON id=plan WHERE job=? AND state!='deleted'",
+            (job,),
+        ):
+            lines.append(f"Расписание №{number} также будет удалено.")
         for (server,) in db.execute("SELECT server FROM mcp_servers WHERE source=?", (job,)):
             lines.append(f"Подключение MCP {server} также будет удалено.")
         for name, version in db.execute("SELECT skill,id FROM skill_versions WHERE job=?", (job,)):

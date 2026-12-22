@@ -66,6 +66,14 @@ def client_for(settings: Settings, account: auth.Account) -> str:
     raise ToolFailure("Недоступен клиент Google для этого подключения. Нужен повторный вход.")
 
 
+class Inconclusive(ToolFailure):
+    """Нет ответа об авторизации. Не переотправлять уже начатый запрос."""
+
+
+class RetryLater(ToolFailure):
+    """Сервер временно недоступен. Не означает, что владелец потерял доступ."""
+
+
 async def refresh(
     http: httpx2.AsyncClient, settings: Settings, account: auth.Account
 ) -> auth.Account:
@@ -80,6 +88,8 @@ async def refresh(
                 "refresh_token": account.refresh_token,
             },
         )
+        if response.status_code == 429 or response.status_code >= 500:
+            raise RetryLater("Сервер авторизации Google временно недоступен.")
         if response.status_code in (400, 401, 403):
             raise ToolFailure("Google отклонил обновление доступа. Нужен повторный вход.")
         response.raise_for_status()
@@ -96,8 +106,12 @@ async def refresh(
                 "expires_at": int(time.time()) + int(token["expires_in"]),
             }
         )
+    except (httpx2.ConnectError, httpx2.ConnectTimeout):
+        raise RetryLater("Нет соединения с сервером авторизации Google.") from None
     except (httpx2.HTTPError, KeyError, ValueError, TypeError, AttributeError):
-        raise ToolFailure("Не удалось проверить доступ Google. Повторите проверку позже.") from None
+        raise Inconclusive(
+            "Не удалось проверить доступ Google. Повторите проверку позже."
+        ) from None
     return updated
 
 
@@ -144,6 +158,16 @@ class Session:
         return data
 
 
+def clear_alert(db: sqlite3.Connection, profile: str) -> None:
+    """Закрыть инцидент при восстановлении доступа, включая ручную диагностику."""
+    db.execute(
+        """UPDATE outbox SET state='cancelled' WHERE state='pending' AND
+                  job IN (SELECT job FROM runs WHERE alert_profile=?)""",
+        (profile,),
+    )
+    db.execute("UPDATE runs SET alert_profile=NULL WHERE alert_profile=?", (profile,))
+
+
 @asynccontextmanager
 async def session(
     settings: Settings, store: Database, ref: str, scopes: set[str], *, check: bool = False
@@ -160,6 +184,7 @@ async def session(
                 await store.run(lambda db: check_connected(db, key))
                 account = await refresh(http, settings, account)
                 await store.run(lambda db: auth.save(settings.home, account))
+                await store.run(lambda db: clear_alert(db, key))
             yield Session(store, http, key, account)
 
 
@@ -190,6 +215,11 @@ async def disconnect(store: Database, settings: Settings, key: str) -> str:
         return "Такой профиль недоступен. Проверьте отзыв в Google."
 
 
+async def check_access(settings: Settings, store: Database, profile: str) -> str:
+    async with session(settings, store, profile, set(), check=True):
+        return "Проверка доступа Google прошла. Письма и события не запрашивались."
+
+
 class AccountRead(Tool):
     effect: ClassVar[Literal["read", "write"]] = "read"
     account: str = ""
@@ -205,8 +235,7 @@ class Accounts(AccountRead):
         if ctx.message.actor != "owner":
             raise ToolFailure("Профили доступны владельцу.")
         if self.check:
-            async with session(ctx.settings, ctx.store, self.account, set(), check=True):
-                return "Проверка доступа Google прошла. Письма и события не запрашивались."
+            return await check_access(ctx.settings, ctx.store, self.account)
         found = await asyncio.to_thread(auth.accounts, ctx.settings.home)
         return json.dumps(
             [

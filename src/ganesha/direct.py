@@ -268,7 +268,7 @@ def explain(exc: Exception) -> str:
     if isinstance(exc, (TimeoutError, httpx2.RequestError, ModelConnectionError)):
         return "Нет подтверждённого ответа модели. Проверьте соединение."
     if isinstance(exc, AmbiguousStream):
-        return "Неполный или противоречивый поток Codex. Действия отклонены."
+        return "Ошибка в потоке Codex. Команды из этого ответа не выполнены."
     return f"Ошибка модели ({type(exc).__name__})."
 
 

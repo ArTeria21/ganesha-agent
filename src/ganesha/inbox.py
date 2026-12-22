@@ -43,6 +43,10 @@ class Input(BaseModel):
 def insert(db: sqlite3.Connection, source: str, item: Input) -> tuple[int, bool]:
     """Принять один вход в общей транзакции адаптера. Вернуть ID и признак нового входа."""
     key = source, item.external_id
+    # Команда меню применяется в той же транзакции. Текст живёт в задании,
+    # в том числе при повторном вводе после ошибки в дате.
+    if item.actor == "control" and re.match(r"^/jobs(?:\s|$)", item.text):
+        item = item.model_copy(update={"text": "/jobs"})
     inserted = db.execute(
         """INSERT INTO inbox(source,external_id,route,actor,payload)
            VALUES (?,?,?,?,?) ON CONFLICT(source,external_id) DO NOTHING""",

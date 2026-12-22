@@ -57,9 +57,9 @@ def mark(
     if (
         message_id
         and db.execute(
-            """SELECT 1 FROM outbox WHERE route=(SELECT route FROM inbox WHERE id=?) AND message_id=?
+            """SELECT 1 FROM outbox WHERE route=(SELECT route FROM outbox WHERE job=? AND part=?) AND message_id=?
                AND (job!=? OR part!=?)""",
-            (job, message_id, job, part),
+            (job, part, message_id, job, part),
         ).fetchone()
     ):
         state, error = "unknown", "Номер сообщения уже использован"
@@ -150,6 +150,15 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
     if row["state"] == "sending":
         return None
     job, part, body = row["job"], row["part"], row["body"]
+    if row["actor"] in ("schedule", "background"):
+        from .scheduler import current
+
+        if not current(db, job):
+            db.execute("UPDATE runs SET alert_profile=NULL WHERE job=?", (job,))
+            db.execute(
+                "UPDATE outbox SET state='cancelled' WHERE job=? AND state='pending'", (job,)
+            )
+            return 0
     if (
         (row["actor"] == "owner" or row["kind"] == "coding")
         and row["status"] != "uncertain"
@@ -376,9 +385,14 @@ def retry_delivery(
 ) -> None:
     """Сверять только указанную владельцем часть. Отправкой по-прежнему владеет служба."""
     row = db.execute(
-        """SELECT o.state,o.part FROM inbox i JOIN routes r ON i.route=r.route JOIN outbox o ON i.id=o.job
-        WHERE i.id=? AND (i.status='done' OR (i.status='failed' AND EXISTS(
-         SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))) AND i.actor='owner' AND i.generation=r.generation
+        """SELECT o.state,o.part FROM inbox i JOIN outbox o ON i.id=o.job JOIN routes r ON o.route=r.route
+        WHERE i.id=? AND ((i.actor='owner' AND i.generation=r.generation AND
+            (i.status='done' OR (i.status='failed' AND EXISTS(
+             SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))))
+          OR (i.actor IN ('schedule','background') AND i.status IN ('done','failed')
+              AND EXISTS(SELECT 1 FROM runs x JOIN plans p ON p.id=x.plan
+              WHERE x.job=i.id AND x.revision=p.revision AND p.state!='deleted'
+                AND (p.kind!='google_access' OR x.alert_profile=p.body))))
         AND o.part>=0 AND o.state IN ('failed','unknown') AND NOT EXISTS (
             SELECT 1 FROM outbox WHERE job=i.id AND state IN ('sending','pending')) ORDER BY o.part LIMIT 1""",
         (job,),
