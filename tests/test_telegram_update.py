@@ -146,21 +146,36 @@ def clean(server: Server) -> bool:
         return not [p for p in (server.root / "builds").iterdir() if len(p.name) != 64]
 
 
+@pytest.fixture
+def topic() -> dict[str, Any]:
+    return {
+        "is_topic_message": True,
+        "reply_to_message": message(
+            7, "", 7, forum_topic_created={"name": "Тема", "icon_color": 123}
+        ),
+    }
+
+
 @one_format
-async def test_update_from_phone(settings: Settings, server: Server, checks: Checks) -> None:
+async def test_update_from_phone(
+    settings: Settings, server: Server, checks: Checks, topic: dict[str, Any]
+) -> None:
     assert not settings.evolution
     phone, home = Phone(), server.home
     server.remote.commit("Разработчик", {BOT: "retry = 3\n"})
     target = server.remote.commit("Месяц `03`", {PATH: NEW})
     checks.allowed.clear()
     async with online(settings, phone):
-        phone.say("/update check")
+        phone.say(
+            "/update check", entities=[{"type": "bot_command", "offset": 0, "length": 7}], **topic
+        )
+        assert "Сверяю" in (await phone.sent.get()).text
         shown = await phone.read("Проверить сборку и получить отчёт · /update")
         assert f"Работает сборка {server.base.key}\nGit {server.base.revision}" in shown
         assert "Обновлений ещё не было" in shown and target in shown and "Разработчик" in shown
         assert not checks.started.is_set()
 
-        phone.say("/update")
+        phone.say("/update", **topic)
         await phone.read("Остановить · /stop")
         await checks.started.wait()
         # Беседа в той же теме и в соседней не ждёт проверку.
@@ -184,8 +199,10 @@ async def test_update_from_phone(settings: Settings, server: Server, checks: Che
         await phone.read("Нужна точная команда", topic=8)
         phone.say(f"/release approve {target}")
         await phone.read("Нужна точная команда")
+        phone.say(f"/release approve {key}", reply_to_message=message(9, "Вопрос", 7))
+        await phone.read("Нужна точная команда")
         assert server.untouched()
-        phone.say(f"/release approve {key}")
+        phone.say(f"/release approve {key}", **topic)
         await until(lambda: server.requested)
     assert rollout.read(home).stage == "queued"
     rollout.apply(home, server.units)
@@ -372,13 +389,15 @@ async def test_old_reports_name_real_version(
 @one_format
 @pytest.mark.parametrize("text", ["/update", "/update check"])
 async def test_quoted_command_starts_nothing(
-    settings: Settings, server: Server, checks: Checks, text: str
+    settings: Settings, server: Server, checks: Checks, text: str, topic: dict[str, Any]
 ) -> None:
     phone = Phone()
     server.remote.commit("B", {PATH: NEW})
     async with online(settings, phone) as store:
         quote = {"type": "blockquote", "offset": 0, "length": len(text)}
-        phone.say(text, entities=[quote])
+        phone.say(text, entities=[quote], **topic)
+        await phone.read("без цитаты")
+        phone.say(text, quote={"text": "Тема", "position": 0}, **topic)
         await phone.read("без цитаты")
         assert not await store.rows("SELECT 1 FROM inbox WHERE route='update'")
     assert not checks.started.is_set() and server.untouched()

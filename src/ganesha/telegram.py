@@ -220,6 +220,15 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
     ):
         return None
     reply = message.reply_to_message
+    # В теме Telegram может привязать обычное сообщение к событию её создания.
+    if (
+        reply
+        and reply.forum_topic_created
+        and reply.chat.id == message.chat.id
+        and reply.message_id == message.message_thread_id
+        and not message.quote
+    ):
+        reply = None
     previous = 0 if reply or message.external_reply else None
     if reply and reply.from_user and reply.from_user.id == bot and reply.chat.id == message.chat.id:
         previous = reply.message_id
