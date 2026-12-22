@@ -351,7 +351,13 @@ def options(db: sqlite3.Connection, job: int, tools: dict[str, type[Tool]]) -> s
 
 
 def notice(
-    db: sqlite3.Connection, run: int, kind: str, body: str, packet: dict[str, Any] | None = None
+    db: sqlite3.Connection,
+    run: int,
+    kind: str,
+    body: str,
+    packet: dict[str, Any] | None = None,
+    *,
+    diff: str | None = None,
 ) -> None:
     origin = db.execute(
         """SELECT i.source,i.route,i.session,r.generation FROM inbox i JOIN routes r USING(route,session)
@@ -370,8 +376,15 @@ def notice(
         "UPDATE inbox SET session=?,generation=? WHERE id=?",
         (origin["session"], origin["generation"], job),
     )
+    if diff:
+        db.execute(
+            "INSERT INTO outbox(job,part,route,kind,body) VALUES(?,1,?,'answer',?)",
+            (job, origin["route"], body + "\n\n" + diff),
+        )
+        if len(body) > 1800:
+            body = body[:1200] + "…\nПолные условия и diff в приложении.\n" + body[-480:]
     finish(db, job, "done", f"Поручение №{run} · " + body)
-    db.execute("UPDATE outbox SET kind='coding' WHERE job=?", (job,))
+    db.execute("UPDATE outbox SET kind='coding' WHERE job=? AND part=0", (job,))
     db.execute(
         "INSERT INTO coding_notes(job,run,kind,packet) VALUES(?,?,?,?)",
         (job, run, kind, text(packet) if packet else None),

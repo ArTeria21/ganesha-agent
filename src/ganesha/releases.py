@@ -440,6 +440,7 @@ def launch(root: Path) -> None:
     build.verify(root)
     program = str(build.venv(root) / "bin/python")
     code = "import sys; sys.path.insert(0,sys.argv.pop(1)); from ganesha.cli import main; main()"
+    os.environ["MONTY_BIN"] = str(build.venv(root) / "bin/monty")
     os.execv(
         program,
         [

@@ -12,29 +12,8 @@ from .json_data import json_object
 from .memory import BOOK
 from .memory_files import LIMIT, folder, location
 from .recall import Data, index, read, text
+from .snapshots import file_refs
 from .tools import ToolFailure
-
-Object = tuple[int, str]
-
-
-def file_refs(db: sqlite3.Connection) -> set[Object]:
-    refs: set[Object] = set()
-    for job, doc in db.execute(
-        """SELECT job,artifact FROM media WHERE artifact IS NOT NULL
-           UNION ALL SELECT t.job,c.result FROM calls c JOIN turns t ON t.id=c.turn
-           WHERE c.name IN ('generate_image','attach_file') AND c.state='done'
-           UNION ALL SELECT job,body FROM outbox WHERE kind='document' AND body!=''"""
-    ):
-        if doc and doc.startswith("{"):
-            refs.add((job, "objects/" + json.loads(doc)["digest"]))
-    for job, day, payload in db.execute(
-        "SELECT w.job,w.started/86400,s.data FROM sources s JOIN web w ON w.id=s.request"
-    ):
-        data = json.loads(payload)
-        for k in ("image", "version"):
-            if k in data:
-                refs.add((job, f"sources/{day}/objects/{data[k]['digest']}"))
-    return refs
 
 
 def links(db: sqlite3.Connection) -> dict[str, set[str]]:

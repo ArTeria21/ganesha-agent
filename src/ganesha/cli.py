@@ -184,6 +184,10 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
         settings._build = await asyncio.to_thread(enter, settings.releases, args.build, VERSION)
     async with Database(settings.database, create=create) as store:
+        if command == "serve" and settings._build and (settings.home / "manager/gate.pyz").exists():
+            from .service import local_probe
+
+            await local_probe(store, settings)
         if command in {"init", "chat", "continue", "serve"}:
             from .sources import expire
 
@@ -385,6 +389,20 @@ def main() -> None:
     seed.add_argument("--offline", action="store_true")
     release.add_parser("show").add_argument("key", nargs="?", default="")
     release.add_parser("run", help="запуск проверенной версии в терминале")
+    service = commands.add_parser("service", help="управление systemd --user").add_subparsers(
+        dest="action", required=True
+    )
+    for action in ("install", "start", "restart", "stop", "status", "remove"):
+        service.add_parser(action)
+    service.add_parser("recover").add_argument("key")
+    backup = commands.add_parser("backup", help="закрытая копия данных").add_subparsers(
+        dest="action", required=True
+    )
+    backup.add_parser("create").add_argument("destination", type=Path)
+    restore = backup.add_parser("restore")
+    restore.add_argument("archive", type=Path)
+    restore.add_argument("destination", type=Path)
+    restore.add_argument("--journal", type=Path, help="актуальный каталог удалений при утрате базы")
     commands.add_parser("serve").add_argument("--build", help=argparse.SUPPRESS)
     for command in ("init", "status", "login", "continue", "pair"):
         commands.add_parser(command)
@@ -423,10 +441,69 @@ def main() -> None:
     if args.command == "chat" and not args.text.strip():
         parser.error("Нужна непустая реплика. Для продолжения выполните ganesha continue.")
     try:
+        from . import snapshots
         from .installation import Installation
 
+        if args.command == "service" and args.action != "install":
+            # Аварийный стоп не зависит от исправности настроек, базы и текущей сборки.
+            from . import launcher
+
+            home = (args.home or Settings().home).expanduser().resolve()
+            print(launcher.command(home, args.action, getattr(args, "key", "")))
+            return
         config = Installation.load(args.home)
-        if args.command == "setup":
+        home = config.home.resolve()
+        if (home / snapshots.HOLD).exists() and args.command != "status":
+            raise RuntimeError("Восстановленная копия ожидает проверки. См. ganesha status.")
+        if args.command == "backup":
+            destination = Settings.absolute(args.destination.absolute()).resolve()
+            if args.action == "restore" and args.journal:
+                counts = snapshots.restore(
+                    home,
+                    args.archive.resolve(strict=True),
+                    destination,
+                    VERSION,
+                    journal=args.journal.resolve(strict=True),
+                )
+            else:
+                with snapshots.stopped(home):
+                    if args.action == "create":
+                        if destination.is_relative_to(home):
+                            raise RuntimeError("Выберите отдельное место для копии")
+                        counts = snapshots.create(home, destination, VERSION)
+                    else:
+                        counts = snapshots.restore(
+                            home, args.archive.resolve(strict=True), destination, VERSION
+                        )
+            print("Закрытая копия. Автозапуск выключен. " + json.dumps(counts))
+        elif args.command == "status":
+            from contextlib import closing
+
+            if not (home / snapshots.HOLD).exists():
+                try:
+                    asyncio.run(run(args, config.settings()))
+                    return
+                except BlockingIOError:
+                    pass  # Работающая служба уже применила журнал удалений.
+            with closing(snapshots.connect(home)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                snapshots.inspect(db, VERSION)
+                print(status(db))
+                if (home / snapshots.HOLD).exists():
+                    print("Восстановленная копия. Исполнение, доставка и таймеры выключены.")
+        elif args.command == "service":
+            from . import launcher
+            from .installation import check_bot, preview
+
+            settings = config.settings()
+            settings.prepare(create=False)
+            pairing = preview(settings)
+            check_bot(pairing, settings)
+            if not pairing.owner or not settings.telegram_bot_token:
+                raise RuntimeError("Сначала настройте отдельного бота и выполните ganesha pair.")
+            print(launcher.command(home, "install"))
+        elif args.command == "setup":
             from .setup import setup
 
             setup(config, args.check)
@@ -435,6 +512,8 @@ def main() -> None:
 
             root = config.settings().releases
             if args.action == "run":
+                if (home / "manager/gate.pyz").exists():
+                    raise RuntimeError("Для запуска используйте ganesha service start")
                 releases.launch(root)
             else:
                 print(releases.show(root, args.key))

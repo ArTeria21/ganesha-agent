@@ -110,6 +110,21 @@ def project_path(settings: Settings, name: str, *, source: FileSource | None = N
         for part in path.parts
     ):
         raise PermissionError("Служебные файлы и профили недоступны")
+    if settings._managed or settings._build:
+        from .launcher import unit_folder
+
+        protected = (
+            unit_folder().resolve(),
+            (Path.home() / ".local/share/systemd").resolve(),
+            (Path.home() / ".local/bin").resolve(),
+            Path(sys.base_prefix).resolve(),
+            Path("/usr"),
+            Path("/bin").resolve(),
+            Path("/run/user"),
+            Path("/etc/systemd"),
+        )
+        if any(path.is_relative_to(p) or p.is_relative_to(path) for p in protected):
+            raise PermissionError("Управление службой доступно только владельцу")
     # resolve() не исправляет регистр имён на нечувствительных к нему дисках.
     release = Path(__file__).resolve().parents[1]
     for parent in (path, *path.parents):

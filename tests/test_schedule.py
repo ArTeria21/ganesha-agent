@@ -660,3 +660,18 @@ async def test_one_delivered_alert_survives_plan_delete(
     assert [r[0] for r in await store.rows("SELECT state FROM outbox ORDER BY job")] == states
     await issue(store, settings, action="delete", number=2, revision=1)
     assert not await store.rows("SELECT * FROM runs WHERE alert_profile IS NOT NULL")
+
+
+async def test_long_reminder_file_after_new(settings: Settings, store: Database) -> None:
+    from test_delivery import Documents
+
+    await bind(store, update(2, "заказ", TOPIC))
+    body = "```\n" + "🌼" * 3900 + "\n```"
+    await issue(store, settings, kind="reminder", body=body, rule="2027-01-03 09:00", zone=CITY)
+    await advance(store, instant("2027-01-03T10:00+01:00"))
+    await packet(store, update(3, "/new", TOPIC))
+    wire = Documents()
+    for _ in range(6):
+        if await deliver(wire.bot, store, ADDRESS, ROUTE) is None:
+            break
+    assert len(wire.documents) == 1

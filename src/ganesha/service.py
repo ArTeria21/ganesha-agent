@@ -1,13 +1,21 @@
 """Жизненным циклом получателя, исполнителей и доставки владеет служба."""
 
 import asyncio
+import os
 import signal
 import sqlite3
+import sys
 from dataclasses import replace
 from functools import partial
 
 from aiogram import Bot
-from aiogram.exceptions import AiogramError
+from aiogram.exceptions import (
+    AiogramError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+    TelegramUnauthorizedError,
+)
 
 from . import a2a, a2a_server, office, research, schedule, scheduler
 from .artifacts import AttachFile
@@ -60,9 +68,14 @@ async def controls(store: Database, settings: Settings, address: Address) -> Non
             await event.wait()
             continue
         job, raw = pending[0]
-        command = DISCONNECT.fullmatch(Input.model_validate_json(raw).text)
+        from . import evolution
+
+        item = Input.model_validate_json(raw)
+        command = DISCONNECT.fullmatch(item.text)
         result = "Команда недоступна."
-        if command:
+        if evolution.RELEASE.fullmatch(item.text):
+            result = await evolution.release(store, settings, job, item)
+        elif command:
             try:
                 result = await disconnect(store, settings, command[1])
             except (OSError, ValueError):
@@ -104,8 +117,8 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
     if not settings.telegram_bot_token:
         raise RuntimeError("Укажите GANESHA_TELEGRAM_BOT_TOKEN отдельного бота")
     async with Bot(token=settings.telegram_bot_token.get_secret_value()) as bot:
-        address, username = await identify(bot, store, settings, pair)
         if pair:
+            await identify(bot, store, settings, True)
             return
         loop = asyncio.get_running_loop()
         parent = asyncio.current_task()
@@ -120,6 +133,27 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
 
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
+            delay = 3
+            while True:
+                try:
+                    address, username = await identify(bot, store, settings, False)
+                    break
+                except TelegramUnauthorizedError as exc:
+                    raise RuntimeError("Telegram отклонил токен. Проверьте настройки.") from exc
+                except (
+                    TelegramNetworkError,
+                    TelegramServerError,
+                    TelegramRetryAfter,
+                    TimeoutError,
+                ) as exc:
+                    wait = exc.retry_after if isinstance(exc, TelegramRetryAfter) else delay
+                    print(
+                        f"Нет связи с Telegram. Следующая проверка через {wait} с.", file=sys.stderr
+                    )
+                    await asyncio.sleep(wait)
+                    delay = min(60, delay * 2)
+            if settings._build and (settings.home / "manager/gate.pyz").exists():
+                await asyncio.to_thread(running, settings, True)
             async with Router(settings, store) as model:
                 from . import evolution
 
@@ -159,3 +193,90 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                 raise
         finally:
             loop.remove_signal_handler(signal.SIGTERM)
+
+
+def running(settings: Settings, online: bool) -> None:
+    from . import releases, rollout
+
+    rollout.save(
+        settings.home / "manager/running.json",
+        releases.encode({"pid": os.getpid(), "build": settings._build, "telegram": online}),
+    )
+
+
+def check_queue(db: sqlite3.Connection) -> None:
+    """Прочитать очередь кодом загруженной версии, не забирая работу из неё."""
+    from .artifacts import document_info
+    from .formatting import markup
+    from .turns import decode
+
+    for (payload,) in db.execute("SELECT payload FROM inbox WHERE status IN ('queued','running')"):
+        Input.model_validate_json(payload)
+    for row in db.execute(
+        """SELECT t.response,t.digest FROM turns t JOIN inbox i ON i.id=t.job
+           WHERE i.status IN ('queued','running') AND t.problem IS NULL"""
+    ):
+        decode(row)
+    for kind, body, style in db.execute(
+        "SELECT kind,body,markup FROM outbox WHERE state IN ('pending','sending')"
+    ):
+        if kind in ("document", "answer"):
+            document_info(kind, body)
+        if style and kind == "text":
+            markup.validate_json(style)
+
+
+async def local_probe(store: Database, settings: Settings) -> None:
+    """Запуск загруженного движка без провайдера, внешних инструментов или доставки."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from . import releases, rollout, snapshots
+    from .direct import Direct
+    from .inbox import accept
+    from .installation import check_bot, current
+    from .routing import selected, split_model
+    from .schema import VERSION
+
+    def inspect(db: sqlite3.Connection) -> None:
+        pair = current(db)
+        check_bot(pair, settings)
+        releases.require(pair.owner and settings.telegram_bot_token, "Нужны токен и привязка бота")
+        snapshots.inspect(db, VERSION)
+        try:
+            check_queue(db)
+        except (ValueError, TypeError):
+            raise releases.Invalid("Загруженная версия не может прочитать очередь") from None
+        split_model(selected(db, settings, "chat"))
+        if background := selected(db, settings, "background"):
+            split_model(background)
+
+    await store.run(inspect)
+    signal = uuid4().hex
+
+    async def echo(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        releases.require(signal in str(messages[-1]), "Пробный вопрос не доставлен")
+        return ModelResponse([TextPart(signal)], finish_reason="stop")
+
+    with TemporaryDirectory() as tmp:
+        test = settings.model_copy(update={"home": Path(tmp) / "probe"})
+        await asyncio.to_thread(test.prepare)
+        async with Database(test.database, create=True) as db:
+            item = Input(external_id=signal, route="local", actor="owner", text=signal)
+            (job,) = await accept(db, "probe", [item])
+            await Engine(test, db, Direct("synthetic:probe", FunctionModel(echo)), ()).run(job)
+            releases.require(
+                await db.rows(
+                    "SELECT 1 FROM outbox WHERE job=? AND route='local' AND body=? AND state='pending'",
+                    job,
+                    signal,
+                ),
+                "Не прошёл локальный пробный запрос",
+            )
+    build = await asyncio.to_thread(releases.load, settings.releases, settings._build)
+    await asyncio.to_thread(rollout.ready, settings.releases.parent, build)
+    await asyncio.to_thread(running, settings, False)

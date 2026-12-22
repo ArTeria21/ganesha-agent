@@ -794,4 +794,6 @@ def setup(config: Installation, check: bool) -> None:
         print(printable(f"Диагностика · {base} status"))
         managed = (wizard.settings.releases / "current").exists()
         launch = "release run" if managed else "serve"
+        if (wizard.settings.home / "manager/gate.pyz").is_file():
+            launch = "service start"
         print(printable(f"Запуск · {base} {launch}"))

@@ -12,9 +12,10 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+from . import snapshots
 from .schema import MIGRATIONS, VERSION
 
-APP_ID = 0x47414E45
+APP_ID = snapshots.APP_ID
 
 
 def check_fts(db: sqlite3.Connection) -> None:

@@ -1,6 +1,7 @@
 """Гипотеза из разговора. До выпуска владелец видит точную версию, риск и доказательства."""
 
 import asyncio
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -9,9 +10,10 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from . import rehearsal, releases
+from . import rehearsal, releases, rollout
 from .config import Settings
 from .db import Database
+from .inbox import Input
 from .recall import text
 from .rehearsal import Experiment
 from .releases import Build, Invalid, require
@@ -174,7 +176,11 @@ def report(build: Build) -> str:
         f"pytest · {checks['baseline']} → {checks['passed']}. Ruff и mypy прошли.\n"
         f"Риск · {plan['risk']}\nВозврат · {plan['rollback']}\n"
         f"Полный diff и условия в ganesha release show {build.key}\n"
-        "Рабочая версия не менялась. Для выпуска нужно решение владельца."
+        "Рабочая версия не менялась. При выпуске код получит права службы, включая "
+        "доступ к данным, ключам и сети. При неудачном старте проверим прежнюю версию.\n"
+        "Проверьте полный diff в файле. Службой должен управлять systemd.\n"
+        f"Выпустить · /release approve {build.key}\n"
+        f"Отказаться · /release reject {build.key}"
     )
 
 
@@ -182,3 +188,105 @@ def discard(settings: Settings, row: sqlite3.Row) -> None:
     lab = Path(row["folder"])
     if lab.parent == settings.home.resolve() / "lab" and not lab.parent.is_symlink():
         shutil.rmtree(lab, ignore_errors=True)
+
+
+RELEASE = re.compile(r"/release (approve|reject) ([a-f0-9]{64})")
+
+
+CARD = """SELECT n.run,card.id,a.body FROM inbox i JOIN routes r USING(route,session,generation)
+           JOIN inbox card USING(route,session,generation)
+           JOIN coding_notes n ON n.job=card.id JOIN coding c ON c.job=n.run
+           JOIN outbox a ON a.job=card.id AND a.part=0 AND a.kind='coding'
+           JOIN outbox b ON b.job=card.id AND b.part=1 AND b.kind='answer'
+           WHERE i.id=? AND card.id<i.id AND card.source=i.source AND n.kind='result' AND c.state='done'
+           AND c.candidate=? AND json_extract(c.experiment,'$.base')=?"""
+
+
+def redisplay(db: sqlite3.Connection, settings: Settings, job: int, item: Input) -> bool:
+    """Повторить обе сохранённые части в исходной беседе, без нового опыта или решения."""
+    from .work import finish
+
+    match = re.fullmatch(r"/release show ([a-f0-9]{64})", item.text)
+    if not match or not item.unquoted or not settings.evolution or not settings._build:
+        return False
+    card = db.execute(
+        CARD + " ORDER BY card.id DESC LIMIT 1",
+        (job, match[1], settings._build),
+    ).fetchone()
+    if not card:
+        return False
+    run, prior, title = card
+    finish(db, job, "done", title)
+    db.execute("UPDATE outbox SET kind='coding' WHERE job=?", (job,))
+    db.execute(
+        """INSERT INTO outbox(job,part,route,kind,body)
+           SELECT ?,part,route,kind,body FROM outbox WHERE job=? AND part=1""",
+        (job, prior),
+    )
+    db.execute("INSERT INTO coding_notes(job,run,kind) VALUES(?,?,'result')", (job, run))
+    return True
+
+
+def ordered(db: sqlite3.Connection, settings: Settings, job: int, item: Input) -> bool:
+    """Решение возможно только после доставки обеих частей хостом в ту же беседу."""
+    match = RELEASE.fullmatch(item.text)
+    if not match or not item.unquoted or not item.external_id.isdigit() or not settings.evolution:
+        return False
+    return bool(
+        settings._build
+        and db.execute(
+            CARD
+            + """
+             AND a.state IN ('sent','verified') AND b.state='sent'
+             AND CAST(b.message_id AS INTEGER)>0 AND CAST(b.message_id AS INTEGER)<?
+             AND (a.state='verified' OR CAST(a.message_id AS INTEGER)<CAST(b.message_id AS INTEGER))
+             AND (? IS NULL OR ?=card.id)""",
+            (job, match[2], settings._build, int(item.external_id), item.reply_to, item.reply_to),
+        ).fetchone()
+    )
+
+
+async def release(store: Database, settings: Settings, job: int, item: Input) -> str:
+    """Во время переключения команда лежит в очереди. Новая служба доставляет итог."""
+    match = RELEASE.fullmatch(item.text)
+    assert match
+    key = match[2]
+    home = settings.releases.parent
+    service = rollout.Systemd(home)
+    try:
+        if not await asyncio.to_thread((home / "manager/gate.pyz").is_file):
+            return "Для выпуска установите службу через ganesha service install."
+        state = await asyncio.to_thread(rollout.read, home)
+        if key not in state.entries:
+            if not await store.run(lambda db: ordered(db, settings, job, item)):
+                return "Показ или разрешение уже не действуют."
+            approved = match[1] == "approve"
+            if approved and await store.rows(
+                """SELECT 1 FROM inbox WHERE id>? AND route=? AND status='queued'
+                   AND actor='control' AND json_extract(payload,'$.text')=?""",
+                job,
+                item.route,
+                "/release reject " + key,
+            ):
+                return "Получен последующий отказ."
+            await asyncio.to_thread(rollout.decide, home, settings._build, key, job, approved)
+            state = await asyncio.to_thread(rollout.read, home)
+        if state.entries[key]["stage"] == "queued":
+            # Запрос обрабатывает другой unit. Остановленный poller ему не нужен.
+            try:
+                await asyncio.to_thread(service.run, "start", "--no-block", service.gate)
+                while state.entries[key]["stage"] in rollout.PENDING:
+                    await asyncio.sleep(0.5)
+                    state = await asyncio.to_thread(rollout.read, home)
+                    if state.entries[key]["stage"] in rollout.PENDING:
+                        running = await asyncio.to_thread(
+                            service.run, "is-active", service.gate, check=False
+                        )
+                        if running not in ("active", "activating"):
+                            state = await asyncio.to_thread(rollout.abandon, home, key)
+                            break
+            except Invalid:
+                state = await asyncio.to_thread(rollout.abandon, home, key)
+        return state.outcome(key)
+    except (OSError, Invalid, ValueError):
+        return "Не удалось подтвердить выпуск. Проверьте ganesha service status."

@@ -151,7 +151,7 @@ def receive(
         item.reply_to
         and not upload
         and text not in ("/new", "/resume")
-        and not text.startswith("/stop")
+        and not text.startswith(("/stop", "/release"))
         and db.execute(
             """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
             WHERE n.job=? AND o.kind='coding' AND o.route=?
@@ -202,7 +202,16 @@ def receive(
     if DISCONNECT.fullmatch(text):
         # Команда адресована хосту. С этого момента новые обращения к профилю закрыты.
         return
-    if text == "/new":
+    if settings and re.match(r"^/release(?:\s|$)", text):
+        from .evolution import ordered, redisplay
+
+        if redisplay(db, settings, job, item) or ordered(db, settings, job, item):
+            return
+        answer = (
+            "Нужна точная команда из доставленного отчёта этой беседы и включённая подготовка версий. "
+            "Чтобы ещё раз получить отчёт и файл, отправьте /release show ИДЕНТИФИКАТОР."
+        )
+    elif text == "/new":
         switch(db, route, job, job)
         db.execute("INSERT INTO activity(job) VALUES(?)", (job,))
         answer = "Новый разговор."

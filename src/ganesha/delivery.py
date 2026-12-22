@@ -172,7 +172,10 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
         )
         return 0
     if (
-        (row["actor"] == "owner" or row["kind"] == "coding")
+        (
+            row["actor"] == "owner"
+            or (row["actor"] == "control" and row["kind"] in ("coding", "answer"))
+        )
         and row["status"] != "uncertain"
         and row["current"] != row["generation"]
     ) or (row["kind"] == "menu" and job != row["menu"]):
@@ -314,7 +317,9 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
                 not current(db, outgoing.job)
                 and not db.execute(
                     """SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route WHERE i.id=?
-                   AND i.actor='owner' AND i.generation=r.generation AND i.status IN ('done','failed')""",
+                   AND (i.actor='owner' OR EXISTS (
+                        SELECT 1 FROM coding_notes n WHERE n.job=i.id AND n.kind='result'))
+                   AND i.generation=r.generation AND i.status IN ('done','failed')""",
                     (outgoing.job,),
                 ).fetchone()
             ):
@@ -417,6 +422,10 @@ def retry_delivery(
         WHERE i.id=? AND ((i.actor='owner' AND i.generation=r.generation AND
             (i.status='done' OR (i.status='failed' AND EXISTS(
              SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))))
+          OR (i.actor='control' AND i.generation=r.generation AND i.status='done' AND (
+              json_extract(i.payload,'$.text') GLOB '/release *' OR EXISTS(
+              SELECT 1 FROM coding_notes n JOIN coding c ON c.job=n.run
+              WHERE n.job=i.id AND n.kind='result' AND c.candidate IS NOT NULL)))
           OR (i.actor IN ('schedule','background') AND i.status IN ('done','failed','uncertain')
               AND EXISTS(SELECT 1 FROM runs x JOIN plans p ON p.id=x.plan
               WHERE x.job=i.id AND x.revision=p.revision AND p.state!='deleted'

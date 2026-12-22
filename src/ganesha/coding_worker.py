@@ -209,7 +209,11 @@ def finish(
         (state, body[:8000], changes, fingerprint, code, candidate, job),
     )
     coding.notice(
-        db, job, "result", title + ("\n" + (body if candidate else body[:1000]) if body else "")
+        db,
+        job,
+        "result",
+        title + ("\n" + (body if candidate else body[:1000]) if body else ""),
+        diff=changes if candidate else None,
     )
 
 
