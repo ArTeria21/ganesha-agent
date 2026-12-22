@@ -43,7 +43,7 @@ gh pr list --repo ArTeria21/ganesha-agent --state all --head "$BRANCH" --json nu
 
 ## 3. Проверить
 
-Сервер слабый. Запускай тест этой правки и ближайшие к ней, например `uv run --locked pytest tests/test_tools.py -k имя`, а также `uv run --locked ruff check .` и `uv run --locked ruff format --check .`. Полный pytest и mypy выполнит CI.
+Сервер слабый. Запускай тест этой правки и ближайшие к ней, например `uv run --locked pytest tests/test_tools.py -k имя`, а также `uv run --locked ruff check .` и `uv run --locked ruff format --check .`. Полный pytest и mypy выполнит CI. На всю работу даны одно ядро, 2 ГиБ памяти и 256 процессов. При нехватке памяти она обрывается целиком.
 
 Перед отправкой объедини ветку со свежей `main`.
 

@@ -1,6 +1,7 @@
 """Обновление владельцем из общей main. Git настоящий, systemd и проверка кода на подменах."""
 
 import asyncio
+import fcntl
 import os
 import subprocess
 import sys
@@ -127,6 +128,7 @@ def server(
     settings: Settings,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    server_limits: Path,
 ) -> Server:
     remote = Remote(tmp_path / "github", request.param)
     remote.commit("старое", {"docs/note": "до первой установки"})
@@ -236,6 +238,8 @@ def test_failed_start_and_explicit_retry(server: Server, run: Run) -> None:
         ("silent", "не подтвердила готовность"),
         ("dead", "не подтвердила готовность"),
         ("tests", "Сломан чат"),
+        ("busy", "Уже идёт"),
+        ("memory", "отложена, повторите позже"),
         ("terminal", "нужен терминал"),
     ],
 )
@@ -244,10 +248,12 @@ def test_refused_before_stop(
     run: Run,
     defect: str,
     message: str,
+    server_limits: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     remote, home, root, base = server.remote, server.home, server.root, server.base
+    other = (server_limits / "ganesha-heavy.lock").open("a")
     changes = {
         "schema": {"src/ganesha/schema.py": "VERSION = 2\n"},
         "gate": {"src/ganesha/rollout.py": "pass\n"},
@@ -288,9 +294,16 @@ def test_refused_before_stop(
         server.units.active = 0
     elif defect == "tests":
         monkeypatch.setattr(rehearsal, "run", Mock(side_effect=Invalid("Сломан чат")))
+    elif defect == "busy":
+        fcntl.flock(other, fcntl.LOCK_EX)
+    elif defect == "memory":
+        (server_limits / "meminfo").write_text("MemAvailable: 1000000 kB\n")
+    if defect in ("busy", "memory"):
+        # Отказ приходит до загрузки зависимостей.
+        monkeypatch.setattr(releases, "sync", Mock(side_effect=AssertionError("Рано")))
     ask = Mock(side_effect=AssertionError("Нечего подтверждать"))
     monkeypatch.setattr(update, "READY", 0)
-    if defect not in ("tests", "terminal"):
+    if defect not in ("tests", "terminal", "busy", "memory"):
         with pytest.raises(SystemExit) as failure:
             run(server, "update", "--check")
         output = capsys.readouterr()
@@ -300,6 +313,9 @@ def test_refused_before_stop(
         run(server, "update", answer=None if defect == "terminal" else ask)
     assert failure.value.code == 1 and message in capsys.readouterr().err
     ask.assert_not_called()
+    if defect in ("busy", "memory"):
+        assert "Подготовить и выпустить" in run(server, "update", "--check")
+    other.close()
     if defect == "pending":
         rollout.Journal(base.key).write(home)
     assert server.untouched()
