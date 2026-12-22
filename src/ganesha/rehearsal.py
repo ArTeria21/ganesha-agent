@@ -37,6 +37,7 @@ PROTECTED = {
     "telegram_sessions",
     "tools",
     "launcher",
+    "update",
     "schema",
     "installation",
     "config",
@@ -152,6 +153,13 @@ async def regressions(folder: Path, venv: Path) -> int:
     return int(result[1])
 
 
+async def quality(folder: Path, venv: Path) -> int:
+    await run(folder, venv, 180, "ruff", "check", "--no-cache", ".")
+    await run(folder, venv, 180, "ruff", "format", "--check", "--no-cache", ".")
+    await run(folder, venv, 480, "python", "-m", "mypy", "--cache-dir=/tmp/types")
+    return await regressions(folder, venv)
+
+
 def freeze(
     root: Path,
     base: Build,
@@ -204,11 +212,8 @@ async def verify(root: Path, base: Build, lab: Path, plan: Experiment) -> Result
         )
         after = await observe(folder, new_env, plan)
         require(after == plan.expected, f"Гипотеза не подтверждена. Получено {after}")
-        await run(folder, new_env, 180, "ruff", "check", "--no-cache", ".")
-        await run(folder, new_env, 180, "ruff", "format", "--check", "--no-cache", ".")
-        await run(folder, new_env, 480, "python", "-m", "mypy", "--cache-dir=/tmp/types")
+        now = await quality(folder, new_env)
         was = await regressions(old, env)
-        now = await regressions(folder, new_env)
         require(now >= was, "Пройдено меньше исходных тестов")
         item.checks.update(before=before, after=after, baseline=was, passed=now)
         return item

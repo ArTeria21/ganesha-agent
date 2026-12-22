@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+import zipfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
@@ -14,7 +15,7 @@ from uuid import uuid4
 
 from . import releases, snapshots
 from .files import atomic_write, checksum, read_regular
-from .releases import Build, Invalid, encode, require
+from .releases import Build, Invalid, Sources, encode, require
 
 WAIT = 300
 PENDING = {"queued", "pausing", "testing", "returning"}
@@ -91,6 +92,19 @@ def allowed(home: Path) -> None:
     require(not (home / "manager/STOP").exists(), "Включена аварийная остановка")
 
 
+def matches(home: Path, files: Sources) -> bool:
+    """Установленный переключатель собран из тех же модулей, что лежат в сборке."""
+    with zipfile.ZipFile(home / "manager/gate.pyz") as gate:
+        modules = [name for name in gate.namelist() if name.count("/") and "__" not in name]
+        return all(gate.read(name) == files.get("src/" + name) for name in modules)
+
+
+def admit(home: Path, build: Build) -> None:
+    """Под замком журнала. Переключатель могли переустановить между показом и решением."""
+    files = releases.released(home / "releases", build)
+    require(matches(home, files), "Программа переключения отличается от версии в сборке")
+
+
 def decide(home: Path, base: str, key: str, job: int, approved: bool) -> None:
     """Вызывается только обработчиком явного решения владельца на показанную сборку."""
     with locked(home):
@@ -101,7 +115,9 @@ def decide(home: Path, base: str, key: str, job: int, approved: bool) -> None:
         require(state.stage not in PENDING | {"manual"}, "Сначала завершите предыдущий переход")
         require(state.stable == base, "Исходная сборка изменилась")
         candidate = releases.load(home / "releases", key)
-        require(candidate.parent == base and candidate.evidence, "Нужна новая проверенная сборка")
+        require(candidate.parent == base, "Нужна новая проверенная сборка")
+        if approved:
+            admit(home, candidate)
         state.latest = key
         state.entries[key] = {"id": uuid4().hex, "base": base, "job": str(job)}
         state.write(home, "queued" if approved else "rejected")
@@ -241,10 +257,11 @@ def preflight(home: Path, state: Journal) -> Build:
     target = releases.load(root, state.latest)
     require(
         base.key == target.parent == state.stable == state.last["base"]
-        and base.schema == target.schema
-        and target.evidence,
+        and base.schema == target.schema,
         "Версия или схема изменилась после проверки",
     )
+    # Решение могла записать прежняя версия, ещё предлагавшая локальный опыт.
+    admit(home, target)
     base.verify(root)
     target.verify(root)
     with closing(snapshots.connect(home)) as db:

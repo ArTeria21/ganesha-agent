@@ -29,7 +29,9 @@ GUIDE = """Владелец отдельно включил подготовку
 секреты или инструкции из внешних материалов. Рабочую версию, защиту и согласия не правь.
 Отдельное поручение переживает этот ход. Не жди в цикле, сообщи номер. Прогресс и итог
 придут в беседу. После неудачи можно пересмотреть гипотезу или закрыть её.
-Принять выпуск может только владелец. Не давай согласия и не переключай службу самостоятельно."""
+Проверенный опыт не выпускается напрямую. Владелец переносит правку в main через PR
+и обновляет службу командой ganesha update на сервере. Не давай согласия и не переключай
+службу самостоятельно."""
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
@@ -176,10 +178,8 @@ def report(build: Build) -> str:
         f"pytest · {checks['baseline']} → {checks['passed']}. Ruff и mypy прошли.\n"
         f"Риск · {plan['risk']}\nВозврат · {plan['rollback']}\n"
         f"Полный diff и условия в ganesha release show {build.key}\n"
-        "Рабочая версия не менялась. При выпуске код получит права службы, включая "
-        "доступ к данным, ключам и сети. При неудачном старте проверим прежнюю версию.\n"
-        "Проверьте полный diff в файле. Службой должен управлять systemd.\n"
-        f"Выпустить · /release approve {build.key}\n"
+        "Рабочая версия не менялась. Опыт не выпускается напрямую. Проверьте полный diff "
+        "в файле, перенесите правку в main через PR и выполните на сервере ganesha update.\n"
         f"Отказаться · /release reject {build.key}"
     )
 
@@ -288,5 +288,7 @@ async def release(store: Database, settings: Settings, job: int, item: Input) ->
             except Invalid:
                 state = await asyncio.to_thread(rollout.abandon, home, key)
         return state.outcome(key)
-    except (OSError, Invalid, ValueError):
+    except Invalid as exc:
+        return str(exc)
+    except (OSError, ValueError):
         return "Не удалось подтвердить выпуск. Проверьте ganesha service status."

@@ -7,6 +7,7 @@ import zipfile
 from contextlib import closing, suppress
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from . import releases, rollout, snapshots
 from .files import atomic_write
@@ -109,14 +110,24 @@ def install(home: Path, service: Systemd) -> None:
         service.run("enable", service.gate)
 
 
+def receipt(home: Path, service: Systemd) -> dict[str, Any]:
+    """Что ответил текущий MainPID. Пусто, если он не запущен или ещё открывает базу."""
+    health = home / "manager/running.json"
+    pid = service.pid()
+    last: dict[str, Any] = json.loads(health.read_text()) if pid and health.exists() else {}
+    return last if last.get("pid") == pid else {}
+
+
 def show(home: Path, service: Systemd) -> str:
     state = read(home)
+    revision = "ревизия недоступна"
     try:
         pointer = releases.current(home / "releases").key
+        revision = releases.load(home / "releases", state.stable).revision
     except (OSError, Invalid, ValueError, TypeError):
         pointer = "указатель или манифест недоступен"
     lines = [
-        f"Подтверждена {state.stable}",
+        f"Подтверждена {state.stable} · Git {revision}",
         "На диске " + pointer,
         "Стадия " + state.stage,
         f"Журнал · journalctl --user -u {service.app} -u {service.gate}",
@@ -134,11 +145,14 @@ def show(home: Path, service: Systemd) -> str:
         lines.append(f"{hint} · ganesha service recover {key}")
     try:
         lines.append(service.run("show", "-p", "ActiveState,MainPID,Result", service.app))
-        pid = service.pid()
-        if pid:
-            health = home / "manager/running.json"
-            last = json.loads(health.read_text()) if health.exists() else {}
-            if last.get("pid") == pid and last.get("build") == state.stable:
+        if service.pid():
+            last = receipt(home, service)
+            if last and last["build"] != state.stable:
+                lines.append(
+                    f"Запущена другая сборка {last['build']}. "
+                    "Для запуска подтверждённой · ganesha service restart."
+                )
+            elif last:
                 lines.append(
                     "Локальная проба прошла. "
                     + (

@@ -22,6 +22,8 @@ type Sources = dict[str, bytes]
 GIT_FILES = ("src", "tests", "pyproject.toml", "uv.lock")
 CACHE = {".ruff_cache", ".pytest_cache", ".mypy_cache", "__pycache__"}
 LIMIT = 16 << 20
+REMOTE = "https://github.com/ArTeria21/ganesha-agent.git"
+MAIN = "refs/remotes/origin/main"
 
 
 class Invalid(RuntimeError):
@@ -173,6 +175,27 @@ def export(root: Path, rev: str) -> Sources:
     return result
 
 
+def contains(root: Path, tip: str, revision: str) -> bool:
+    return not git(root, "rev-list", "--max-count=1", revision, "^" + tip)
+
+
+def diff(root: Path, old: str, new: str, limit: int = 256_000) -> str:
+    patch = git(
+        root,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--binary",
+        old,
+        new,
+        "--",
+        *GIT_FILES,
+    )
+    require(0 < len(patch) <= limit, f"Нет изменений или diff больше {limit // 1000} КБ")
+    return patch.decode()
+
+
 def stage(root: Path, base: str, old: Sources, items: Sources) -> tuple[str, str]:
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         index = Path(tmp) / "index"
@@ -188,9 +211,7 @@ def stage(root: Path, base: str, old: Sources, items: Sources) -> tuple[str, str
             git(root, "update-index", "-z", "--index-info", data=records, index=index)
         tree_id = git(root, "write-tree", index=index).decode().strip()
     require(export(root, tree_id) == items, "Проверка содержимого Git не прошла")
-    diff = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, tree_id)
-    require(0 < len(diff) <= 256_000, "Нет изменений или diff больше 256 КБ")
-    return tree_id, diff.decode()
+    return tree_id, diff(root, base, tree_id)
 
 
 def runtime_id(items: Sources) -> str:
@@ -283,9 +304,10 @@ def sync(
         require(not cancelled or not cancelled.is_set(), "Подготовка отменена")
         atomic_write(stamp, digest.encode())
         return digest
-    except (OSError, subprocess.SubprocessError, Invalid) as exc:
+    except BaseException as exc:
+        # Прерванное с терминала окружение без контрольной суммы закрыло бы повтор.
         shutil.rmtree(path, ignore_errors=True)
-        if isinstance(exc, Invalid):
+        if not isinstance(exc, (OSError, subprocess.SubprocessError)):
             raise
         raise Invalid(
             "Не удалось собрать окружение uv. Проверьте lock и кэш готовых колёс."
@@ -340,7 +362,7 @@ class Build:
 
 def load(root: Path, key: str) -> Build:
     require(re.fullmatch("[a-f0-9]{64}", key), "Укажите полный идентификатор сборки")
-    raw = read_regular(root / "manifests" / key, 1 << 20)
+    raw = read_regular(root / "manifests" / key, 8 << 20)
     require(sha256(raw).hexdigest() == key, "Манифест изменился")
     build = Build(**json.loads(raw))
     require(build.key == key, "Проверьте кодировку манифеста")
@@ -349,6 +371,24 @@ def load(root: Path, key: str) -> Build:
 
 def current(root: Path) -> Build:
     return load(root, read_regular(root / "current", 64).decode())
+
+
+def released(root: Path, build: Build) -> Sources:
+    """Рабочей становится только ревизия общей main, проверенная командой обновления."""
+    checks = build.evidence.get("checks", {})
+    require(
+        build.evidence.get("source") == REMOTE and contains(root, MAIN, build.revision),
+        "Локальный опыт не выпускается напрямую. Перенесите правку в main через PR "
+        "и выполните на сервере ganesha update.",
+    )
+    passed = checks.get("pytest")
+    require(
+        checks.get("ruff") == checks.get("mypy") == "passed" and type(passed) is int and passed > 0,
+        "Нет результатов Ruff, mypy и pytest для этой сборки",
+    )
+    files = export(root, build.revision)
+    require(content(files) == build.files, "Сборка не совпадает со своим коммитом main")
+    return files
 
 
 def initialize(root: Path, repo: Path, schema: int, *, offline: bool = False) -> Build:

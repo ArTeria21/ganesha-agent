@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import zipfile
 from contextlib import closing, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -43,6 +44,8 @@ from ganesha.telegram import Text, save_packet
 from ganesha.tools import project_path
 
 base = base_fixture
+CHECKS = {"ruff": "passed", "mypy": "passed", "pytest": 2}
+RELEASE = {"source": releases.REMOTE, "checks": CHECKS}
 
 
 def initialize(home: Path, build: Build) -> None:
@@ -63,6 +66,10 @@ class Units(rollout.Systemd):
     def pid(self) -> int:
         return self.active
 
+    def answered(self, key: str) -> None:
+        data = {"pid": self.active, "build": key, "telegram": True}
+        rollout.save(self.home / "manager/running.json", releases.encode(data))
+
     def run(self, *args: str, check: bool = True, timeout: int = 90) -> str:
         assert args[1] == self.app
         self.actions.append(args[0])
@@ -79,9 +86,12 @@ class Units(rollout.Systemd):
             elif failure == "interrupted":
                 raise KeyboardInterrupt
             else:
-                reply = self.home / "manager" / (entry.last["nonce"] + ".ready")
                 b = releases.current(self.home / "releases")
-                atomic_write(reply, rollout.challenge(entry, b, self.pid() + int(failure == "pid")))
+                if entry.stage in ("testing", "returning"):
+                    reply = self.home / "manager" / (entry.last["nonce"] + ".ready")
+                    pid = self.pid() + int(failure == "pid")
+                    atomic_write(reply, rollout.challenge(entry, b, pid))
+                self.answered(b.key)
         return ""
 
 
@@ -90,7 +100,8 @@ async def candidate(settings: Settings, base: Build) -> Build:
     async with Database(settings.database, create=True) as db:
         await say(db, "Событие, которое сохраняется")
     initialize(settings.home, base)
-    target = replace(base, parent=base.key, evidence={"checked": True})
+    releases.git(settings.releases, "update-ref", releases.MAIN, base.revision)
+    target = replace(base, parent=base.key, evidence=RELEASE)
     releases.materialize(target.folder(settings.releases), base.verify(settings.releases))
     atomic_write(settings.releases / "manifests" / target.key, releases.encode(asdict(target)))
     return target
@@ -135,6 +146,57 @@ def test_before_pause(
     assert "stop" not in units.actions
     assert releases.current(settings.releases) == base
     assert rollout.read(home).stage == ("rejected" if defect == "decline" else "failed")
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("experiment", "ganesha update"),
+        ("branch", "ganesha update"),
+        ("unchecked", "Нет результатов"),
+        ("untested", "Нет результатов"),
+        ("tree", "не совпадает со своим коммитом"),
+        ("gate", "Программа переключения"),
+    ],
+)
+def test_only_checked_main_is_released(
+    settings: Settings, base: Build, candidate: Build, defect: str, message: str
+) -> None:
+    """Решение могла записать прежняя версия. Переключатель проверяет сборку сам, до остановки."""
+    home, root = settings.home, settings.releases
+    files = base.verify(root)
+    if defect == "experiment":
+        target = replace(candidate, evidence={"plan": {}, "checks": {"passed": 2}})
+    elif defect == "unchecked":
+        target = replace(candidate, evidence={"source": releases.REMOTE})
+    elif defect == "untested":
+        target = replace(candidate, evidence=RELEASE | {"checks": CHECKS | {"pytest": 0}})
+    elif defect == "tree":
+        files |= {PATH: b"other = 1\n"}
+        target = replace(candidate, files=releases.content(files))
+    elif defect == "gate":
+        target = candidate
+        with zipfile.ZipFile(home / "manager/gate.pyz", "w") as archive:
+            archive.writestr("ganesha/rollout.py", "old = True\n")
+    else:
+        tree = base.revision + "^{tree}"
+        commit = releases.git(root, "commit-tree", tree, "-p", base.revision, data=b"local")
+        target = replace(candidate, revision=commit.decode().strip())
+    if target != candidate:
+        releases.materialize(target.folder(root), files)
+        atomic_write(root / "manifests" / target.key, releases.encode(asdict(target)))
+    with pytest.raises(Invalid, match=message):
+        rollout.decide(home, base.key, target.key, 7, True)
+    state = rollout.read(home)
+    assert not state.entries
+    state.latest = target.key
+    state.entries[target.key] = {"id": "old", "base": base.key, "job": "7"}
+    state.write(home, "queued")
+    units = Units(home)
+    rollout.apply(home, units)
+    assert "stop" not in units.actions and releases.current(root) == base
+    state = rollout.read(home)
+    assert state.stage == "failed" and message in state.last["reason"]
 
 
 @pytest.mark.parametrize("defect", ["dead", "pid", "interrupted", "stop", "both", "return"])
@@ -216,6 +278,10 @@ async def test_exact_owner_decision_and_receipt(
     assert not rollout.read(home).entries
     first, item, status = await issue(store, settings, 2004, cmd)
     assert status == "queued"
+    assert "ganesha update" in await evolution.release(store, settings, first, item)
+    assert not rollout.read(home).entries
+    # Порядок решения в беседе проверяем отдельно от источника сборки.
+    monkeypatch.setattr(rollout, "admit", Mock())
 
     def switch(*args: str) -> str:
         state = rollout.read(home)
@@ -397,6 +463,7 @@ async def test_command_before_switch(
     )
     first, item, status = await issue(store, settings, 200, cmd)
     assert status == "queued"
+    monkeypatch.setattr(rollout, "admit", Mock())
     notify = Mock(side_effect=Invalid("unit"))
     monkeypatch.setattr(rollout.Systemd, "run", notify)
     if event == "decline":

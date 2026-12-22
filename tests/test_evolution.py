@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -37,6 +38,11 @@ from ganesha.schema import VERSION
 from ganesha.tools import Context
 
 PATH = "src/ganesha/label.py"
+# Переключатель сверяет свои модули со сборкой, поэтому в учебной поставке они настоящие.
+GATE = {
+    f"src/ganesha/{name}.py": Path(releases.__file__).with_name(name + ".py").read_bytes()
+    for name in ("launcher", "rollout", "snapshots", "files", "releases")
+}
 PLAN = Experiment(
     hypothesis="Выводить месяц с ведущим нулём",
     alternative="Это ошибка форматирования номера, память её не исправит",
@@ -86,7 +92,8 @@ def repo(path: Path, fmt: str = "sha1") -> str:
             "pyproject.toml": b'[project]\nname = "ganesha-agent"\ndependencies = []\n',
             "uv.lock": b"version = 1\npackage = []\n",
             "docs/note": b"external",
-        },
+        }
+        | GATE,
     )
     git("init", "-q", "--initial-branch=main", "--object-format=" + fmt)
     git("add", ".")
@@ -526,6 +533,23 @@ def test_managed_start_hint(
     monkeypatch.setattr(setup.Wizard, "run", lambda *_: None)
     setup.setup(Installation.load(settings.home), False)
     assert "release run" in capsys.readouterr().out
+
+
+def test_uv_interrupted_from_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "envs").mkdir()
+    program = tmp_path / "uv"
+    program.write_text(
+        '#!/bin/sh\nmkdir "$UV_PROJECT_ENVIRONMENT"\nkill -HUP $PPID\nexec sleep 30\n'
+    )
+    program.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
+    previous = signal.signal(signal.SIGHUP, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            releases.sync(tmp_path, tmp_path, "demo", offline=True)
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+    assert not list((tmp_path / "envs").iterdir())
 
 
 async def test_uv_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

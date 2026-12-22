@@ -393,6 +393,9 @@ def main() -> None:
     seed.add_argument("--offline", action="store_true")
     release.add_parser("show").add_argument("key", nargs="?", default="")
     release.add_parser("run", help="запуск проверенной версии в терминале")
+    commands.add_parser("update", help="обновить службу до общей main").add_argument(
+        "--check", action="store_true", help="сравнить с main без изменения службы"
+    )
     service = commands.add_parser("service", help="управление systemd --user").add_subparsers(
         dest="action", required=True
     )
@@ -507,6 +510,10 @@ def main() -> None:
             if not pairing.owner or not settings.telegram_bot_token:
                 raise RuntimeError("Сначала настройте отдельного бота и выполните ganesha pair.")
             print(launcher.command(home, "install"))
+        elif args.command == "update":
+            from .update import update
+
+            update(home, check=args.check)
         elif args.command == "setup":
             from .setup import setup
 
@@ -535,6 +542,10 @@ def main() -> None:
             parser.exit(
                 130,
                 "Настройка прервана. Применённые изменения сохранены.\n",
+            )
+        if args.command == "update":
+            parser.exit(
+                130, "Прервано. Принятое решение и версию покажет ganesha service status.\n"
             )
         parser.exit(130, "Прервано. Для продолжения локальной работы выполните ganesha continue.\n")
     except Exception as error:  # noqa: BLE001 — сервис может включить токен в текст ошибки
