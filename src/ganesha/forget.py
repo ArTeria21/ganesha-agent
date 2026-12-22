@@ -325,6 +325,8 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
             remove(db, number)
         db.execute("DELETE FROM plan_inputs WHERE job=?", (job,))
         forget_run(db, job)
+        db.execute("UPDATE runs SET note=NULL WHERE job=?", (job,))
+        db.execute("DELETE FROM findings WHERE job=?", (job,))
         db.execute("DELETE FROM delegations WHERE job=?", (job,))
         db.execute("DELETE FROM peer_inputs WHERE job=?", (job,))
         db.execute("DELETE FROM mcp_bindings WHERE job=?1 OR source=?1", (job,))

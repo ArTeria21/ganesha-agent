@@ -10,11 +10,11 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart, UserPromptPart
 
-from . import mcp_tools, research, skills, sources
+from . import background, mcp_tools, research, skills, sources
 from .config import Settings
 from .context import snapshot
 from .context_request import ask
-from .costs import Unavailable
+from .costs import Budget, Unavailable
 from .db import Database
 from .direct import Direct, Router
 from .inbox import Input
@@ -290,6 +290,14 @@ async def invoke(
                         lambda db: complete(db, ctx.job, turn, index, "unknown", UNCERTAIN)
                     )
                 raise
+            except Budget:
+                if ctx.message.actor == "background" and effect == "read":
+                    await ctx.store.execute(
+                        "UPDATE calls SET state='pending' WHERE turn=? AND ordinal=? AND state='started'",
+                        turn,
+                        index,
+                    )
+                raise
             except Rejected as exc:
                 state, result = "rejected", str(exc)
             except ToolFailure as exc:
@@ -327,8 +335,10 @@ class Engine:
 
     async def run(self, job: int) -> None:
         payload = await self.store.run(lambda db: claim(db, job))
-        if payload is None:
-            return
+        if payload is not None:
+            await self.run_claimed(job, payload)
+
+    async def run_claimed(self, job: int, payload: str) -> None:
         try:
             async with asyncio.TaskGroup() as group:
                 worker = group.create_task(self._execute(job, payload))
@@ -349,12 +359,21 @@ class Engine:
     async def _execute(self, job: int, payload: str) -> None:
         try:
             message = Input.model_validate_json(payload)
-            if message.actor != "owner":
+            if message.actor == "background":
+                from .scheduler import current
+
+                if not await self.store.run(lambda db: current(db, job)):
+                    raise PermissionError
+            elif message.actor != "owner":
                 raise PermissionError
 
             async def review(prompt: str, data: str) -> str:
                 model = (
-                    await self.model.select(job) if isinstance(self.model, Router) else self.model
+                    await self.model.select(
+                        job, "background" if message.actor == "background" else "chat"
+                    )
+                    if isinstance(self.model, Router)
+                    else self.model
                 )
                 response = await model.request(
                     [ModelRequest(parts=[SystemPromptPart(prompt), UserPromptPart(data)])], []
@@ -364,13 +383,16 @@ class Engine:
                 return response.text
 
             ctx = Context(self.settings, self.store, job, message, review=review)
-            if self.download:
+            if self.download and message.actor == "owner":
                 await prepare_media(ctx, self.download)
             await self._loop(ctx)
         except asyncio.CancelledError:
             raise  # Остановка службы. На старте recover разбирает фактическую стадию.
         except sqlite3.Error:
             raise
+        except Budget as issue:
+            reason = str(issue)
+            await self.store.run(lambda db: background.wait_budget(db, job, reason))
         except Unavailable as issue:
             reason = str(issue)
             await self.store.run(lambda db: finish(db, job, "failed", reason))
@@ -380,7 +402,8 @@ class Engine:
 
     async def _loop(self, ctx: Context) -> None:
         job = ctx.job
-        tools = {t.name: t for t in self.tools}
+        wake = ctx.message.actor == "background"
+        tools = background.tools(self.tools) if wake else {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
         if "read_skill" in tools:
             await self.store.run(lambda db: skills.options(db, job, tools))
@@ -427,23 +450,42 @@ class Engine:
                 if current != attached:
                     tools = await asyncio.to_thread(mcp_tools.attach, base, servers)
                     attached = current
+            if wake:
+                await self.store.run(lambda db: background.ensure_enabled(db, self.settings))
             call = await self.store.run(lambda db: pending(db, job))
             if call:
                 _, index, effect, group = call
                 tool = tools.get(group[index].tool_name)
                 if effect == "write" and tool and tool.serialize:
+                    if wake:
+                        # Прежде чем занять очередь изменений, уступаем работающему диалогу.
+                        while True:
+                            changed = self.store.changed
+                            if not await self.store.rows(
+                                "SELECT 1 FROM inbox WHERE actor='owner' AND status='running' LIMIT 1"
+                            ):
+                                break
+                            await changed.wait()
                     async with self.store.writes:
                         await invoke(ctx, tools, *call)
                 else:
                     await invoke(ctx, tools, *call)
                 continue
-            model = await self.model.select(job) if isinstance(self.model, Router) else self.model
-            media, heard = await media_content(ctx, model.name) if self.download else ({}, ())
+            model = (
+                await self.model.select(job, "background" if wake else "chat")
+                if isinstance(self.model, Router)
+                else self.model
+            )
+            media, heard = (
+                await media_content(ctx, model.name) if self.download and not wake else ({}, ())
+            )
             guide = (
                 await self.store.run(lambda db: skills.guide(db, job))
                 if "read_skill" in tools
                 else ""
             )
+            if wake:
+                guide += "\n\n" + await self.store.run(lambda db: background.guide(db, job))
             snap = await self.store.run(
                 partial(
                     snapshot,
@@ -453,6 +495,7 @@ class Engine:
                     now=now,
                     instructions=(instructions + "\n\n" + guide).strip(),
                     media=media,
+                    role="wake" if wake else "direct",
                 )
             )
             if "open_source" in tools and (pictures := await sources.screenshots(ctx)):

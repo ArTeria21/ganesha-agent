@@ -15,6 +15,10 @@ class Unavailable(RuntimeError):
     """Диагноз для владельца без исходных исключений и секретов провайдера."""
 
 
+class Budget(Unavailable):
+    """Резерв отклонён до обращения к провайдеру."""
+
+
 def micros(dollars: Decimal) -> int:
     if dollars < 0 or not dollars.is_finite():
         raise ValueError("Некорректная стоимость")
@@ -38,6 +42,13 @@ def reserve(
         raise Unavailable("Неизвестный профиль расходов.")
     if profile == "live" and model not in {m.strip() for m in settings.live_tests.split(",")}:
         raise Unavailable("Для этой пробы нет разрешения в GANESHA_LIVE_TESTS.")
+    if profile == "background" and job is not None:
+        # В том числе при продолжении оплачиваемого шага внутри research_python.
+        from .routing import selected
+
+        route = selected(db, settings, profile)
+        if not route or (not model.startswith("parallel:") and model != route):
+            raise Unavailable("Модель фона выключена или изменилась.")
     subscription = model.startswith("openai-codex:")
     if subscription:
         upper = 0
@@ -60,7 +71,7 @@ def reserve(
             (profile,),
         ).fetchone()
         if pending or spent + upper > int(limit * UNIT):
-            raise Unavailable("Не хватает лимита расходов с учётом уже зарезервированных запросов.")
+            raise Budget("Не хватает лимита расходов с учётом уже зарезервированных запросов.")
     result = db.execute(
         "INSERT INTO costs(job,profile,model,ceiling) VALUES (?,?,?,?)",
         (job, profile, model, upper),

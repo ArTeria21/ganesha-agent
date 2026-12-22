@@ -279,6 +279,7 @@ async def test_program_limits_and_cancel(
 async def test_read_budget_and_no_implicit_retry(
     settings: Settings, store: Database, provider: Provider
 ) -> None:
+    settings.background_model = "openai:night"
     ctx = await context(settings, store, background=True)
     with pytest.raises(ToolFailure):
         await Search(**ASK).execute(ctx)

@@ -202,6 +202,7 @@ def receive(
         return
     if text == "/new":
         switch(db, route, job, job)
+        db.execute("INSERT INTO activity(job) VALUES(?)", (job,))
         answer = "Новый разговор."
     elif match := re.fullmatch(r"/stop(?: (all|[1-9]\d{0,17}))?", text):
         answer = stop_request(db, route, job, match[1])

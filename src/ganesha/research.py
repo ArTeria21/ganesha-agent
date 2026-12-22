@@ -15,7 +15,7 @@ from pydantic import Field, ValidationError
 
 from . import parallel, sources
 from .config import Settings
-from .costs import Unavailable, reserve, settle_cost
+from .costs import Budget, Unavailable, reserve, settle_cost
 from .db import Database
 from .parallel import Data, Pages, Query
 from .public_web import TextPage, fetch, public_url
@@ -138,6 +138,12 @@ async def run(ctx: Context, operation: str, body: Data, refresh: bool = False) -
         try:
             visit = await ctx.store.run(lambda db: sources.begin(db, ctx, operation, body, refresh))
         except Unavailable as issue:
+            if (
+                isinstance(issue, Budget)
+                and ctx.turn is not None
+                and ctx.message.actor == "background"
+            ):
+                raise
             raise ToolFailure(str(issue)) from None
         try:
             items: list[Data] = []
@@ -267,6 +273,7 @@ async def program(ctx: Context, code: str) -> str:
     writes: dict[str, str] = {}
     printed: list[str] = []
     attempts: dict[str, asyncio.Task[Data]] = {}
+    budget: list[Budget] = []
     used = 0
 
     def emit(stream: str, text: str) -> None:
@@ -296,6 +303,9 @@ async def program(ctx: Context, code: str) -> str:
             async def fetch_items() -> Data:
                 try:
                     return await run(ctx, operation, body, tool.fresh)
+                except Budget as issue:
+                    budget.append(issue)
+                    return {"items": [], "found": 0, "error": str(issue)}
                 except ToolFailure as exc:
                     return {"items": [], "found": 0, "error": str(exc)}
                 except Exception:  # noqa: BLE001 — гость может перехватить исключение хоста
@@ -354,6 +364,8 @@ async def program(ctx: Context, code: str) -> str:
             value = await session.feed_run(code, external_lookup=callbacks, print_callback=emit)
             result = compact(value)
     except Exception as exc:  # noqa: BLE001 — граница одноразового рабочего процесса
+        if budget:
+            raise budget[0] from None
         error = exc.exceptions[0] if isinstance(exc, ExceptionGroup) else exc
         if isinstance(error, (MontyRuntimeError, MontySyntaxError, MontyTypingError)):
             detail = str(error)[:1000]
@@ -363,6 +375,9 @@ async def program(ctx: Context, code: str) -> str:
         raise ToolFailure(
             f"Ошибка программы ({type(error).__name__}). К ранее сохранённым данным можно вернуться."
         ) from None
+    # При возобновлении previous_reads вернёт оплаченные материалы именно этого шага.
+    if budget:
+        raise budget[0]
     if writes:
 
         def persist(db: sqlite3.Connection) -> None:

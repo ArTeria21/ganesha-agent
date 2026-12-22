@@ -32,6 +32,7 @@ NANO_TOOLS = frozenset(
         "open_media",
         "remember_voice",
         "open_source",
+        "background_result",
         "read_file",
         "write_file",
         "shell",

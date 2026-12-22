@@ -203,9 +203,10 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
            WHERE o.route=? AND o.part>=0 AND i.actor IN ('control','schedule','background')
              AND i.source!='progress'
              AND ((o.state='sent' AND o.delivered>=?)
-                  OR (o.job>? AND o.state IN ('sending','unknown'))
+                  OR (o.state IN ('sending','unknown','verified') AND
+                      (o.attempted>=? OR (o.attempted IS NULL AND o.job>?)))
                   OR (o.job>? AND i.actor='control' AND json_extract(i.payload,'$.text')='/jobs'))""",
-            (item.route, seen.first, shown, shown),
+            (item.route, seen.first, seen.first, shown, shown),
         ).fetchone()
     ):
         return

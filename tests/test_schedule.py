@@ -638,8 +638,11 @@ async def test_backup_before_forgotten_retry(settings: Settings) -> None:
         assert len(await advance(db, alarm)) == 1
 
 
+@pytest.mark.parametrize(
+    ("code", "states"), [(200, ["sent"]), (0, ["unknown"]), (403, ["failed", "pending"])]
+)
 async def test_one_delivered_alert_survives_plan_delete(
-    settings: Settings, store: Database
+    settings: Settings, store: Database, code: int, states: list[str]
 ) -> None:
     setup(settings)
     account = profile(settings)
@@ -648,10 +651,12 @@ async def test_one_delivered_alert_survives_plan_delete(
     await issue(store, settings, kind="google_access", body=account, rule="every 2h")
     [(job, _)] = await advance(store, START + 3600)
     await store.run(lambda c: scheduler.complete(c, job, START + 3600, "access", "Войдите снова"))
-    await deliver(Wire().bot, store, ADDRESS, ROUTE)
+    wire = Wire()
+    wire.errors = [code]
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
     await issue(store, settings, action="delete", number=1, revision=1)
     [(other, _)] = await advance(store, START + 7200)
     await store.run(lambda c: scheduler.complete(c, other, START + 7200, "access", "Войдите снова"))
-    assert [r[0] for r in await store.rows("SELECT state FROM outbox")] == ["sent"]
+    assert [r[0] for r in await store.rows("SELECT state FROM outbox ORDER BY job")] == states
     await issue(store, settings, action="delete", number=2, revision=1)
     assert not await store.rows("SELECT * FROM runs WHERE alert_profile IS NOT NULL")

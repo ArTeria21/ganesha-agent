@@ -7,7 +7,7 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, PositiveInt
 
-from . import google_api
+from . import background, google_api
 from .config import Settings
 from .inbox import Input, insert
 from .recall import Data, text
@@ -15,13 +15,17 @@ from .timetable import ONCE, local, next_due, timezone
 from .tools import Context, Rejected, TransactionTool
 from .work import finish
 
-GUIDE = """Для напоминаний и проверки доступа по прямой просьбе владельца используй schedule_job.
+GUIDE = """По просьбе владельца используй schedule_job. reminder напомнит без модели, task выполнит
+открытое поручение на модели фона, wake даст Ganesha собственное время с заданным интервалом.
+Для task и wake укажи в body цель и когда прислать сообщение. В фоне доступны заметки, календарь
+на чтение, рабочая среда и веб. Никаких почтовых поручений в фоне, даже через помощника.
+Не обещай результат до проверки условий. Сообщения приходят в тему создания.
 Это работа Ganesha в Telegram, она не меняет календарь. Для google_access сначала возьми точный ID
 профиля из google_accounts. Проверка только обновляет доступ, писем не читает. Не планируй работу с почтой.
 Разовый срок — местная дата со временем ISO. Календарное правило — пять числовых полей cron.
 Интервал every 30m отсчитывается от окончания. Перед правкой узнай номер и revision через scheduled_jobs.
 Назови номер и ближайший местный срок. Запуск вручную ставится в очередь, результат смотри в истории."""
-type Kind = Literal["reminder", "google_access"]
+type Kind = Literal["reminder", "google_access", "task", "wake"]
 
 
 def get(db: sqlite3.Connection, number: int) -> sqlite3.Row:
@@ -52,14 +56,15 @@ def enqueue(
     if db.execute("SELECT 1 FROM runs WHERE plan=? AND ended IS NULL", (plan["id"],)).fetchone():
         raise Rejected("Задание уже выполняется или ожидает запуска.")
     slot = f"manual:{manual}" if manual else f"due:{due}"
+    model = plan["kind"] in background.KINDS
     job, fresh = insert(
         db,
-        "timer",
+        "background" if model else "timer",
         Input(
-            actor="schedule",
+            actor="background" if model else "schedule",
             route=f"plan:{plan['id']}",
             external_id=f"{plan['id']}:{plan['revision']}:{slot}",
-            text=plan["title"],
+            text=plan["body"] if model else plan["title"],
         ),
     )
     if not fresh:
@@ -71,8 +76,15 @@ def enqueue(
         db.execute("UPDATE plans SET next_at=NULL WHERE id=?", (plan["id"],))
     db.execute("UPDATE inbox SET session=id WHERE id=?", (job,))
     db.execute(
-        "INSERT INTO runs(job,plan,revision,due,manual) VALUES (?,?,?,?,?)",
-        (job, plan["id"], plan["revision"], due, manual),
+        "INSERT INTO runs(job,plan,revision,due,manual,frontier) VALUES (?,?,?,?,?,?)",
+        (
+            job,
+            plan["id"],
+            plan["revision"],
+            due,
+            manual,
+            background.frontier(db, plan["cursor"]) if plan["kind"] == "wake" else None,
+        ),
     )
     return job
 
@@ -89,7 +101,7 @@ def revoke(db: sqlite3.Connection, number: int, now: int) -> None:
         )
     db.execute(
         """UPDATE runs SET alert_profile=NULL WHERE plan=? AND job IN
-                    (SELECT job FROM outbox WHERE state='pending')""",
+                    (SELECT job FROM outbox WHERE state IN ('pending','failed'))""",
         (number,),
     )
     db.execute(
@@ -118,14 +130,19 @@ def remove(db: sqlite3.Connection, number: int) -> None:
 def details(db: sqlite3.Connection, row: sqlite3.Row, *, history: bool = False) -> Data:
     plan = dict(row)
     zone, due = row["zone"], row["next_at"]
-    del plan["template"]
+    del plan["template"], plan["cursor"]
+    if row["kind"] in background.KINDS:
+        plan["profile"] = "background"
     plan["next_at"] = local(due, zone) if due else None
     if history:
         plan["history"] = [
             dict(item)
             for item in db.execute(
                 """SELECT r.job AS run_job,r.revision,r.due,r.manual IS NOT NULL AS manual,
-                    r.started,r.ended,r.attempts,r.outcome,i.status,i.answer,
+                    r.started,r.ended,r.attempts,r.outcome,r.note,i.status,substr(i.answer,1,1000) AS answer,
+                    (SELECT group_concat(DISTINCT model) FROM costs WHERE job=i.id) AS services,
+                    (SELECT group_concat(DISTINCT c.name) FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=i.id AND c.state='done') AS used,
+                    (SELECT group_concat(id) FROM findings WHERE job=i.id) AS findings,
                     (SELECT group_concat(state) FROM outbox WHERE job=i.id AND part>=0) AS delivery
                     FROM runs r JOIN inbox i ON i.id=r.job
                     WHERE plan=? AND i.status!='forgotten' ORDER BY r.job DESC LIMIT 10""",
@@ -176,7 +193,7 @@ class ScheduleJob(TransactionTool):
     body: str | None = Field(
         default=None,
         max_length=4000,
-        description="Текст напоминания или ID профиля для google_access",
+        description="Текст напоминания, цель фонового хода или ID профиля для google_access",
     )
     rule: str | None = Field(
         default=None,
@@ -226,6 +243,14 @@ class ScheduleJob(TransactionTool):
                     raise Rejected("Для изменения параметров используйте edit.")
                 if self.action == "run":
                     assert job
+                    if row["kind"] in background.KINDS:
+                        background.check_model(db, settings)
+                        if waiting := db.execute(
+                            """UPDATE runs SET retry_at=0 WHERE plan=? AND outcome='budget'
+                                 AND ended IS NULL RETURNING job""",
+                            (row["id"],),
+                        ).fetchone():
+                            return {**details(db, row), "queued": waiting[0]}
                     launch = enqueue(db, row, now, job)
                     return {**details(db, row), "queued": launch}
                 return control(db, row, self.action, now)
@@ -244,8 +269,22 @@ class ScheduleJob(TransactionTool):
         title = self.title
         if title is None:
             title = old.get("title", "")
-            if row and kind == "reminder" and title == automatic_title(row["body"]):
+            if row and kind != "google_access" and title == automatic_title(row["body"]):
                 title = ""
+        if kind in background.KINDS:
+            background.check_model(db, settings)
+            if kind == "wake":
+                from .timetable import INTERVAL
+
+                if not INTERVAL.fullmatch(rule):
+                    raise Rejected("Задайте интервал собственного времени, например every 2h.")
+                if (
+                    not row
+                    and db.execute(
+                        "SELECT 1 FROM plans WHERE kind='wake' AND state!='deleted'"
+                    ).fetchone()
+                ):
+                    raise Rejected("Собственное время уже настроено. Измените задание через /jobs.")
         if kind == "google_access" and (not row or self.body is not None):
             if not re.fullmatch(r"[a-f0-9]{24}", body):
                 raise Rejected("Укажите ID профиля из google_accounts.")
@@ -284,6 +323,12 @@ class ScheduleJob(TransactionTool):
                 (title, kind, body, rule, zone, route, due, template),
             ).lastrowid
             assert number
+            if kind == "wake":
+                db.execute(
+                    "UPDATE plans SET cursor=(SELECT max(cursor) FROM plans WHERE kind='wake') WHERE id=?",
+                    (number,),
+                )
+                background.seed(db)
         if job:
             db.execute("INSERT OR IGNORE INTO plan_inputs(plan,job) VALUES (?,?)", (number, job))
         return details(db, get(db, number))
@@ -328,6 +373,8 @@ HELP = """Управление заданиями
 /jobs delete 3 · удалить
 /jobs remind every 2h | Размяться
 /jobs check 0 9 * * * | ID профиля Google
+/jobs task 0 18 * * 5 | Проверь афишу, сообщи о новых занятиях
+/jobs wake every 2h | Собственное время
 Можно и обычными словами, например «Напомни завтра в девять позвонить Анне»."""
 
 
@@ -367,14 +414,25 @@ def menu(db: sqlite3.Connection, settings: Settings, route: str, job: int, words
                 when = local(launch["due"], plan["zone"])
                 what = "вручную" if launch["manual"] else "по расписанию"
                 delivery = f" · доставка {launch['delivery']}" if launch["delivery"] else ""
+                info = " · ".join(str(launch[k]) for k in ("services", "used", "note") if launch[k])
+                if launch["started"] and launch["ended"]:
+                    info += f" · {launch['ended'] - launch['started']} с"
+                if launch["findings"]:
+                    info += f" · находки №{launch['findings']}"
                 lines.append(
-                    f"{when} · {what} · {launch['run_job']} · {launch['outcome'] or launch['status']}{delivery}\n{launch['answer'] or ''}"
+                    f"{when} · {what} · {launch['run_job']} · {launch['outcome'] or launch['status']}{delivery}\n{info}\n{launch['answer'] or ''}"
                 )
             return "\n".join(lines)
-        if new := re.fullmatch(r"(remind|check) +([^|]+)\|(.+)", words, re.DOTALL):
+        if new := re.fullmatch(r"(remind|check|task|wake) +([^|]+)\|(.+)", words, re.DOTALL):
+            modes: dict[str, Kind] = {
+                "remind": "reminder",
+                "check": "google_access",
+                "task": "task",
+                "wake": "wake",
+            }
             change = ScheduleJob(
                 action="create",
-                kind="reminder" if new[1] == "remind" else "google_access",
+                kind=modes[new[1]],
                 rule=new[2],
                 body=new[3],
             )

@@ -11,7 +11,7 @@ import time
 from contextlib import closing
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import Settings
 from .costs import Unavailable
@@ -29,6 +29,9 @@ from .installation import (
 from .json_data import json_object
 from .routing import payment, split_model
 from .terminal import Terminal, printable
+
+if TYPE_CHECKING:
+    from .schedule import ScheduleJob
 
 LABELS = KEYS | {
     "mcp_tokens": "Ключи MCP",
@@ -480,8 +483,7 @@ class Wizard:
     def daily_access(self) -> None:
         from .google_api import profile_id
         from .google_auth import accounts
-        from .schedule import ScheduleJob, describe
-        from .tools import ToolFailure
+        from .schedule import ScheduleJob
 
         settings = self.settings
         found = list(accounts(settings.home).items())
@@ -515,10 +517,51 @@ class Wizard:
         ):
             return
 
-        async def create() -> str:
-            change = ScheduleJob(
-                action="create", kind="google_access", body=key, rule=f"{m} {h} * * *"
+        self.template(
+            ScheduleJob(action="create", kind="google_access", body=key, rule=f"{m} {h} * * *"),
+            "google:" + key,
+        )
+
+    def own_time(self) -> None:
+        from .schedule import ScheduleJob
+        from .timetable import INTERVAL
+
+        model = self.model("background")
+        if not self.choices.owner or not model:
+            self.screen.pause("Сначала подключите Telegram и выберите модель фона.")
+            return
+        interval = (
+            self.screen.field(
+                "Собственное время",
+                "Интервал от окончания хода, например 2h или 30m. Enter оставит всё как есть.",
             )
+            or ""
+        ).strip()
+        if not interval:
+            return
+        rule = "every " + interval
+        if not INTERVAL.fullmatch(rule):
+            self.screen.pause("Укажите число и единицу времени, например 2h.")
+            return
+        if self.screen.confirm(
+            "Создать задание",
+            f"{model} · {payment(model)} · интервал {interval} · лимит платного фона {self.settings.background_budget_usd} USD за сутки",
+            "Видны общая память и история. Разрешены рабочая среда, календарь на чтение и веб. Работа с почтой запрещена.",
+            "Находки придут в личку. Для отдельной темы создайте задание в ней через /jobs wake.",
+            action="Создать",
+        ):
+            self.template(
+                ScheduleJob(action="create", kind="wake", body="Собственное время", rule=rule),
+                "own-time",
+            )
+
+    def template(self, change: "ScheduleJob", key: str) -> None:
+        from .schedule import describe
+        from .tools import ToolFailure
+
+        settings = self.settings
+
+        async def create() -> str:
             async with Database(settings.database) as store:
 
                 def apply(db: sqlite3.Connection) -> str:
@@ -527,9 +570,7 @@ class Wizard:
                     if current(db) != self.choices:
                         raise Unavailable("Установка изменилась. Выберите задание заново.")
                     return describe(
-                        change.change(
-                            db, settings, "local", None, int(time.time()), template="google:" + key
-                        )
+                        change.change(db, settings, "local", None, int(time.time()), template=key)
                     )
 
                 return await store.run(apply)
@@ -554,11 +595,15 @@ class Wizard:
                 "Проба беседы · " + payment(route),
                 "Войти в Codex CLI · исполнитель",
                 "Расписание · проверять доступ Google раз в сутки",
+                "Расписание · собственное время Ganesha",
             ],
             *connected(current, self.choices),
             "Для входа нужен приватный терминал.",
         )
         if n is None:
+            return
+        if n == 6:
+            self.own_time()
             return
         if n == 5:
             self.daily_access()

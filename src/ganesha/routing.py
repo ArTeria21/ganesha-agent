@@ -164,6 +164,8 @@ def model_menu(db: sqlite3.Connection, settings: Settings, args: str) -> str:
         ON CONFLICT(profile) DO UPDATE SET model=excluded.model""",
         (profile, route),
     )
+    if profile == "background" and route:
+        db.execute("UPDATE runs SET retry_at=0 WHERE outcome='budget' AND ended IS NULL")
     if not route:
         return "Модель фона выключена."
     title = "Фон" if profile == "background" else "Беседа"

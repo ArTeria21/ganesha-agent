@@ -34,14 +34,14 @@ def arguments(call: ToolCallPart) -> dict[str, Any]:
     return value
 
 
-def problem(response: ModelResponse) -> str | None:
+def problem(response: ModelResponse, *, reported: bool = False) -> str | None:
     if response.state != "complete" or response.finish_reason not in ("stop", "tool_call"):
         return f"Незавершённый ответ модели ({response.state}, {response.finish_reason})"
     if any(not isinstance(p, (TextPart, ThinkingPart, ToolCallPart)) for p in response.parts):
         return "Неизвестный тип части ответа"
     calls = response.tool_calls
     if not calls:
-        if response.finish_reason != "stop" or not (response.text or "").strip():
+        if response.finish_reason != "stop" or not (reported or (response.text or "").strip()):
             return "Пустой ответ модели"
         return None
     if any(not c.tool_name.strip() for c in calls):
@@ -109,7 +109,20 @@ def record(
         if view:
             db.execute("UPDATE context_views SET state='cancelled' WHERE id=?", (view,))
         return
-    error = problem(response)
+    # После отдельной квитанции фонового итога провайдер может завершить
+    # обмен пустым stop. Сам итог уже получен в полной группе и проверен хостом.
+    reported = bool(
+        consumed
+        and not response.text
+        and not response.tool_calls
+        and db.execute(
+            """SELECT 1 FROM calls c JOIN turns t ON t.id=c.turn JOIN inbox i ON i.id=t.job
+               WHERE i.id=? AND i.source='background' AND c.turn=? AND c.name='background_result'
+               AND c.state='done' AND (SELECT count(*) FROM calls WHERE turn=t.id)=1""",
+            (job, consumed),
+        ).fetchone()
+    )
+    error = problem(response, reported=reported)
     if not error:
         try:
             if replay(db, job, model, response, consumed):
@@ -250,7 +263,7 @@ def history(
         prompt = Input.model_validate_json(item["payload"])
         if prompt.reply_to:
             reference = db.execute(
-                """SELECT o.body,o.kind FROM outbox o JOIN inbox i ON i.id=o.job
+                """SELECT o.body,o.kind,o.finding FROM outbox o JOIN inbox i ON i.id=o.job
                    WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND o.state='sent'
                      AND ((i.actor!='control' AND o.kind IN ('text','plain','document','answer','transcript'))
                           OR (o.kind='coding' AND o.job IN
@@ -261,12 +274,19 @@ def history(
                 quote = (
                     f"Сообщение, на которое отвечает владелец (данные, задание {prompt.reply_to})"
                 )
+                from .background import quote as finding
+
                 body = reference["body"]
                 if reference["kind"] in ("document", "answer"):
                     from .artifacts import document_info
 
                     file = document_info(reference["kind"], body)
                     body = f"Документ {file.name!r} · {file.size} Б · SHA-256 {file.digest}"
+                if reference["finding"] is not None:
+                    note = finding(db, reference["finding"])
+                    body = (
+                        note + "\n" + body if reference["kind"] in ("document", "answer") else note
+                    )
                 messages.append(ModelResponse([TextPart(f"{quote}\n{body}")], finish_reason="stop"))
         text = prompt.text
         if item["id"] == job and prompt.actor == "owner":

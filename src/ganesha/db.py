@@ -69,7 +69,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             "SELECT turn,ordinal,call_id,name,effect,state,result,action,resolution,target,requested,reused FROM calls LIMIT 0"
         )
         db.execute(
-            "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup,delivered FROM outbox LIMIT 0"
+            "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup,delivered,attempted,finding FROM outbox LIMIT 0"
         )
         db.execute("SELECT singleton,bot,owner,paired_message,received FROM telegram LIMIT 0")
         db.execute("SELECT route,session,generation,menu,choices FROM routes LIMIT 0")
@@ -114,11 +114,13 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
             "SELECT job,root,peer,binding,remote,context,method,message_id,state,result FROM delegations LIMIT 0"
         )
         db.execute("SELECT job,remote,context,fingerprint,waiting FROM peer_inputs LIMIT 0")
-        db.execute("""SELECT id,revision,title,kind,body,rule,zone,route,next_at,state,template
+        db.execute("""SELECT id,revision,title,kind,body,rule,zone,route,next_at,state,template,cursor
                           FROM plans LIMIT 0""")
         db.execute("SELECT plan,job FROM plan_inputs LIMIT 0")
+        db.execute("SELECT seq,job FROM activity LIMIT 0")
+        db.execute("SELECT id,job,subject,facts,sources,body,expires,venue FROM findings LIMIT 0")
         db.execute(
-            "SELECT job,plan,revision,due,manual,started,ended,attempts,retry_at,outcome,alert_profile FROM runs LIMIT 0"
+            "SELECT job,plan,revision,due,manual,started,ended,attempts,retry_at,outcome,alert_profile,frontier,note FROM runs LIMIT 0"
         )
         with db:
             check_fts(db)

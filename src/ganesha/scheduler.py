@@ -4,8 +4,9 @@ import asyncio
 import sqlite3
 import time
 from functools import partial
+from typing import TYPE_CHECKING, NamedTuple
 
-from . import google_api
+from . import background, google_api
 from .config import Settings
 from .db import Database
 from .schedule import enqueue, get
@@ -13,7 +14,10 @@ from .timetable import ONCE, local, next_due, timezone
 from .tools import Rejected, ToolFailure
 from .work import active, claim, finish, settle
 
-RUN = """SELECT r.*,p.title,p.kind,p.body,p.zone,p.route,
+if TYPE_CHECKING:
+    from .engine import Engine
+
+RUN = """SELECT r.*,p.cursor,p.title,p.kind,p.body,p.zone,p.route,
          p.revision=r.revision AND p.state!='deleted' AS current
          FROM runs r JOIN plans p ON p.id=r.plan"""
 BACKOFF = (60, 300)
@@ -88,6 +92,15 @@ def complete(db: sqlite3.Connection, job: int, now: int, outcome: str, result: s
 
 def recover(db: sqlite3.Connection) -> None:
     """Прерванную сетевую проверку не запускаем заново при каждом старте."""
+    db.execute("UPDATE runs SET retry_at=0 WHERE outcome='budget' AND ended IS NULL")
+    # Прерванную генерацию или запрос помощнику не оплачиваем ещё раз.
+    interrupted = db.execute("""SELECT id FROM inbox i WHERE source='background' AND status='running'
+            AND ((SELECT state FROM context_views WHERE job=i.id ORDER BY id DESC LIMIT 1) IN ('sending','cancelled')
+            OR EXISTS (SELECT 1 FROM costs WHERE job=i.id AND state='reserved')
+            OR EXISTS (SELECT 1 FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=i.id
+                        AND c.name='background_opinion' AND c.state='started'))""").fetchall()
+    for (job,) in interrupted:
+        finish(db, job, "failed", "Фоновый запрос прерван. Оплата требует сверки.")
     for (job,) in db.execute(
         "SELECT id FROM inbox WHERE source='timer' AND status='running'"
     ).fetchall():
@@ -98,6 +111,11 @@ def recover(db: sqlite3.Connection) -> None:
             "interrupted",
             "Проверка прервана. Состояние доступа неизвестно.",
         )
+
+
+class ModelRun(NamedTuple):
+    job: int
+    payload: str
 
 
 def tick(db: sqlite3.Connection, now: int) -> tuple[list[tuple[int, str]], int | None]:
@@ -111,7 +129,7 @@ def tick(db: sqlite3.Connection, now: int) -> tuple[list[tuple[int, str]], int |
             # Копия старше журнала удалений. Забытый запуск не восстанавливать.
             reschedule(db, row["id"], now)
 
-    checks = []
+    checks: list[tuple[int, str]] = []
     for row in db.execute(
         RUN
         + """ JOIN inbox i ON i.id=r.job
@@ -119,14 +137,16 @@ def tick(db: sqlite3.Connection, now: int) -> tuple[list[tuple[int, str]], int |
         (now,),
     ).fetchall():
         job = row["job"]
-        if not claim(db, job):
+        if not (payload := claim(db, job)):
             continue
         db.execute(
-            "UPDATE runs SET started=coalesce(started,?),attempts=attempts+1,retry_at=0 WHERE job=?",
+            "UPDATE runs SET started=coalesce(started,?),attempts=attempts+1,retry_at=0,outcome=NULL WHERE job=?",
             (now, job),
         )
         if row["kind"] == "reminder":
             complete(db, job, now, "ok", row["body"])
+        elif row["kind"] in background.KINDS:
+            checks.append(ModelRun(job, payload))
         else:
             checks.append((job, row["body"]))
     alarm = db.execute("""SELECT min(t) FROM (
@@ -162,13 +182,20 @@ async def check(store: Database, settings: Settings, job: int, profile: str) -> 
     await store.run(lambda db: complete(db, job, int(time.time()), outcome, result))
 
 
-async def serve(settings: Settings, store: Database) -> None:
+async def serve(engine: "Engine") -> None:
+    store = engine.store
     async with asyncio.TaskGroup() as tasks:
         while True:
             changed = store.changed
             checks, alarm = await store.run(partial(tick, now=int(time.time())))
-            for job, profile in checks:
-                tasks.create_task(check(store, settings, job, profile), name=f"access {job}")
+            for check_run in checks:
+                job, data = check_run
+                if isinstance(check_run, ModelRun):
+                    tasks.create_task(engine.run_claimed(job, data), name=f"background {job}")
+                else:
+                    tasks.create_task(
+                        check(store, engine.settings, job, data), name=f"access {job}"
+                    )
             # Пересмотреть срок после сна машины или изменения часов.
             try:
                 async with asyncio.timeout(min(60, max(0, alarm - time.time())) if alarm else None):

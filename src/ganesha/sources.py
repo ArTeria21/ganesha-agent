@@ -254,6 +254,8 @@ async def snapshot(ctx: Context, visit: Visit, items: list[Data]) -> list[Data]:
 
 
 async def source(ctx: Context, number: int) -> tuple[Data, Path]:
+    from .recall import linked_source
+
     rows = await ctx.store.rows(
         """SELECT s.data,w.started,w.operation FROM sources s JOIN web w ON w.id=s.request
         JOIN inbox i ON i.id=w.job JOIN inbox current ON current.id=? WHERE s.id=?
@@ -262,6 +264,12 @@ async def source(ctx: Context, number: int) -> tuple[Data, Path]:
         ctx.job,
         number,
     )
+    if not rows and await ctx.store.run(lambda db: linked_source(db, ctx.job, number)):
+        rows = await ctx.store.rows(
+            """SELECT s.data,w.started,w.operation FROM sources s JOIN web w ON w.id=s.request
+            WHERE s.id=?""",
+            number,
+        )
     if not rows:
         raise ToolFailure("Материал недоступен в этой беседе.")
     row = rows[0]

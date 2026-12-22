@@ -454,5 +454,37 @@ CREATE UNIQUE INDEX one_run ON runs(plan) WHERE ended IS NULL;
 CREATE UNIQUE INDEX one_slot ON runs(plan,revision,due) WHERE manual IS NULL;
 CREATE INDEX run_history ON runs(plan,job);
 """,
+    """
+ALTER TABLE plans ADD COLUMN cursor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN frontier INTEGER;
+ALTER TABLE runs ADD COLUMN note TEXT;
+CREATE TABLE activity (
+    seq INTEGER PRIMARY KEY,
+    job INTEGER NOT NULL UNIQUE REFERENCES inbox
+);
+INSERT INTO activity(job) SELECT id FROM inbox
+    WHERE status NOT IN ('queued','running','forgotten')
+    AND (actor='owner' OR (actor='control' AND json_extract(payload,'$.text')='/new'))
+    ORDER BY id;
+CREATE TABLE findings (
+    id INTEGER PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES runs,
+    subject TEXT NOT NULL,
+    facts TEXT NOT NULL,
+    sources TEXT NOT NULL,
+    body TEXT NOT NULL,
+    expires INTEGER,
+    venue TEXT,
+    UNIQUE(job,subject)
+);
+CREATE INDEX finding_history ON findings(subject,id);
+ALTER TABLE outbox ADD COLUMN attempted REAL;
+ALTER TABLE outbox ADD COLUMN finding INTEGER REFERENCES findings ON DELETE SET NULL;
+CREATE INDEX publication ON outbox(finding) WHERE finding IS NOT NULL;
+CREATE TRIGGER index_publication AFTER UPDATE OF state ON outbox
+    WHEN new.finding IS NOT NULL AND new.state IN ('sent','verified') BEGIN
+    INSERT OR IGNORE INTO unindexed VALUES(new.job);
+END;
+""",
 )
 VERSION = len(MIGRATIONS)

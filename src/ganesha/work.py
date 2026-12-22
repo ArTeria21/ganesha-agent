@@ -91,6 +91,12 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
         """UPDATE inbox SET status=?,answer=? WHERE id=? RETURNING route,actor""",
         (state, answer, job),
     ).fetchone()
+    if row["actor"] == "owner":
+        db.execute("INSERT OR IGNORE INTO activity(job) VALUES(?)", (job,))
+    if row["actor"] == "background":
+        from . import background
+
+        background.finish(db, job, state)
     if answer and row["actor"] in ("owner", "control"):
         db.execute(
             "INSERT INTO outbox(job,part,route,body) VALUES (?,0,?,?)", (job, row["route"], answer)

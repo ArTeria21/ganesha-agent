@@ -144,7 +144,9 @@ def capture(
     first = True
     latest = None
     current_inputs: set[int] = set()
-    for row in db.execute(EVENTS + " AND i.id<=? ORDER BY i.id", (job,)):
+    for row in db.execute(
+        EVENTS + " AND i.id<=? AND (i.source!='background' OR i.id=?) ORDER BY i.id", (job, job)
+    ):
         if row["actor"] == "owner" and row["id"] != job:
             first = False
         # Текущая цепочка идёт нативно после C, без повторного текста.
@@ -169,6 +171,26 @@ def capture(
                         "text": answer,
                     }
                 )
+    if focus["actor"] == "owner" and not json.loads(focus["payload"]).get("reply_to"):
+        for note in reversed(
+            db.execute(
+                """SELECT o.job,o.body,o.finding,coalesce(o.delivered,o.attempted) AS stamp
+               FROM outbox o WHERE o.route=? AND o.job<? AND o.finding IS NOT NULL
+               AND o.state IN ('sent','verified') AND o.kind IN ('text','plain')
+               ORDER BY stamp DESC,o.part DESC LIMIT 2""",
+                (focus["route"], job),
+            ).fetchall()
+        ):
+            others.append(
+                {
+                    "address": f"finding:{note['finding']}",
+                    "event": f"event:{note['job']}",
+                    "room": focus["route"],
+                    "from": "Ganesha",
+                    "time": note["stamp"],
+                    "text": note["body"],
+                }
+            )
     clock = (now or datetime.now(ZoneInfo(zone))).isoformat(timespec="seconds")
     tail = "\n".join(
         [

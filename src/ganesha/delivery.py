@@ -160,6 +160,18 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
             )
             return 0
     if (
+        row["finding"] is not None
+        and db.execute(
+            "SELECT 1 FROM findings WHERE id=? AND expires<=unixepoch()", (row["finding"],)
+        ).fetchone()
+    ):
+        db.execute(
+            """UPDATE outbox SET state='cancelled',error='Событие началось'
+                WHERE finding=? AND state='pending'""",
+            (row["finding"],),
+        )
+        return 0
+    if (
         (row["actor"] == "owner" or row["kind"] == "coding")
         and row["status"] != "uncertain"
         and row["current"] != row["generation"]
@@ -173,7 +185,10 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
     kind = row["kind"]
     if kind in ("document", "answer"):
         return Outgoing(job, part, body, topic, row["kind"])
-    db.execute("UPDATE outbox SET state='sending' WHERE job=? AND part=?", (job, part))
+    db.execute(
+        "UPDATE outbox SET state='sending',attempted=? WHERE job=? AND part=?",
+        (time.time(), job, part),
+    )
     if kind == "coding":
         return Outgoing(job, part, body, topic, "plain")
     if kind == "google":
@@ -186,6 +201,7 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
     style = row["markup"]
     if (
         not part
+        and row["finding"] is None
         and not style
         and not db.execute("SELECT 1 FROM outbox WHERE job=? AND part>0", (job,)).fetchone()
     ):
@@ -194,7 +210,7 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
         except ValueError:
             mark(db, job, part, "failed", "Ошибка деления текста или описания файла")
             return 0
-    if row["actor"] != "owner" or row["status"] != "done":
+    if row["actor"] not in ("owner", "background") or row["status"] != "done":
         kind = "plain"
     decision = None
     if (
@@ -289,14 +305,26 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
                 )
             )
             return 0
+
         # Пока шло чтение, /stop мог отменить ещё ожидающую часть.
-        started = await store.execute(
-            """UPDATE outbox SET state='sending' WHERE job=? AND part=? AND state='pending'
-               AND EXISTS (SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route
-                           WHERE i.id=outbox.job AND i.generation=r.generation AND i.status IN ('done','failed'))""",
-            outgoing.job,
-            outgoing.part,
-        )
+        def start_file(db: sqlite3.Connection) -> int:
+            from .scheduler import current
+
+            if (
+                not current(db, outgoing.job)
+                and not db.execute(
+                    """SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route WHERE i.id=?
+                   AND i.actor='owner' AND i.generation=r.generation AND i.status IN ('done','failed')""",
+                    (outgoing.job,),
+                ).fetchone()
+            ):
+                return 0
+            return db.execute(
+                """UPDATE outbox SET state='sending',attempted=? WHERE job=? AND part=? AND state='pending'""",
+                (time.time(), outgoing.job, outgoing.part),
+            ).rowcount
+
+        started = await store.run(start_file)
         if not started:
             return 0
     try:
@@ -389,7 +417,7 @@ def retry_delivery(
         WHERE i.id=? AND ((i.actor='owner' AND i.generation=r.generation AND
             (i.status='done' OR (i.status='failed' AND EXISTS(
              SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))))
-          OR (i.actor IN ('schedule','background') AND i.status IN ('done','failed')
+          OR (i.actor IN ('schedule','background') AND i.status IN ('done','failed','uncertain')
               AND EXISTS(SELECT 1 FROM runs x JOIN plans p ON p.id=x.plan
               WHERE x.job=i.id AND x.revision=p.revision AND p.state!='deleted'
                 AND (p.kind!='google_access' OR x.alert_profile=p.body))))
@@ -415,6 +443,18 @@ def retry_delivery(
         """UPDATE outbox SET state='pending',error=NULL,retry_at=0
            WHERE job=? AND part>=? AND state IN ('failed','unknown','cancelled')""",
         (job, part),
+    )
+    # За время сверки другого сообщения находку могли уже передать, в том числе
+    # с новой ценой. Не восстанавливаем ни прежний текст, ни его документы.
+    db.execute(
+        """UPDATE outbox SET state='cancelled',error='Есть более новая публикация'
+        WHERE job=? AND state='pending' AND finding IN (
+            SELECT old.id FROM findings old JOIN findings new
+              ON new.subject=old.subject AND new.id>old.id
+            JOIN outbox o ON o.finding=new.id
+            WHERE old.job=? AND o.kind IN ('text','plain') AND o.state NOT IN ('failed','cancelled')
+        )""",
+        (job, job),
     )
 
 

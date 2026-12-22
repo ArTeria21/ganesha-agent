@@ -44,6 +44,8 @@ def event(row: sqlite3.Row) -> Data:
     }
     if row["answer"]:
         result["answer" if row["status"] == "done" else "service"] = row["answer"]
+    if row["published"]:
+        result["published"] = row["published"]
     if row["kind"]:
         result["media"] = f"media:{row['id']}"
         result["format"] = row["kind"]
@@ -54,7 +56,11 @@ def event(row: sqlite3.Row) -> Data:
     return result
 
 
-EVENTS = """SELECT i.*,m.kind,m.note,m.transcript FROM inbox i LEFT JOIN media m ON m.job=i.id
+EVENTS = """SELECT i.*,m.kind,m.note,m.transcript,
+            (SELECT group_concat(o.body, char(10)) FROM outbox o WHERE o.job=i.id
+               AND o.finding IS NOT NULL AND o.kind IN ('text','plain')
+               AND o.state IN ('sent','verified')) AS published
+            FROM inbox i LEFT JOIN media m ON m.job=i.id
             WHERE i.actor IN ('owner','background','schedule') AND i.status!='forgotten'
             AND i.source!='timer'"""
 
@@ -103,6 +109,21 @@ def access(db: sqlite3.Connection, job: int) -> sqlite3.Row:
     return focus
 
 
+def linked_source(db: sqlite3.Connection, job: int, number: int) -> bool:
+    """Чат открывает только источники той находки, на которую ответили в этой беседе."""
+    return bool(
+        db.execute(
+            """SELECT 1 FROM inbox i JOIN inbox r ON r.route=i.route
+        AND r.session=i.session AND r.actor=i.actor AND r.id<=i.id
+        JOIN outbox o ON json_extract(r.payload,'$.reply_to')=o.job
+          AND json_extract(r.payload,'$.reply_part')=o.part AND o.route=r.route AND o.state='sent'
+        JOIN findings f ON f.id=o.finding, json_each(f.sources) s
+        WHERE i.id=? AND i.actor='owner' AND r.status!='forgotten' AND s.value=? LIMIT 1""",
+            (job, number),
+        ).fetchone()
+    )
+
+
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     focus = access(db, job) if job is not None else None
     if address in ("guide:development", "guide:map"):
@@ -149,7 +170,11 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
         raise ToolFailure("Нет такого события.")
     if kind == "event":
         return event(row)
-    if focus and (room(focus) != room(row) or focus["actor"] != row["actor"]):
+    if (
+        focus
+        and (room(focus) != room(row) or focus["actor"] != row["actor"])
+        and (kind != "source" or not linked_source(db, focus["id"], int(number)))
+    ):
         raise ToolFailure("За материалами вернись в исходную беседу.")
     items = artifacts(db, row["id"])
     if kind == "artifacts":
@@ -183,7 +208,8 @@ def index(db: sqlite3.Connection, *, rebuild: bool = False) -> None:
         if row:
             data = event(row)
             body = "\n".join(
-                data.get(k, "") for k in ("text", "answer", "note_by_agent", "transcript")
+                data.get(k, "")
+                for k in ("text", "answer", "note_by_agent", "transcript", "published")
             )
             db.execute("INSERT INTO history_fts(rowid,body) VALUES (?,?)", (job, fold(body)))
             if items := artifacts(db, job):
