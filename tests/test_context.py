@@ -11,7 +11,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_engine import Script, enqueue, final
-from test_memory import erase, say
+from test_memory import constitutions, erase, room_for, say
 
 from ganesha.config import ModelLimits, Settings
 from ganesha.context import snapshot
@@ -282,6 +282,32 @@ async def test_mode_switch_and_tools(settings: Settings, store: Database) -> Non
     )
 
 
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("mode", ["max", "low", "nano"])
+async def test_small_window_never_gets_partial_core(
+    settings: Settings, store: Database, mode: str, known: bool
+) -> None:
+    await store.run(lambda c: model_menu(c, settings, f"context {mode}"))
+    settings.max_tokens = 1024
+    if known:
+        settings.windows = {"test": ModelLimits(total=8192)}
+    sent: list[list[ModelMessage]] = []
+
+    async def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        message = "maximum context length is 8192 tokens"
+        raise ModelHTTPError(400, "test", {"error": {"message": message}})
+
+    job = await enqueue(store)
+    await Engine(settings, store, Direct("test", FunctionModel(reject))).run(job)
+    # Неизвестный предел стоит одной полной отправки, известный — ни одной.
+    assert [constitutions(m) for m in sent] == ([] if known else [1])
+    views = await store.rows("SELECT state FROM context_views")
+    assert [v["state"] for v in views] == ["unfit" if known else "size"]
+    [done] = await store.rows("SELECT status,answer FROM inbox")
+    assert done["status"] == "failed" and "окно" in done["answer"]
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "google", "openrouter"])
 async def test_real_wire_size_and_rejected_attempt(
     settings: Settings, store: Database, provider: str
@@ -299,6 +325,7 @@ async def test_real_wire_size_and_rejected_attempt(
     settings.max_tokens = 256
     await say(store, "Прежнее задание", "elsewhere", answer="Ответ. " + "Фраза " * 2000)
     job = await enqueue(store, "current")
+    limit = room_for(4500)
     sent: list[bytes] = []
 
     def send(r: httpx2.Request) -> httpx2.Response:
@@ -309,7 +336,7 @@ async def test_real_wire_size_and_rejected_attempt(
                 json={
                     "error": {
                         "code": "context_length_exceeded",
-                        "message": "maximum context length is 8,000 tokens",
+                        "message": f"maximum context length is {limit:,} tokens",
                     }
                 },
             )
@@ -327,19 +354,21 @@ async def test_real_wire_size_and_rejected_attempt(
     assert len(sent) == 2 and len(sent[0]) > len(sent[1])
     assert [m["wire"] for m in metrics] == list(map(len, sent))
     assert [m["digest"] for m in metrics] == [sha256(w).hexdigest() for w in sent]
-    assert metrics[0]["limit"] == {"total": 8000} and metrics[1]["total"] == 8000
+    assert metrics[0]["limit"] == {"total": limit} and metrics[1]["total"] == limit
+    assert metrics[0]["estimate"] > limit >= metrics[1]["estimate"] + metrics[1]["reply"]
+    assert [constitutions(w) for w in sent] == [1, 1]
     assert len(await store.rows("SELECT * FROM costs WHERE job=?", job)) == len(sent)
     snap = await store.run(
         lambda c: snapshot(c, job=job, model=settings.model, zone="UTC", instructions="", media={})
     )
-    assert snap.measured["limit"] == {"total": 8000}
+    assert snap.measured["limit"] == {"total": limit}
 
 
 async def test_twenty_sources_keep_correction(settings: Settings, store: Database) -> None:
     from ganesha.inbox import Input, accept
 
     settings.max_tokens = 1024
-    settings.windows = {"synthetic:one": ModelLimits(total=11500)}
+    settings.windows = {"synthetic:one": ModelLimits(total=room_for(10075))}
     words = ["Ищи занятие в субботу до полудня.", "Поправка. Только после 15:00."]
     jobs = await accept(
         store,
@@ -357,7 +386,7 @@ async def test_twenty_sources_keep_correction(settings: Settings, store: Databas
         await engine.run(job)
     assert len(script.requests) == 22
     for i, messages in enumerate(script.requests):
-        assert words[1] in repr(messages)
+        assert words[1] in repr(messages) and constitutions(messages) == 1
         if i:
             assert f"Цена {33 if i == 21 else 30 + i} евро." in repr(messages[-1])
     assert repr(script.requests[-1]).count("Расписание.") <= 1700
@@ -368,7 +397,7 @@ async def test_twenty_sources_keep_correction(settings: Settings, store: Databas
 async def test_nano_explicit_rescue_and_read(settings: Settings, store: Database) -> None:
     await store.run(lambda c: model_menu(c, settings, "context nano"))
     settings.max_tokens = 1024
-    settings.windows = {"synthetic:one": ModelLimits(total=10240)}
+    settings.windows = {"synthetic:one": ModelLimits(total=room_for(8815))}
     job = await enqueue(store, text="Полный запрос · " + "Текст " * 12000)
     script = Script(call("read_memory", "get", address=f"event:{job}"), final())
     await Engine(settings, store, script.direct).run(job)
@@ -376,6 +405,7 @@ async def test_nano_explicit_rescue_and_read(settings: Settings, store: Database
     assert "Полный запрос" not in repr(script.requests[0])
     assert "read_memory event:1" in repr(script.requests[0][-1])
     assert "Полный запрос" in repr(script.requests[1][-1])
+    assert [constitutions(m) for m in script.requests] == [1, 1]
 
 
 async def test_note_and_pointer_checked_in_final_envelope(
@@ -621,7 +651,8 @@ async def test_voice_notes_restored_if_they_fit_sdk_body(
     latest = await enqueue(store, "end", text="Теперь составь план.")
     settings.model = f"{provider}:new-model"
     settings.max_tokens = 1024
-    settings.windows = {settings.model: ModelLimits(total=8192)}
+    limit = room_for(6767)
+    settings.windows = {settings.model: ModelLimits(total=limit)}
     setattr(settings, provider + "_api_key", SecretStr("offline-test"))
     snap = await store.run(
         lambda c: snapshot(
@@ -634,7 +665,7 @@ async def test_voice_notes_restored_if_they_fit_sdk_body(
         async with meter(model) as m:
             round_ = Round(settings, settings.model, tools, Projection(snap), m)
             view = await round_.start()
-            assert view.estimated + view.reply <= 8192
+            assert view.estimated + view.reply <= limit
             assert "Поправка только после 15:00" in repr(view.content.messages)
             assert repr(view.content.messages).count("Заметка о голосе.") == 30
 

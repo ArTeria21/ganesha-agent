@@ -7,22 +7,42 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai.messages import ModelResponse, SystemPromptPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    SystemPromptPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from test_engine import Script, enqueue, final
 
 from ganesha import memory_files
 from ganesha.artifacts import prepare
 from ganesha.config import Settings
-from ganesha.context import Blocks, blocks, declared
+from ganesha.context import BASE, Blocks, blocks, declared
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.forget import forget
 from ganesha.inbox import Input, accept
 from ganesha.memory import Chronicle, WriteMemory
-from ganesha.recall import ReadMemory, SearchMemory, index, read
+from ganesha.recall import PROMPTS, ReadMemory, SearchMemory, index, read, text
 from ganesha.tools import Context, ToolFailure
 from ganesha.turns import history
 from ganesha.work import finish
+
+CONSTITUTION = (PROMPTS / "constitution.md").read_text().strip()
+
+
+def constitutions(request: list[ModelMessage] | bytes) -> int:
+    """Число полных копий файла во всём запросе, включая тело HTTP."""
+    data = request if isinstance(request, bytes) else ModelMessagesTypeAdapter.dump_json(request)
+    return text(json.loads(data)).count(text(CONSTITUTION)[1:-1])
+
+
+def room_for(tokens: int) -> int:
+    """Тесное окно. Место сверх неизменяемого ядра не зависит от длины его редакции."""
+    return len(text(BASE)) // 4 + tokens
 
 
 async def say(

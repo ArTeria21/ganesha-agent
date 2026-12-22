@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from test_delivery import Documents
 from test_engine import Script, enqueue, final
+from test_memory import CONSTITUTION, constitutions
 from test_research import ASK, B, C, Provider
 from test_schedule import ROUTE, START, TOPIC, advance, issue
 from test_skills import call
@@ -20,7 +21,7 @@ from test_telegram import ADDRESS, BOT, Wire, bind, message, packet, running, up
 
 from ganesha import background, office, research, schedule, scheduler
 from ganesha.artifacts import AttachFile
-from ganesha.config import Settings, Tariff
+from ganesha.config import ModelLimits, Settings, Tariff
 from ganesha.db import Database
 from ganesha.delivery import deliver, retry_delivery
 from ganesha.direct import Router
@@ -28,6 +29,7 @@ from ganesha.engine import Engine
 from ganesha.forget import forget
 from ganesha.memory import MEMORY_TOOLS
 from ganesha.recall import read
+from ganesha.routing import model_menu
 from ganesha.tools import LOCAL_TOOLS, Rejected, ToolFailure
 from ganesha.work import claim, finish, recover
 
@@ -420,6 +422,34 @@ async def test_edit_interrupts_search_and_pending_publication(
     assert not await store.rows("SELECT 1 FROM outbox")
     assert (await store.rows("SELECT outcome FROM runs"))[0][0] == "cancelled"
     assert (await store.rows("SELECT body FROM plans"))[0][0] == "Только фотоплёнка"
+
+
+@pytest.mark.parametrize("mode", ["max", "low", "nano"])
+async def test_whole_constitution_in_chat_and_wake(
+    settings: Settings, store: Database, mode: str
+) -> None:
+    await bind(store)
+    await store.run(lambda c: model_menu(c, settings, f"context {mode}"))
+    settings.windows = {"synthetic:one": ModelLimits(total=128_000)}
+    script = Script(
+        final("Ответ"),
+        call("enable_tools", "enable", names=["background_opinion"]),
+        call("background_opinion", "help", question="Чем интересно?", materials=["Кино"]),
+        final("Звук"),
+        final("Отложу"),
+    )
+    engine = worker(settings, store, script)
+    await engine.run(await enqueue(store))
+    await start(store, settings)
+    await launch(engine)
+    # Чат, три запроса фонового хода и помощник между двумя последними.
+    assert [constitutions(m) for m in script.requests] == [1, 1, 1, 0, 1]
+    helper = script.requests[3]
+    # Помощнику не попадает и отдельный абзац, а материалы доходят.
+    assert "Кино" in repr(helper)
+    assert not any(p in repr(helper) for p in CONSTITUTION.splitlines() if len(p) > 40)
+    views = await store.rows("SELECT mode,state FROM context_views")
+    assert [tuple(v) for v in views] == [(mode, "done")] * 4
 
 
 async def test_repeat_wakes_have_bounded_history(settings: Settings, store: Database) -> None:
