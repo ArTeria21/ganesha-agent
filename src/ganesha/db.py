@@ -107,7 +107,7 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute("SELECT server,source,spec,enabled FROM mcp_servers LIMIT 0")
         db.execute("SELECT job,server,source,opened,revoked FROM mcp_bindings LIMIT 0")
         db.execute("""SELECT job,runner,model,folder,identity,instruction,seconds,previous,state,stop,
-            version,pid,thread,turn,session_file,baseline,fingerprint,changes,events,answer,exit_code,stamp
+            version,pid,thread,turn,session_file,baseline,fingerprint,changes,events,answer,exit_code,stamp,experiment,candidate
             FROM coding LIMIT 0""")
         db.execute("SELECT job,run,kind,packet,reply,used FROM coding_notes LIMIT 0")
         db.execute(

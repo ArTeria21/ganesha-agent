@@ -31,6 +31,7 @@ OPTIONS = KEYS.keys() | {
     "coder",
     "pi_model",
     "coding_seconds",
+    "evolution",
     "google_client_id",
     "google_port",
     "google_redirect_uri",

@@ -155,8 +155,16 @@ async def channel(
 ) -> AsyncIterator[AppServer]:
     env = await asyncio.to_thread(environment, settings, runner)
     program = settings.codex_cli if runner == "codex" else settings.pi_cli
+    prefix = []
+    if cwd and (settings._managed or settings._build):
+        from .isolation import workspace
+
+        prefix = await asyncio.to_thread(
+            workspace, settings.home, cwd, runner=runner, executable=program
+        )
     spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
+            *prefix,
             program,
             *args,
             cwd=cwd or env["CODEX_HOME"],

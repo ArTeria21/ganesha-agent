@@ -9,10 +9,10 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
-from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import package_version
 from .config import Settings
 from .costs import Unavailable
 from .db import Database, check_fts
@@ -40,6 +40,7 @@ LABELS = KEYS | {
     "coder": "Исполнитель CLI",
     "pi_model": "Своя модель Pi",
     "coding_seconds": "Лимит CLI, секунд",
+    "evolution": "Подготовка новых версий",
     "timezone": "Часовой пояс",
     "google_client_id": "ID клиента Google Web",
     "google_redirect_uri": "HTTPS callback Google",
@@ -70,10 +71,10 @@ def environment(home: Path) -> list[str]:
         raise PermissionError("Укажите отдельную папку с правами 700")
     found: list[str] = []
     missing: list[str] = []
-    for command in ("uv", "ffmpeg", "git", "codex", "claude", "systemctl"):
+    for command in ("uv", "ffmpeg", "git", "codex", "pi", "bwrap", "systemctl"):
         (found if shutil.which(command) else missing).append(command)
     return [
-        f"Ganesha {version('ganesha-agent')} · {platform.system()} {platform.machine()} · Python {platform.python_version()}",
+        f"Ganesha {package_version()} · {platform.system()} {platform.machine()} · Python {platform.python_version()}",
         f"SQLite {sqlite3.sqlite_version} · FTS5 OK · свободно {free:.1f} ГиБ",
         f"Данные · {home}",
         "Есть в PATH · " + (", ".join(found) or "нет"),
@@ -257,6 +258,7 @@ class Wizard:
             "coder",
             "pi_model",
             "coding_seconds",
+            "evolution",
         ]
         index = 0
         while True:
@@ -287,6 +289,16 @@ class Wizard:
                 self.choose_model(name)
             elif name == "voice_mode":
                 self.voice()
+            elif name == "evolution":
+                mode = self.screen.menu(
+                    "Подготовка новых версий",
+                    ["Выключить", "Разрешить подготовку через выбранный CLI"],
+                    "Только для установки с проверенными сборками и bubblewrap.",
+                    "Ganesha сможет сам поручать работу. У CLI отдельный расход.",
+                    "Для выпуска потребуется ваше решение по конкретной сборке.",
+                )
+                if mode is not None:
+                    self.change(evolution=bool(mode))
             elif name == "coder":
                 kind = self.screen.menu(
                     "Исполнитель для разработки",
@@ -780,4 +792,6 @@ def setup(config: Installation, check: bool) -> None:
     if wizard.settings.database.exists():
         base = command()
         print(printable(f"Диагностика · {base} status"))
-        print(printable(f"Запуск · {base} serve"))
+        managed = (wizard.settings.releases / "current").exists()
+        launch = "release run" if managed else "serve"
+        print(printable(f"Запуск · {base} {launch}"))

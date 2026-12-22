@@ -291,7 +291,8 @@ class Dialogue:
             if method == "item/commandExecution/requestApproval":
                 cmd = p.get("command") or ""
                 if (
-                    p.get("kind") == "command"
+                    not self.row["experiment"]
+                    and p.get("kind") == "command"
                     and p.get("cwd") == self.row["folder"]
                     and p.get("environmentId", "local") == "local"
                     and not p.get("networkApprovalContext")

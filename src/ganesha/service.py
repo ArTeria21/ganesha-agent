@@ -121,6 +121,8 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
         loop.add_signal_handler(signal.SIGTERM, stop)
         try:
             async with Router(settings, store) as model:
+                from . import evolution
+
                 tools: tuple[type[Tool], ...] = (
                     *LOCAL_TOOLS,
                     *MEMORY_TOOLS,
@@ -128,6 +130,7 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     *MCP_TOOLS,
                     *schedule.TOOLS,
                     *a2a.tools(settings),
+                    *evolution.tools(settings),
                     *(CODING_TOOLS if settings.coder != "off" else ()),
                     *office.owner_tools(),
                     AttachFile,

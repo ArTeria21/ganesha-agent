@@ -197,7 +197,7 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
         raise RuntimeError("Сначала завершите, остановите или сверьте затронутые задания")
     if db.execute(
         """SELECT 1 FROM coding WHERE job IN (SELECT value FROM json_each(?))
-          AND state IN ('queued','preparing','starting','running','check')""",
+          AND state IN ('queued','preparing','starting','running','verifying','check')""",
         (text(jobs),),
     ).fetchone():
         raise RuntimeError("Сначала завершите или сверьте поручение CLI.")

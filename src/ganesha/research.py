@@ -64,8 +64,10 @@ async def browser(ctx: Context, body: Data) -> Data:
                 sys.executable,
                 "-I",
                 "-B",
-                "-m",
-                "ganesha.browser_guest",
+                "-c",
+                "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+                "runpy.run_module('ganesha.browser_guest',run_name='__main__')",
+                str(Path(__file__).parents[1]),
                 start_new_session=True,
                 cwd=temp,
                 stdin=asyncio.subprocess.PIPE,

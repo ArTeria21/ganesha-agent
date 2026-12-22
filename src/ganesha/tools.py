@@ -249,8 +249,18 @@ class Shell(Tool):
             cwd = await asyncio.to_thread(project_path, ctx.settings, self.cwd)
         except PermissionError as exc:
             raise Rejected("Недопустимый рабочий каталог") from exc
+        prefix = []
+        if ctx.settings._managed or ctx.settings._build:
+            from .isolation import workspace
+            from .releases import Invalid
+
+            try:
+                prefix = await asyncio.to_thread(workspace, ctx.settings.home, cwd)
+            except Invalid as exc:
+                raise Rejected(str(exc)) from exc
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
+                *prefix,
                 "/bin/sh",
                 "-c",
                 self.command,

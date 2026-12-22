@@ -100,6 +100,8 @@ class Settings(BaseSettings):
     )
 
     _workspace_id: os.stat_result | None = None
+    _build: str = ""
+    _managed: bool = False
     home: Path = Path("~/.ganesha")
     model: str = "openai-codex:gpt-6.3-astra"
     background_model: str | None = None
@@ -134,6 +136,7 @@ class Settings(BaseSettings):
     coder: Literal["codex", "pi", "off"] = "codex"
     pi_cli: str = "pi"
     pi_model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9/._:+-]+$")
+    evolution: bool = False
     coding_seconds: int = Field(default=1800, ge=10, le=86400)
     voice_mode: Literal["off", "stt", "native"] = "off"
     stt_model: str = "gpt-transcribe"
@@ -208,6 +211,7 @@ class Settings(BaseSettings):
                 raise PermissionError(f"Нужен приватный каталог с правами 700: {folder}")
 
         self._workspace_id = self.workspace.lstat()
+        self._managed = (self.releases / "current").exists()
 
     def project_root(self) -> Path:
         root = self.home.resolve(strict=True) / "workspace"
@@ -218,6 +222,10 @@ class Settings(BaseSettings):
     @property
     def workspace(self) -> Path:
         return self.home / "workspace"
+
+    @property
+    def releases(self) -> Path:
+        return self.home.resolve() / "releases"
 
     @property
     def database(self) -> Path:

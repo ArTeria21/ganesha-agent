@@ -156,7 +156,7 @@ async def test_real_tree_and_isolated_review(
         assert len(urls) == 4 and len(script.requests) == 4
         for request in script.requests[1:-1]:
             assert len(request) == 1 and "личную беседу" not in repr(request)
-            assert "1999" in repr(request)
+            assert FILES["docs/rules.md"] in repr(request)
         assert "Для Ganesha" in repr(script.requests[2])
         (row,) = await db.rows("SELECT * FROM skill_versions")
         assert row["origin"] == URL and row["ref"] == "a" * 40 and row["license"] == "MIT"
@@ -175,7 +175,9 @@ async def test_real_tree_and_isolated_review(
         assert "Составление номера" in repr(script.requests[0]) and "K7" not in repr(
             script.requests[0]
         )
-        assert "K7" in repr(script.requests[1]) and "1999" not in repr(script.requests[1])
+        assert "K7" in repr(script.requests[1]) and FILES["docs/rules.md"] not in repr(
+            script.requests[1]
+        )
         assert "install_skill" not in script.schemas
         ctx = await pinned(
             settings, db, "audit", "Покажи историю навыка field-code и отличия от оригинала"

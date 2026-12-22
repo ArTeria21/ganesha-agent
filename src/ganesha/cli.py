@@ -4,12 +4,12 @@ import json
 import sqlite3
 import time
 from decimal import Decimal
-from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
 
 from pydantic import ValidationError
 
+from . import package_version
 from .config import Settings
 from .db import Database
 from .inbox import Input, accept
@@ -34,7 +34,7 @@ def status(db: sqlite3.Connection) -> str:
     coding = [
         f"{r['job']} {r['runner']} · {r['state']}"
         for r in db.execute(
-            "SELECT job,runner,state FROM coding WHERE state IN ('queued','preparing','starting','running','check')"
+            "SELECT job,runner,state FROM coding WHERE state IN ('queued','preparing','starting','running','verifying','check')"
         )
     ]
     incoming = [
@@ -67,7 +67,7 @@ def status(db: sqlite3.Connection) -> str:
     seen = db.execute("""SELECT received,position FROM telegram JOIN offsets
                         ON source='telegram:'||bot""").fetchone()
     return (
-        f"Ganesha {version('ganesha-agent')} · SQLite {sqlite3.sqlite_version} · "
+        f"Ganesha {package_version()} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
         f"\n{queue}"
         + ("\nПоследние входящие A2A · " + ", ".join(incoming) if incoming else "")
@@ -177,11 +177,25 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
     command = args.command
     create = command == "init"
     await asyncio.to_thread(settings.prepare, create=create)
+    if command == "serve" and settings._managed and not args.build:
+        raise RuntimeError("Установлена проверенная версия. Используйте ganesha release run")
+    if command == "serve" and args.build:
+        from .releases import enter
+
+        settings._build = await asyncio.to_thread(enter, settings.releases, args.build, VERSION)
     async with Database(settings.database, create=create) as store:
         if command in {"init", "chat", "continue", "serve"}:
             from .sources import expire
 
             await asyncio.to_thread(expire, settings.home, settings.source_days)
+        if command == "release":
+            from .releases import initialize
+
+            build = await asyncio.to_thread(
+                initialize, settings.releases, args.repo, VERSION, offline=args.offline
+            )
+            print(f"Исходная сборка {build.key} · Git {build.revision}. Служба не запущена.")
+            return
         if create:
             from .memory_files import start_files
 
@@ -363,7 +377,16 @@ def main() -> None:
     commands.add_parser("setup", help="мастер установки и входа").add_argument(
         "--check", action="store_true", help="проверка без записи и сети"
     )
-    for command in ("init", "status", "login", "continue", "pair", "serve"):
+    release = commands.add_parser("release", help="локальные сборки").add_subparsers(
+        dest="action", required=True
+    )
+    seed = release.add_parser("init", help="первая установка из локального Git HEAD")
+    seed.add_argument("repo", type=Path)
+    seed.add_argument("--offline", action="store_true")
+    release.add_parser("show").add_argument("key", nargs="?", default="")
+    release.add_parser("run", help="запуск проверенной версии в терминале")
+    commands.add_parser("serve").add_argument("--build", help=argparse.SUPPRESS)
+    for command in ("init", "status", "login", "continue", "pair"):
         commands.add_parser(command)
     commands.add_parser("chat").add_argument("text")
     google = commands.add_parser("google").add_subparsers(dest="action", required=True)
@@ -407,6 +430,14 @@ def main() -> None:
             from .setup import setup
 
             setup(config, args.check)
+        elif args.command == "release" and args.action in ("run", "show"):
+            from . import releases
+
+            root = config.settings().releases
+            if args.action == "run":
+                releases.launch(root)
+            else:
+                print(releases.show(root, args.key))
         else:
             asyncio.run(run(args, config.settings()))
     except BlockingIOError:

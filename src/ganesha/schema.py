@@ -486,5 +486,12 @@ CREATE TRIGGER index_publication AFTER UPDATE OF state ON outbox
     INSERT OR IGNORE INTO unindexed VALUES(new.job);
 END;
 """,
+    """
+ALTER TABLE coding ADD COLUMN experiment TEXT;
+ALTER TABLE coding ADD COLUMN candidate TEXT;
+DROP INDEX coding_project;
+CREATE UNIQUE INDEX coding_project ON coding(identity)
+    WHERE state IN ('queued','preparing','starting','running','verifying','check');
+""",
 )
 VERSION = len(MIGRATIONS)

@@ -26,7 +26,7 @@ GUIDE = """Для поручения по разработке использу�
 Уточнение во время работы передай через coding_control. Права решает только владелец
 в ответ на запрос прав, не соглашайся за него. Для продолжения завершённого диалога
 по просьбе владельца передай previous, не повторяй старое поручение после обрыва."""
-ACTIVE = ("queued", "preparing", "starting", "running")
+ACTIVE = ("queued", "preparing", "starting", "running", "verifying")
 Number = Annotated[int, Field(gt=0, lt=2**63)]
 
 
@@ -45,6 +45,10 @@ def visible(db: sqlite3.Connection, job: int, run: int) -> sqlite3.Row:
 def summary(row: sqlite3.Row, *, details: bool = True) -> dict[str, Any]:
     data = {k: row[k] for k in ("runner", "folder", "state", "stamp", "stop")}
     data["coding_job"] = row["job"]
+    if row["experiment"]:
+        del data["folder"]
+        data["candidate"] = row["candidate"]
+        data["base"] = json.loads(row["experiment"])["base"]
     if details:
         data.update(
             version=row["version"],
@@ -148,6 +152,7 @@ class StartCoding(TransactionTool):
             prior = visible(db, ctx.job, self.previous)
             if (
                 prior["state"] not in ("done", "resolved", "cancelled")
+                or prior["experiment"]
                 or not prior["thread"]
                 or prior["runner"] != runner
                 or prior["model"] != model
@@ -172,7 +177,7 @@ class StartCoding(TransactionTool):
             raise Rejected("Продолжить можно только в прежнем проекте.")
         if conflict := db.execute(
             """SELECT job FROM coding WHERE job=? OR
-                  (identity=? AND state IN ('queued','preparing','starting','running','check'))""",
+                  (identity=? AND state IN ('queued','preparing','starting','running','verifying','check'))""",
             (ctx.job, identity),
         ).fetchone():
             raise Rejected(
@@ -330,7 +335,7 @@ def current(db: sqlite3.Connection, job: int) -> list[int]:
         for r in db.execute(
             """SELECT c.job FROM coding c JOIN inbox i ON i.id=c.job
             JOIN inbox j ON i.route=j.route AND i.session=j.session
-            WHERE j.id=? AND c.state IN ('queued','preparing','starting','running')""",
+            WHERE j.id=? AND c.state IN ('queued','preparing','starting','running','verifying')""",
             (job,),
         )
     ]
@@ -427,7 +432,7 @@ def receive(db: sqlite3.Connection, job: int, item: Input) -> None:
 def cancel(db: sqlite3.Connection, route: str) -> bool:
     return bool(
         db.execute(
-            """UPDATE coding SET stop=1 WHERE state IN ('queued','preparing','starting','running')
+            """UPDATE coding SET stop=1 WHERE state IN ('queued','preparing','starting','running','verifying')
         AND job IN (SELECT id FROM inbox WHERE route=?)""",
             (route,),
         ).rowcount

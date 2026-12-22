@@ -33,12 +33,14 @@ def stop(db: sqlite3.Connection, route: str) -> bool:
 
 
 def stop_request(db: sqlite3.Connection, route: str, job: int, target: str | None) -> str:
+    from .coding import ACTIVE
+
     runs = [
         int(row[0])
         for row in db.execute(
-            """SELECT job FROM coding c JOIN inbox i ON i.id=c.job
-        WHERE i.route=? AND c.state IN ('queued','preparing','starting','running')""",
-            (route,),
+            f"""SELECT job FROM coding c JOIN inbox i ON i.id=c.job
+        WHERE i.route=? AND c.state IN ({",".join("?" for _ in ACTIVE)})""",
+            (route, *ACTIVE),
         )
     ]
     if target and target != "all":

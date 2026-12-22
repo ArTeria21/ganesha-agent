@@ -35,7 +35,9 @@ from .turns import arguments, decode, problem
 from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
 
 # Их журнал уже различает поручения и поправки по входу владельца.
-JOURNALED = CONFIRMED + PREPARED + ("coding_control", "start_coding", "a2a_action")
+JOURNALED = (
+    CONFIRMED + PREPARED + ("coding_control", "start_coding", "prepare_change", "a2a_action")
+)
 
 
 def pending(db: sqlite3.Connection, job: int) -> tuple[int, int, str, list[ToolCallPart]] | None:
@@ -434,6 +436,10 @@ class Engine:
 
             coding_guide = await self.store.run(lambda db: options(db, job, tools))
             instructions += "\n\n" + coding_guide
+        if "prepare_change" in tools:
+            from .evolution import GUIDE as evolution_guide
+
+            instructions += "\n\n" + evolution_guide
         if "mcp_info" in tools:
             await self.store.run(lambda db: mcp_tools.options(db, job, tools))
             instructions += "\n\n" + mcp_tools.GUIDE
