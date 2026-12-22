@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Literal
 import httpx2
 from pydantic import Field, ValidationError
 
-from . import parallel, sources
+from . import parallel, sources, tracing
 from .config import Settings
 from .costs import Budget, Unavailable, reserve, settle_cost
 from .db import Database
@@ -139,6 +139,7 @@ async def run(ctx: Context, operation: str, body: Data, refresh: bool = False) -
     async with ctx.store.readers:
         try:
             visit = await ctx.store.run(lambda db: sources.begin(db, ctx, operation, body, refresh))
+            tracing.bill(ctx.store, visit.charge)
         except Unavailable as issue:
             if (
                 isinstance(issue, Budget)
@@ -304,7 +305,11 @@ async def program(ctx: Context, code: str) -> str:
 
             async def fetch_items() -> Data:
                 try:
-                    return await run(ctx, operation, body, tool.fresh)
+                    async with tracing.observe(operation, "retriever") as step:
+                        step.input = body
+                        result = await run(ctx, operation, body, tool.fresh)
+                        step.output = result
+                        return result
                 except Budget as issue:
                     budget.append(issue)
                     return {"items": [], "found": 0, "error": str(issue)}
@@ -337,7 +342,11 @@ async def program(ctx: Context, code: str) -> str:
             )
             if not allowed:
                 return {"error": "Нет доступа к источнику в этой задаче"}
-            return dict(json.loads(await tool.execute(ctx)))
+            async with tracing.observe("open_source", "retriever") as step:
+                step.input = {"source": source, "offset": offset}
+                result = dict(json.loads(await tool.execute(ctx)))
+                step.output = result
+                return result
         except ToolFailure as exc:
             return {"error": str(exc)}
         except Exception:  # noqa: BLE001 — не передавать исключения хоста в программу

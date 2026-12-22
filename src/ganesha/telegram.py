@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Buffer as BytesLike
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
@@ -23,6 +24,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import BotFullInfo, Message, Update
 
+from . import tracing
 from .config import Settings
 from .consent import click
 from .costs import Unavailable
@@ -206,6 +208,7 @@ def save_packet(
     offset: int,
     zone: ZoneInfo,
     settings: Settings | None = None,
+    closed: list[int] | None = None,
 ) -> Address | None:
     source = f"telegram:{bot}"
     row = db.execute("SELECT bot,owner,paired_message FROM telegram").fetchone()
@@ -299,6 +302,7 @@ def save_packet(
             unquoted=event.unquoted,
             is_reply=event.reply is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
+            closed=closed,
         )
     db.execute("UPDATE telegram SET received=unixepoch()")
     db.execute(
@@ -307,6 +311,13 @@ def save_packet(
         (source, offset),
     )
     return address
+
+
+def commit_packet(
+    db: sqlite3.Connection, save: Callable[..., Address | None]
+) -> tuple[Address | None, list[int]]:
+    closed: list[int] = []  # Заново для каждой попытки после отката.
+    return save(db, closed=closed), closed
 
 
 async def poll(
@@ -359,7 +370,10 @@ async def poll(
             zone=zone,
             settings=settings,
         )
-        address = await store.run(commit)
+        address, _ = await store.run(
+            partial(commit_packet, save=commit),
+            committed=lambda result: tracing.closed(store, result[1]),
+        )
         offset = next_offset
         received = int(time.time())
         if address:

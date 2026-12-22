@@ -19,6 +19,8 @@ dependencies = [
     "mcp==2.4.0",
     "jsonschema>=4.26,<5",
     "croniter==8.0.1",
+    "langfuse==5.3.0",
+    "opentelemetry-sdk>=1.45,<2",
 ]
 
 [project.scripts]

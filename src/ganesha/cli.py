@@ -97,6 +97,7 @@ async def show_local(store: Database) -> bool:
 async def local_chat(store: Database, settings: Settings, text: str | None) -> None:
     from .direct import Router
     from .engine import Engine
+    from .tracing import exporting
 
     if text is not None and not text.strip():
         raise ValueError("Пустая реплика")
@@ -108,8 +109,9 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
     jobs = await store.rows(
         "SELECT id FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
     )
+    complete = True
     if jobs:
-        async with Router(settings, store) as model:
+        async with Router(settings, store) as model, exporting(settings):
             from . import a2a, office, research, schedule
             from .mcp_tools import MCP_TOOLS
             from .memory import MEMORY_TOOLS
@@ -133,7 +135,8 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
             )
             for row in jobs:
                 await engine.run(row["id"])
-    if not await show_local(store) or (text is None and not previous_ok):
+            complete = await show_local(store)
+    if not complete or (text is None and not previous_ok):
         raise SystemExit(1)
 
 
@@ -371,6 +374,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             print("Профиль Codex сохранён.")
         else:
             print(await store.run(status))
+            print(settings.tracing_status())
             print(f"Рабочая папка: {settings.workspace}")
 
 

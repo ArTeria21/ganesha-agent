@@ -28,6 +28,7 @@ from pydantic_ai.providers.openai_codex import (
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
+from . import tracing
 from .codex_stream import CONTEXT_CODES, AmbiguousStream, CodexModel
 from .config import Settings
 from .costs import Unavailable, account, reserve, settle_cost
@@ -75,6 +76,12 @@ async def login(settings: Settings, show: Callable[[str], None]) -> None:
     await CodexProfile(settings.home / "codex.json").save(result)
 
 
+async def mark_sent(request: httpx2.Request) -> None:
+    # Вызывается после авторизации, прямо перед отправкой. Обновление OAuth идёт на другой адрес.
+    if request.url.path.endswith("/responses"):
+        tracing.sent()
+
+
 @dataclass(frozen=True)
 class Direct:
     name: str
@@ -85,6 +92,12 @@ class Direct:
     async def request(
         self, messages: list[ModelMessage], tools: list[ToolDefinition]
     ) -> ModelResponse:
+        # Собственный клиент Codex отметит отправку сам. До неё он может читать и обновлять профиль.
+        marked = (
+            isinstance(self.model, CodexModel)
+            and mark_sent in self.model.client._client.event_hooks["request"]
+        )
+        tracing.model_request(self.stream, self.max_tokens, started=not marked)
         params = ModelRequestParameters(function_tools=tools)
         if not self.stream:
             options = ModelSettings(max_tokens=self.max_tokens) if self.max_tokens else None
@@ -112,8 +125,9 @@ class Direct:
         async with model_request_stream(
             self.model, messages, model_request_parameters=params
         ) as stream:
-            async for _ in stream:
-                pass
+            async for event in stream:
+                if event.event_kind == "part_start":
+                    tracing.first_token()
             return stream.get()
 
 
@@ -287,6 +301,7 @@ class Request:
         number = await self.store.run(
             lambda db: reserve(db, self.settings, self.job, self.profile, self.name)
         )
+        tracing.bill(self.store, number)
         try:
             response = await self.direct.request(messages, tools)
         except asyncio.CancelledError:
@@ -366,6 +381,7 @@ class Router(AsyncExitStack):
                     ) from exc
                 codex = OpenAICodexProvider(credential_source=source)
                 await self.enter_async_context(isolate(codex.client))
+                codex.client._client.event_hooks["request"].append(mark_sent)
                 self.codex = codex
             return Direct(route, CodexModel(name, provider=self.codex), stream=True)
         if provider not in self.clients:

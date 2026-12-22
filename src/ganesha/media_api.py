@@ -10,6 +10,7 @@ import httpx2
 from openai import AsyncOpenAI
 from pydantic import Field
 
+from . import tracing
 from .artifacts import Artifact, prepare
 from .catalog import OPENROUTER
 from .costs import Unavailable, micros, price, reserve, settle_cost
@@ -24,7 +25,7 @@ def transport() -> httpx2.AsyncClient:
     return httpx2.AsyncClient(trust_env=False, timeout=180, follow_redirects=False)
 
 
-async def transcribe(ctx: Context, job: int, mime: str, file: Artifact) -> None:
+async def transcribe(ctx: Context, job: int, mime: str, file: Artifact) -> str:
     settings = ctx.settings
     model = "openai:" + settings.stt_model
     if not settings.openai_api_key:
@@ -40,6 +41,8 @@ async def transcribe(ctx: Context, job: int, mime: str, file: Artifact) -> None:
         return number
 
     number = await ctx.store.run(start)
+    tracing.bill(ctx.store, number)
+    tracing.sent()
     try:
         async with transport() as client:
             api = isolate(
@@ -102,6 +105,7 @@ async def transcribe(ctx: Context, job: int, mime: str, file: Artifact) -> None:
     await ctx.store.run(save)
     if not text:
         raise Unavailable("Не удалось разобрать речь на записи.")
+    return text
 
 
 def image_cost(db: sqlite3.Connection, number: int, usage: dict[str, Any]) -> None:
@@ -144,6 +148,15 @@ class GenerateImage(Tool):
             number = await ctx.store.run(start)
         except (Unavailable, ValueError) as exc:
             raise Rejected(str(exc)) from None
+        async with tracing.observe("generate-image", "generation", model=route) as step:
+            tracing.bill(ctx.store, number)
+            tracing.sent()
+            step.input = self.prompt
+            result = await self.generate(ctx, number, model, key)
+            step.output = result
+            return result
+
+    async def generate(self, ctx: Context, number: int, model: str, key: str) -> str:
         denied = False
         try:
             async with transport() as client:

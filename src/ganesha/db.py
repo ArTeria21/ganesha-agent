@@ -8,6 +8,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -220,8 +221,19 @@ class Database:
         finally:
             await asyncio.to_thread(self._pool.shutdown)
 
-    async def run[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
-        """Все чтения и записи операции выполняются в одной транзакции."""
+    async def run[T](
+        self,
+        operation: Callable[[sqlite3.Connection], T],
+        *,
+        durable: bool = False,
+        committed: Callable[[T], None] | None = None,
+    ) -> T:
+        """Все чтения и записи операции выполняются в одной транзакции.
+
+        durable сохраняет место операции в очереди, даже если ожидание отменили.
+        committed вызывается один раз после фиксации, даже если её обогнала отмена. Его сбой
+        не отменяет и не повторяет зафиксированную операцию.
+        """
 
         loop = asyncio.get_running_loop()
 
@@ -234,10 +246,31 @@ class Database:
                 loop.call_soon_threadsafe(self._notify)
             return result
 
+        def notify(result: T) -> None:
+            if committed:
+                try:
+                    committed(result)
+                except Exception as exc:  # noqa: BLE001 — транзакция уже зафиксирована
+                    print(f"Сбой уведомления о записи ({type(exc).__name__})", file=sys.stderr)
+
         # После отката повторяем только транзакцию. Сеть и инструменты остаются снаружи.
         while True:
             try:
-                return await loop.run_in_executor(self._pool, execute)
+                work = self._pool.submit(execute)
+                future = asyncio.wrap_future(work)
+                try:
+                    result = await (asyncio.shield(future) if durable or committed else future)
+                except asyncio.CancelledError:
+                    # Не начатую транзакцию снимаем, у начатой узнаём исход. Повтора нет.
+                    if committed and not work.cancel():
+                        while not future.done():
+                            with suppress(asyncio.CancelledError):
+                                await asyncio.wait([future])
+                        if not future.exception():
+                            notify(future.result())
+                    raise
+                notify(result)
+                return result
             except sqlite3.OperationalError as exc:
                 if not self.retry_transient or getattr(exc, "sqlite_errorcode", None) not in (
                     sqlite3.SQLITE_FULL,

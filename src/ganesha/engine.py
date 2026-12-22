@@ -8,9 +8,15 @@ from functools import partial
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    SystemPromptPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 
-from . import background, mcp_tools, research, skills, sources
+from . import background, mcp_tools, research, skills, sources, tracing
 from .config import Settings
 from .context import snapshot
 from .context_request import ask
@@ -324,7 +330,8 @@ async def invoke(
                 db.execute("RELEASE change")
         complete(db, ctx.job, turn, index, state, result, source)
 
-    await ctx.store.run(commit)
+    # Действие уже выполнено. Остановка не должна снять запись результата с очереди.
+    await ctx.store.run(commit, durable=True)
 
 
 @dataclass
@@ -336,19 +343,29 @@ class Engine:
     download: Download | None = None
 
     async def run(self, job: int) -> None:
-        payload = await self.store.run(lambda db: claim(db, job))
+        def take(db: sqlite3.Connection) -> tuple[str | None, bool]:
+            before = db.total_changes
+            payload = claim(db, job)
+            return payload, db.total_changes != before
+
+        payload, changed = await self.store.run(take)
         if payload is not None:
             await self.run_claimed(job, payload)
+        elif changed:
+            # Вытеснение ещё в очереди завершает реплику без запроса модели.
+            async with tracing.message(self.store, job):
+                pass
 
     async def run_claimed(self, job: int, payload: str) -> None:
-        try:
-            async with asyncio.TaskGroup() as group:
-                worker = group.create_task(self._execute(job, payload))
-                watch = group.create_task(self._watch(job, worker))
-                worker.add_done_callback(lambda _: watch.cancel())
-        except* sqlite3.Error as failed:
-            raise failed.exceptions[0] from None
-        await self.store.run(lambda db: settle(db, job))
+        async with tracing.message(self.store, job):
+            try:
+                async with asyncio.TaskGroup() as group:
+                    worker = group.create_task(self._execute(job, payload))
+                    watch = group.create_task(self._watch(job, worker))
+                    worker.add_done_callback(lambda _: watch.cancel())
+            except* sqlite3.Error as failed:
+                raise failed.exceptions[0] from None
+            await self.store.run(lambda db: settle(db, job))
 
     async def _watch(self, job: int, worker: asyncio.Task[None]) -> None:
         while not worker.done():
@@ -377,12 +394,16 @@ class Engine:
                     if isinstance(self.model, Router)
                     else self.model
                 )
-                response = await model.request(
-                    [ModelRequest(parts=[SystemPromptPart(prompt), UserPromptPart(data)])], []
-                )
-                if problem(response) or response.tool_calls or not response.text:
-                    raise Rejected("Проверка не завершена. Пакет не установлен.")
-                return response.text
+                messages: list[ModelMessage] = [
+                    ModelRequest(parts=[SystemPromptPart(prompt), UserPromptPart(data)])
+                ]
+                name = "consult-assistant" if message.actor == "background" else "verify-package"
+                async with tracing.generation(model.name, messages, [], name=name) as step:
+                    response = await model.request(messages, [])
+                    step.response = response
+                    if problem(response) or response.tool_calls or not response.text:
+                        raise Rejected("Проверка не завершена. Пакет не установлен.")
+                    return response.text
 
             ctx = Context(self.settings, self.store, job, message, review=review)
             if self.download and message.actor == "owner":
@@ -460,22 +481,23 @@ class Engine:
                 await self.store.run(lambda db: background.ensure_enabled(db, self.settings))
             call = await self.store.run(lambda db: pending(db, job))
             if call:
-                _, index, effect, group = call
-                tool = tools.get(group[index].tool_name)
-                if effect == "write" and tool and tool.serialize:
-                    if wake:
-                        # Прежде чем занять очередь изменений, уступаем работающему диалогу.
-                        while True:
-                            changed = self.store.changed
-                            if not await self.store.rows(
-                                "SELECT 1 FROM inbox WHERE actor='owner' AND status='running' LIMIT 1"
-                            ):
-                                break
-                            await changed.wait()
-                    async with self.store.writes:
+                turn, index, effect, group = call
+                async with tracing.tool(self.store, turn, index, group[index]):
+                    tool = tools.get(group[index].tool_name)
+                    if effect == "write" and tool and tool.serialize:
+                        if wake:
+                            # Прежде чем занять очередь изменений, уступаем работающему диалогу.
+                            while True:
+                                changed = self.store.changed
+                                if not await self.store.rows(
+                                    "SELECT 1 FROM inbox WHERE actor='owner' AND status='running' LIMIT 1"
+                                ):
+                                    break
+                                await changed.wait()
+                        async with self.store.writes:
+                            await invoke(ctx, tools, *call)
+                    else:
                         await invoke(ctx, tools, *call)
-                else:
-                    await invoke(ctx, tools, *call)
                 continue
             model = (
                 await self.model.select(job, "background" if wake else "chat")

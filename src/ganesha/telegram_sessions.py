@@ -13,14 +13,17 @@ from .routing import model_menu
 from .work import finish
 
 
-def stop(db: sqlite3.Connection, route: str) -> bool:
+def stop(db: sqlite3.Connection, route: str, closed: list[int] | None = None) -> bool:
+    # В closed попадут реплики, закрытые в очереди. До движка они уже не дойдут.
     pending = db.execute(
-        """SELECT id FROM inbox WHERE route=? AND actor='owner'
+        """SELECT id,status FROM inbox WHERE route=? AND actor='owner'
            AND status IN ('queued','running')""",
         (route,),
     ).fetchall()
     for row in pending:
         finish(db, row["id"], "cancelled")
+        if closed is not None and row["status"] == "queued":
+            closed.append(row["id"])
     outgoing = db.execute(
         """UPDATE outbox SET state='cancelled' WHERE route=? AND state='pending'
            AND job IN (SELECT id FROM inbox WHERE route=? AND actor='owner' AND status='done')""",
@@ -32,7 +35,13 @@ def stop(db: sqlite3.Connection, route: str) -> bool:
     return bool(pending or outgoing.rowcount or cancelled)
 
 
-def stop_request(db: sqlite3.Connection, route: str, job: int, target: str | None) -> str:
+def stop_request(
+    db: sqlite3.Connection,
+    route: str,
+    job: int,
+    target: str | None,
+    closed: list[int] | None = None,
+) -> str:
     from .coding import ACTIVE
 
     runs = [
@@ -51,7 +60,7 @@ def stop_request(db: sqlite3.Connection, route: str, job: int, target: str | Non
     if not target and len(runs) > 1:
         return "Укажите поручение " + ", ".join(f"/stop {run}" for run in runs) + " или /stop all."
     db.execute("UPDATE routes SET generation=? WHERE route=?", (job, route))
-    return "Остановка запрошена." if stop(db, route) else "Активной работы в этой теме нет."
+    return "Остановка запрошена." if stop(db, route, closed) else "Активной работы в этой теме нет."
 
 
 def clear_menu(db: sqlite3.Connection, route: str) -> None:
@@ -63,8 +72,14 @@ def clear_menu(db: sqlite3.Connection, route: str) -> None:
     db.execute("UPDATE routes SET menu=NULL,choices=NULL WHERE route=?", (route,))
 
 
-def switch(db: sqlite3.Connection, route: str, session: int, job: int) -> None:
-    stop(db, route)
+def switch(
+    db: sqlite3.Connection,
+    route: str,
+    session: int,
+    job: int,
+    closed: list[int] | None = None,
+) -> None:
+    stop(db, route, closed)
     clear_menu(db, route)
     db.execute("UPDATE routes SET session=?,generation=? WHERE route=?", (session, job, route))
 
@@ -98,7 +113,13 @@ def menu(db: sqlite3.Connection, source: str, route: str, job: int, zone: ZoneIn
 
 
 def resume(
-    db: sqlite3.Connection, source: str, route: str, job: int, number: int, choices: list[int]
+    db: sqlite3.Connection,
+    source: str,
+    route: str,
+    job: int,
+    number: int,
+    choices: list[int],
+    closed: list[int] | None = None,
 ) -> str:
     if not 1 <= number <= len(choices):
         return "Такого номера в списке нет."
@@ -113,7 +134,7 @@ def resume(
     if not db.execute(
         "SELECT 1 FROM routes WHERE route=? AND session=?", (target, session)
     ).fetchone():
-        switch(db, target, session, job)
+        switch(db, target, session, job, closed)
     topic = target.rsplit(":", 1)[1]
     if target == route:
         return "Продолжаем выбранный разговор здесь."
@@ -133,6 +154,7 @@ def receive(
     unquoted: bool = True,
     settings: Settings | None = None,
     upload: Upload | None = None,
+    closed: list[int] | None = None,
 ) -> None:
     route = item.route
     text = item.text.strip()
@@ -212,11 +234,11 @@ def receive(
             "Чтобы ещё раз получить отчёт и файл, отправьте /release show ИДЕНТИФИКАТОР."
         )
     elif text == "/new":
-        switch(db, route, job, job)
+        switch(db, route, job, job, closed)
         db.execute("INSERT INTO activity(job) VALUES(?)", (job,))
         answer = "Новый разговор."
     elif match := re.fullmatch(r"/stop(?: (all|[1-9]\d{0,17}))?", text):
-        answer = stop_request(db, route, job, match[1])
+        answer = stop_request(db, route, job, match[1], closed)
     elif settings and re.match(r"^/jobs(?:\s|$)", text):
         from .schedule import menu as schedules
 
@@ -239,7 +261,8 @@ def receive(
         elif not shown:
             answer = "Сначала откройте список через /resume."
         else:
-            answer = resume(db, source, route, job, int(number[1]), json.loads(shown["choices"]))
+            choices = json.loads(shown["choices"])
+            answer = resume(db, source, route, job, int(number[1]), choices, closed)
     elif not text:
         answer = "Не удалось прочитать сообщение. Пришлите текст."
     else:

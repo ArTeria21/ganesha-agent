@@ -9,6 +9,7 @@ from functools import partial
 
 from pydantic_ai.tools import ToolDefinition
 
+from . import tracing
 from .config import ModelLimits, Settings
 from .context import Snapshot
 from .costs import Unavailable
@@ -468,44 +469,55 @@ async def ask(
                     f"Запрос{cause} не помещается в окно, не хватает около {excess} токенов. "
                     "Выберите модель с большим окном или начните новую беседу."
                 )
-            try:
-                reply = await with_reply(model, candidate.reply).request(
-                    candidate.content.messages, candidate.tools
-                )
-            except (Exception, asyncio.CancelledError) as exc:
-                error = refused(exc) if isinstance(exc, Exception) else None
-                if not error:
-                    state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-                    await ctx.store.execute(
-                        "UPDATE context_views SET state=? WHERE id=?", state, view
+            async with tracing.generation(
+                model.name,
+                candidate.content.messages,
+                candidate.tools,
+                contextMode=candidate.frame.mode,
+                contextReason=candidate.reason,
+                contextView=view,
+                contextWindow=candidate.metrics(),
+            ) as step:
+                try:
+                    reply = await with_reply(model, candidate.reply).request(
+                        candidate.content.messages, candidate.tools
                     )
-                    raise
-                details = candidate.metrics() | {"refusal": error.kind}
-                if error.limit:
-                    details["limit"] = {error.kind: error.limit}
-                await ctx.store.execute(
-                    "UPDATE context_views SET state='size',metrics=? WHERE id=?",
-                    text(details),
-                    view,
-                )
-                retry = await round_.retry(candidate, error)
-                if not retry:
-                    raise Unavailable(
-                        "Модель отклонила размер. Сократить запрос дальше без потери "
-                        "обязательных данных нельзя. Выберите большее окно или новую беседу."
-                    ) from None
-                candidate = retry
-                continue
-            await ctx.store.run(
-                partial(
-                    record,
-                    job=ctx.job,
-                    model=model.name,
-                    response=reply,
-                    tools={t.name: tools[t.name] for t in candidate.tools},
-                    consumed=candidate.content.consumed,
-                    heard=heard,
-                    view=view,
-                )
-            )
-            return
+                    step.response = reply
+                except (Exception, asyncio.CancelledError) as exc:
+                    error = refused(exc) if isinstance(exc, Exception) else None
+                    if not error:
+                        state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                        await ctx.store.execute(
+                            "UPDATE context_views SET state=? WHERE id=?", state, view
+                        )
+                        raise
+                    step.status(error.kind)
+                    details = candidate.metrics() | {"refusal": error.kind}
+                    if error.limit:
+                        details["limit"] = {error.kind: error.limit}
+                    await ctx.store.execute(
+                        "UPDATE context_views SET state='size',metrics=? WHERE id=?",
+                        text(details),
+                        view,
+                    )
+                else:
+                    await ctx.store.run(
+                        partial(
+                            record,
+                            job=ctx.job,
+                            model=model.name,
+                            response=reply,
+                            tools={t.name: tools[t.name] for t in candidate.tools},
+                            consumed=candidate.content.consumed,
+                            heard=heard,
+                            view=view,
+                        )
+                    )
+                    return
+            retry = await round_.retry(candidate, error)
+            if not retry:
+                raise Unavailable(
+                    "Модель отклонила размер. Сократить запрос дальше без потери "
+                    "обязательных данных нельзя. Выберите большее окно или новую беседу."
+                ) from None
+            candidate = retry

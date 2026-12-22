@@ -37,6 +37,7 @@ from .memory import MEMORY_TOOLS
 from .skills import SKILL_TOOLS
 from .telegram import Address, download, identify, poll
 from .tools import LOCAL_TOOLS, Tool
+from .tracing import exporting
 from .work import finish, recover
 
 
@@ -90,6 +91,7 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     await store.run(recover)
     started = set()
     async with (
+        exporting(engine.settings),
         web_login(engine.settings, store),
         a2a_server.listen(engine.settings, store, engine.model),
         asyncio.TaskGroup() as tasks,

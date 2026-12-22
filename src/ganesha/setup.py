@@ -454,6 +454,7 @@ class Wizard:
             f"Беседа · {chat} · {payment(chat)}",
             "Фон · " + (f"{background} · {payment(background)}" if background else "выключен"),
             f"Фон за сутки · {s.background_budget_usd} USD",
+            s.tracing_status(),
             "Голос · "
             + {
                 "off": "выключен",

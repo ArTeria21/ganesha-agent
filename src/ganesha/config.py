@@ -3,6 +3,7 @@ import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -108,6 +109,18 @@ class Settings(BaseSettings):
     background_budget_usd: Decimal = Field(default=Decimal(0), ge=0)
     live_tests: str = ""
     live_budget_usd: Decimal = Field(default=Decimal(0), ge=0)
+    langfuse_public_key: SecretStr | None = Field(
+        default=None, validation_alias="LANGFUSE_PUBLIC_KEY"
+    )
+    langfuse_secret_key: SecretStr | None = Field(
+        default=None, validation_alias="LANGFUSE_SECRET_KEY"
+    )
+    langfuse_base_url: str | None = Field(default=None, validation_alias="LANGFUSE_BASE_URL")
+    langfuse_enabled: bool = Field(default=True, validation_alias="LANGFUSE_TRACING_ENABLED")
+    langfuse_environment: str = Field(
+        default="production", validation_alias="LANGFUSE_TRACING_ENVIRONMENT"
+    )
+    langfuse_release: str | None = Field(default=None, validation_alias="LANGFUSE_RELEASE")
     max_tokens: int = Field(default=8192, gt=0, le=1_000_000)
     windows: dict[str, ModelLimits] = Field(default_factory=dict)
     tariffs: dict[str, Tariff] = Field(default_factory=dict)
@@ -146,6 +159,32 @@ class Settings(BaseSettings):
     timezone: str = "Europe/Vienna"
     telegram_bot_token: SecretStr | None = None
     telegram_owner_id: int | None = Field(default=None, gt=0)
+
+    @property
+    def tracing_endpoint(self) -> str | None:
+        base = self.langfuse_base_url
+        if not (
+            self.langfuse_enabled and self.langfuse_public_key and self.langfuse_secret_key and base
+        ):
+            return None
+        try:
+            url = urlsplit(base)
+            if not url.hostname or url.username is not None or url.query or url.fragment:
+                return None
+            if url.scheme == "https" or (
+                url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")
+            ):
+                return base
+        except ValueError:
+            pass
+        return None
+
+    def tracing_status(self) -> str:
+        if self.tracing_endpoint:
+            return "Langfuse · настроен экспорт текста, включая историю, память и переписку"
+        if self.langfuse_enabled and (self.langfuse_public_key or self.langfuse_secret_key):
+            return "Langfuse выключен. Проверьте оба ключа и адрес LANGFUSE_BASE_URL."
+        return "Langfuse · выключен"
 
     def api_key(self, provider: str) -> str:
         key = {

@@ -10,6 +10,7 @@ from typing import ClassVar, Literal
 from pydantic import Field
 from pydantic_ai.messages import BinaryContent, UserContent
 
+from . import tracing
 from .artifacts import Artifact, prepare
 from .costs import Unavailable
 from .inbox import Input
@@ -125,7 +126,11 @@ async def prepare_item(ctx: Context, row: sqlite3.Row, download: Download) -> No
     if mode == "off" or mode != ctx.settings.voice_mode:
         raise Unavailable("Нет разрешённого маршрута голоса. Проверьте GANESHA_VOICE_MODE.")
     if mode == "stt":
-        await transcribe(ctx, job, mime, file)
+        async with tracing.observe(
+            "transcribe-voice", "generation", model="openai:" + ctx.settings.stt_model
+        ) as step:
+            step.input = {"mime": mime, "bytes": file.size}
+            step.output = await transcribe(ctx, job, mime, file)
 
 
 def can_listen(ctx: Context, model: str, mime: str) -> bool:
