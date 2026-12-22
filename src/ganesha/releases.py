@@ -381,10 +381,11 @@ def released(root: Path, build: Build) -> Sources:
         "Локальный опыт не выпускается напрямую. Перенесите правку в main через PR "
         "и выполните на сервере ganesha update.",
     )
-    passed = checks.get("pytest")
+    numbers = checks.get("pytest"), checks.get("ci")
     require(
-        checks.get("ruff") == checks.get("mypy") == "passed" and type(passed) is int and passed > 0,
-        "Нет результатов Ruff, mypy и pytest для этой сборки",
+        checks.get("ruff") == checks.get("mypy") == "passed"
+        and all(type(number) is int and number > 0 for number in numbers),
+        "Нет результатов Ruff, mypy, pytest и CI для этой сборки",
     )
     files = export(root, build.revision)
     require(content(files) == build.files, "Сборка не совпадает со своим коммитом main")

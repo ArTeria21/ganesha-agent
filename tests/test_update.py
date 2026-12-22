@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx2
 import pytest
 from test_evolution import GATE, NEW, OLD, PATH, env
 from test_memory import say
@@ -60,6 +61,26 @@ class Server:
         self.units = Units(settings.home)
         self.units.answered(base.key)
         self.gate = 0
+        self.answer: tuple[int, dict[str, object]] = 200, {}
+
+    def github(self, url: str, *, params: dict[str, str], timeout: float) -> httpx2.Response:
+        assert url.endswith("/ArTeria21/ganesha-agent/actions/workflows/ci.yml/runs")
+        code, changes = self.answer
+        run = {
+            "id": 7,
+            "path": ".github/workflows/ci.yml",
+            "head_sha": params["head_sha"],
+            "head_branch": "main",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": "https://github.com/runs/7",
+        }
+        # Старый успешный запуск не перекрывает новый результат.
+        runs = [run | changes, run | {"id": 6} | ({} if "status" in changes else changes)]
+        return httpx2.Response(
+            code, json={"workflow_runs": runs}, request=httpx2.Request("GET", url)
+        )
 
     def systemctl(self, *args: str, **kwargs: object) -> str:
         if args[0] == "stop":
@@ -141,6 +162,7 @@ def server(
     initialize(settings.home, base)
     result = Server(settings, remote, base)
     monkeypatch.setattr(rollout.Systemd, "run", Mock(side_effect=result.systemctl))
+    monkeypatch.setattr(httpx2, "get", result.github)
     return result
 
 
@@ -151,6 +173,7 @@ def test_several_changes_one_decision(server: Server, run: Run) -> None:
     target = remote.commit("Самоправка \x1b[2J", {PATH: NEW})
     shown = run(server, "update", "--check")
     assert base.key in shown and base.revision in shown and target in shown
+    assert "CI прошёл · https://github.com/runs/7" in shown
     assert "Разработчик" in shown and "Самоправка" in shown and "\x1b" not in shown
     assert server.untouched() and len(list((root / "manifests").iterdir())) == 1
 
@@ -281,6 +304,39 @@ def test_refused_before_stop(
         rollout.Journal(base.key).write(home)
     assert server.untouched()
     assert not [p for p in (root / "builds").iterdir() if len(p.name) != 64]
+
+
+@pytest.mark.parametrize(
+    ("code", "changes", "message"),
+    [
+        (200, {"status": "in_progress", "conclusion": None}, "CI ещё выполняется"),
+        (200, {"status": "completed", "conclusion": "failure"}, "CI не прошёл"),
+        (200, {"event": "pull_request"}, "нет запуска CI"),
+        (200, {"head_branch": "fix"}, "нет запуска CI"),
+        (200, {"head_sha": "a" * 64}, "нет запуска CI"),
+        (200, {"path": ".github/workflows/other.yml"}, "нет запуска CI"),
+        (403, {}, "Результат CI неизвестен"),
+    ],
+)
+def test_requires_ci_of_exact_commit(
+    server: Server,
+    run: Run,
+    code: int,
+    changes: dict[str, object],
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server.remote.commit("B", {PATH: NEW})
+    server.answer = code, changes
+    monkeypatch.setattr(rehearsal, "run", Mock(side_effect=AssertionError("Рано проверять код")))
+    ask = Mock()
+    for args, answer in ((("--check",), None), ((), ask)):
+        with pytest.raises(SystemExit) as failure:
+            run(server, "update", *args, answer=answer)
+        assert failure.value.code == 1 and message in capsys.readouterr().err
+    ask.assert_not_called()
+    assert server.untouched()
 
 
 def test_first_transition_from_old_service(

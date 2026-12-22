@@ -2,7 +2,7 @@
 
 **22.12.2026 · принятое решение для [F12](../requirements.md).** Владелец выбрал единый репозиторий GitHub для своих правок и самоправок Ganesha.
 
-**Состояние.** Работают `ganesha update --check` и `ganesha update` ([код](../../src/ganesha/update.py), [порядок для владельца](../operations.md#обновление-из-github)). Прямой выпуск локального опыта закрыт. Пока нет сверки с CI и защиты `main`, публикации самоправок через PR и выбора сборки из `main` в Telegram. До их появления результат CI смотрит и правки агента переносит владелец, решение о выпуске он принимает в терминале.
+**Состояние.** Работают `ganesha update --check` и `ganesha update` ([код](../../src/ganesha/update.py), [порядок для владельца](../operations.md#обновление-из-github)). Прямой выпуск локального опыта закрыт. [CI](../../.github/workflows/ci.yml) проверяет PR и `main`, для выпуска нужен его успешный результат на выбранном коммите. [Набор правил `main`](../operations.md#правила-main-на-github) владелец включает на GitHub отдельно. Пока нет публикации самоправок через PR и выбора сборки из `main` в Telegram. До их появления правки агента переносит владелец, решение о выпуске он принимает в терминале.
 
 ## Повседневная работа
 
@@ -38,7 +38,7 @@
 
 ### Кто может сливать
 
-На момент проверки `main` публичного личного репозитория не защищена, workflows отсутствуют. До выдачи прав на публикацию нужны следующие меры.
+До выдачи прав на публикацию нужны следующие меры. Первая сделана в [`ci.yml`](../../.github/workflows/ci.yml), точные настройки второй без Restrict updates перечислены в [эксплуатации](../operations.md#правила-main-на-github).
 
 - Запустить CI на `pull_request` с результатом пробного слияния и на `push` в `main`. Проверки из [AGENTS.md](../../AGENTS.md) выполнять на GitHub-hosted Linux с Python 3.13 и синтетическими данными. Только чтение содержимого, без секретов и доступа к VPS. [Не запускать код PR с полномочиями целевой ветки](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
 - Для `main` требовать PR, успешную обязательную проверку на актуальной базе, запретить удаление и force push. Для одного владельца оставить возможность слияния собственного PR без второго рецензента. Отдельным [правилом Restrict updates](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-updates) разрешить обновление только владельцу как единственному администратору через PR. [Исключение](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository#granting-bypass-permissions-for-your-branch-or-tag-ruleset) относится только к этому правилу. Общие проверки обязательны и для владельца.

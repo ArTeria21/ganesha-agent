@@ -44,7 +44,7 @@ from ganesha.telegram import Text, save_packet
 from ganesha.tools import project_path
 
 base = base_fixture
-CHECKS = {"ruff": "passed", "mypy": "passed", "pytest": 2}
+CHECKS = {"ruff": "passed", "mypy": "passed", "pytest": 2, "ci": 7}
 RELEASE = {"source": releases.REMOTE, "checks": CHECKS}
 
 
@@ -154,7 +154,8 @@ def test_before_pause(
         ("experiment", "ganesha update"),
         ("branch", "ganesha update"),
         ("unchecked", "Нет результатов"),
-        ("untested", "Нет результатов"),
+        ("pytest", "Нет результатов"),
+        ("ci", "Нет результатов"),
         ("tree", "не совпадает со своим коммитом"),
         ("gate", "Программа переключения"),
     ],
@@ -169,8 +170,8 @@ def test_only_checked_main_is_released(
         target = replace(candidate, evidence={"plan": {}, "checks": {"passed": 2}})
     elif defect == "unchecked":
         target = replace(candidate, evidence={"source": releases.REMOTE})
-    elif defect == "untested":
-        target = replace(candidate, evidence=RELEASE | {"checks": CHECKS | {"pytest": 0}})
+    elif defect in CHECKS:
+        target = replace(candidate, evidence=RELEASE | {"checks": CHECKS | {defect: 0}})
     elif defect == "tree":
         files |= {PATH: b"other = 1\n"}
         target = replace(candidate, files=releases.content(files))

@@ -10,11 +10,15 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+import httpx2
+
 from . import launcher, rehearsal, releases, rollout
 from .releases import MAIN, Build, Invalid, Sources, require
 from .terminal import printable
 
 READY = 60
+WORKFLOW = ".github/workflows/ci.yml"
+RUNS = "https://api.github.com/repos/ArTeria21/ganesha-agent/actions/workflows/ci.yml/runs"
 HELP = "Порядок для этого случая · docs/operations.md, раздел «Обновление из GitHub»."
 
 
@@ -43,6 +47,41 @@ def fetch(root: Path) -> str:
         ) from exc
     stamp.touch(mode=0o600)
     return releases.git(root, "rev-parse", "--verify", MAIN + "^{commit}").decode().strip()
+
+
+def ci(revision: str) -> int:
+    """Успешный запуск на push именно этого коммита в main. Проверка из PR его не заменяет."""
+    expected = (revision, "main", "push", WORKFLOW)
+    try:
+        reply = httpx2.get(
+            RUNS, params={"head_sha": revision, "branch": "main", "event": "push"}, timeout=15
+        )
+        reply.raise_for_status()
+        runs = [
+            run
+            for run in reply.json()["workflow_runs"]
+            if (run["head_sha"], run["head_branch"], run["event"], run["path"].partition("@")[0])
+            == expected
+        ]
+    except (httpx2.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise Invalid(
+            "Результат CI неизвестен, GitHub API недоступен или исчерпан лимит запросов. "
+            "Повторите позже"
+        ) from exc
+    require(
+        runs,
+        "Для этого коммита main нет запуска CI. Повторите через минуту, затем проверьте Actions",
+    )
+    last = max(runs, key=lambda run: run["id"])
+    link = printable(last["html_url"])
+    require(last["status"] == "completed", f"CI ещё выполняется ({link}). Повторите позже")
+    require(
+        last["conclusion"] == "success",
+        f"CI не прошёл ({link}). Исправьте main через новый PR. При сбое самого GitHub "
+        "перезапустите проверку там же",
+    )
+    print(f"CI прошёл · {link}")
+    return int(last["id"])
 
 
 def obstacles(home: Path, old: Sources, new: Sources) -> list[str]:
@@ -75,7 +114,9 @@ def confirmed(home: Path, service: rollout.Systemd, key: str) -> None:
     )
 
 
-def prepare(root: Path, base: Build, target: str, files: Sources, changes: list[str]) -> Build:
+def prepare(
+    root: Path, base: Build, target: str, files: Sources, changes: list[str], run: int
+) -> Build:
     patch = releases.diff(root, base.revision, target, 4_000_000)
     runtime = releases.runtime_id(files)
     with tempfile.TemporaryDirectory(dir=root / "builds") as tmp:
@@ -95,7 +136,7 @@ def prepare(root: Path, base: Build, target: str, files: Sources, changes: list[
                 "source": releases.REMOTE,
                 "checked": datetime.now(UTC).isoformat(),
                 "changes": changes,
-                "checks": {"ruff": "passed", "mypy": "passed", "pytest": passed},
+                "checks": {"ruff": "passed", "mypy": "passed", "pytest": passed, "ci": run},
             },
             patch,
         )
@@ -136,7 +177,11 @@ def update(home: Path, *, check: bool) -> None:
     if files == old:
         print("Файлы поставки совпадают. Перезапуск не нужен.")
         return
-    blocked = obstacles(home, old, files)
+    blocked, run = obstacles(home, old, files), 0
+    try:
+        run = ci(target)
+    except Invalid as exc:
+        blocked.append(f"{exc}.")
     require(
         not blocked,
         " ".join(["Обычное обновление недоступно.", *blocked, "Служба не менялась.", HELP]),
@@ -150,11 +195,11 @@ def update(home: Path, *, check: bool) -> None:
     # Обрыв SSH должен убрать временные файлы так же, как Ctrl+C.
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     print("\nГотовлю и проверяю сборку. Служба продолжает работать.", flush=True)
-    build = prepare(root, base, target, files, changes)
+    build = prepare(root, base, target, files, changes, run)
     print(releases.show(root, build.key))
     print(
         f"\nПолный diff выше. Изменения\n  {'\n  '.join(changes)}\n"
-        f"Ruff и mypy прошли, pytest · {build.evidence['checks']['pytest']}\n"
+        f"CI, Ruff и mypy прошли, pytest на сервере · {build.evidence['checks']['pytest']}\n"
         f"Git {target}\nСборка {build.key}\nИсходная {base.key}\n"
         "Новая версия получит права службы, включая доступ к данным, ключам и сети. "
         "Если она не ответит при запуске, вернётся исходная."
