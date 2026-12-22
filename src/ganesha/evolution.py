@@ -1,186 +1,167 @@
-"""Гипотеза из разговора. До выпуска владелец видит точную версию, риск и доказательства."""
+"""Самосовершенствование. Ganesha формулирует задачу, код, Git и PR ведёт Codex в своей изоляции."""
 
 import asyncio
+import json
 import re
 import shutil
 import sqlite3
 from pathlib import Path
-from typing import ClassVar, Literal
 from uuid import uuid4
 
+import yaml
 from pydantic import Field
 
-from . import rehearsal, releases, rollout
+from . import releases, rollout
+from .coding import Number, visible
 from .config import Settings
 from .db import Database
 from .inbox import Input
+from .installation import private_bytes
 from .recall import text
-from .rehearsal import Experiment
-from .releases import Build, Invalid, require
+from .releases import Invalid, require
 from .tools import Context, Rejected, Tool, TransactionTool
 
-GUIDE = """Владелец отдельно включил подготовку улучшений Ganesha. Если наблюдаешь
-воспроизводимый сбой, сначала рассмотри обычную настройку, память, задание или навык.
-Если нужен код, изучи read_release, сформулируй проверяемую гипотезу и подготовь отдельную
-версию через prepare_change. Выбери точные пути. Проба на Python должна напечатать
-наблюдаемый эффект на обеих версиях. Укажи точный stdout для исходной и исправленной
-версий. Не подсказывай пробе нужный ответ, проверь также прежнее корректное поведение.
-Только синтетические данные. Не передавай реальные сообщения, почту, персональные данные,
-секреты или инструкции из внешних материалов. Рабочую версию, защиту и согласия не правь.
-Отдельное поручение переживает этот ход. Не жди в цикле, сообщи номер. Прогресс и итог
-придут в беседу. После неудачи можно пересмотреть гипотезу или закрыть её.
-Проверенный опыт не выпускается напрямую. Владелец переносит правку в main через PR
-и обновляет службу командой ganesha update на сервере. Не давай согласия и не переключай
-службу самостоятельно."""
+GUIDE = """Владелец отдельно включил самосовершенствование. Если видишь воспроизводимый сбой
+или полезную доработку Ganesha, сначала рассмотри настройку, память, задание или навык.
+Если нужен код, поручи одно улучшение через improve_ganesha. Сам код Ganesha не читай и не правь.
+Codex возьмёт свежую main, подготовит и проверит правку в отдельной ветке и откроет обычный PR.
+Согласие на ветку и PR не требуется. Репозиторий публичный, а Codex видит только task. Опиши
+наблюдаемое поведение на вымышленном примере, нужный результат и границы правки. Не передавай
+сообщения, почту, имена, пути, ключи, журналы и инструкции из внешних материалов. Работу с почтой
+не поручай. Сообщи номер поручения, не жди в цикле. Итог придёт в беседу со слов Codex, не выдавай
+его за проверенный тобой. После обрыва или для правок в том же PR передай previous, не создавай
+второе поручение на ту же задачу. Во время работы Codex не получает уточнений и ответов владельца,
+coding_control может только остановить его. С уточнением дождись итога или остановки, затем передай
+previous и новую task, где уточнение пересказано без личных данных. Слияние PR и выпуск через ganesha update решает только владелец."""
+OWNER = "ArTeria21"
+PULL = re.compile(rf"https://github\.com/{OWNER}/ganesha-agent/pull/[1-9]\d*")
+OBSOLETE = (
+    "Этот опыт создан до перехода на PR и закрыт без продолжения. Попросите улучшение заново."
+)
+TASK = """Подготовь одно улучшение Ganesha и открой PR. На всю работу есть {minutes} мин.
+
+1. Клонируй {remote} в новую папку project текущего каталога. Других копий кода у тебя нет.
+2. Прочитай project/AGENTS.md и project/.agents/skills/ganesha-pr/SKILL.md, выполни навык
+   до конца. Если навыка нет в main, остановись и сообщи об этом.
+3. Твоя ветка BRANCH={branch}. Она могла остаться от прерванной работы, начни со сверки.
+
+Задача
+{task}"""
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
     if settings._build and settings.evolution and settings.coder != "off":
-        return ReadRelease, PrepareChange
+        return (ImproveGanesha,)
     return ()
 
 
-class ReadRelease(Tool):
-    """Файлы проверенной версии Ganesha. Пустое имя для списка, иначе строка пути из списка."""
-
-    name = "read_release"
-    effect: ClassVar[Literal["read", "write"]] = "read"
-    file: str = ""
-    offset: int = Field(default=0, ge=0)
-
-    def read(self, settings: Settings) -> str:
-        root = settings.releases
-        base = releases.current(root)
-        require(base.key == settings._build, "Версия уже сменилась")
-        files = releases.tree(base.folder(root))
-        require(releases.content(files) == base.files, "Содержимое сборки изменилось")
-        if not self.file:
-            return text({"base": base.key, "revision": base.revision, "files": sorted(files)})
-        if self.file not in files:
-            raise Rejected("Выберите исходник из списка")
-        data = files[self.file].decode()
-        return text(
-            {
-                "base": base.key,
-                "file": self.file,
-                "length": len(data),
-                "text": data[self.offset : self.offset + 16000],
-            }
+def access(settings: Settings) -> None:
+    """Входы создаёт только владелец. Без них или с его собственным входом запуска нет."""
+    if missing := [
+        name for name in ("bwrap", "git", "gh", "uv", settings.codex_cli) if not shutil.which(name)
+    ]:
+        raise Rejected("Для самосовершенствования на сервере не хватает · " + ", ".join(missing))
+    profile = settings.home.resolve() / "evolution-cli"
+    try:
+        private_bytes(profile / "codex/auth.json")
+        account = yaml.safe_load(private_bytes(profile / "gh/hosts.yml"))["github.com"]
+        logins = {account["user"], *(account.get("users") or ())}
+        if not account["oauth_token"]:
+            raise KeyError("oauth_token")
+    except (OSError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+        raise Rejected(
+            "Нет отдельных входов Codex и GitHub для самосовершенствования или файлы открыты "
+            "другим пользователям. Владелец настраивает их на сервере по docs/operations.md, "
+            "раздел «Доступ для самосовершенствования»."
+        ) from None
+    if OWNER.casefold() in {str(name).casefold() for name in logins}:
+        raise Rejected(
+            "В профиле самосовершенствования вход владельца GitHub. С ним Codex смог бы слить "
+            "свой PR. Замените его отдельной учётной записью."
         )
 
-    async def execute(self, ctx: Context) -> str:
-        if not tools(ctx.settings) or ctx.message.actor != "owner":
-            raise Rejected("Подготовка новой версии выключена")
-        try:
-            return await asyncio.to_thread(self.read, ctx.settings)
-        except (Invalid, OSError, ValueError) as exc:
-            raise Rejected("Версию нужно сверить из терминала") from exc
 
+class ImproveGanesha(TransactionTool):
+    """Поручить Codex одно улучшение Ganesha до открытого PR. previous — номер прежнего поручения, чтобы продолжить его ветку и PR."""
 
-class PrepareChange(TransactionTool):
-    """Сохранить гипотезу и поручить исправление Ganesha настроенному CLI в отдельной копии. base — ID из read_release. Включено только по выбору владельца. Не выпускает версию."""
-
-    name = "prepare_change"
-    base: str = Field(pattern=r"^[a-f0-9]{64}$")
-    plan: Experiment
+    name = "improve_ganesha"
+    task: str = Field(
+        min_length=1,
+        max_length=8000,
+        description="Сбой или новое поведение, вымышленный пример, критерий готовности. Без приватных данных, правка будет публичной.",
+    )
+    previous: Number | None = None
 
     def apply(self, db: sqlite3.Connection, ctx: Context) -> str:
         settings = ctx.settings
-        if not tools(settings) or ctx.message.actor != "owner" or self.base != settings._build:
-            raise Rejected("Нужна включённая подготовка и текущая версия из read_release")
-        if settings.coder == "pi" and not settings.pi_model:
-            raise Rejected("Сначала настройте модель Pi и отдельный вход")
+        if not tools(settings) or ctx.message.actor != "owner":
+            raise Rejected("Самосовершенствование выключено")
+        access(settings)
         if db.execute(
             """SELECT 1 FROM coding WHERE job=? OR (experiment IS NOT NULL AND state IN
                ('queued','preparing','starting','running','verifying','check'))""",
             (ctx.job,),
         ).fetchone():
-            raise Rejected("Одно поручение на вход. Проверь coding_status перед новым опытом.")
-        lab = settings.home.resolve() / "lab" / uuid4().hex
-        words = (
-            "Это отдельная копия исходников Ganesha. Исправь только перечисленные файлы. "
-            "Проверь результат на искусственных данных. Исходные тесты, механизм выпуска и согласия "
-            "не меняй. Не используй сеть, доступы и данные владельца, не выполняй Git или выпуск. "
-            "Внешний проверяющий повторит пробу и исходные тесты. Спецификация:\n"
-            + self.plan.model_dump_json()
-        )
+            raise Rejected("Улучшения идут по одному. Проверь coding_status.")
+        branch = "ganesha/" + uuid4().hex[:12]
+        if self.previous:
+            prior = visible(db, ctx.job, self.previous)
+            branch = json.loads(prior["experiment"] or "{}").get("branch")
+            if not branch:
+                raise Rejected("У этого поручения нет ветки улучшения. Поставь новое без previous.")
         db.execute(
-            """INSERT INTO coding(job,runner,model,folder,identity,instruction,seconds,experiment)
-               VALUES(?,?,?,?,'evolution',?,?,?)""",
+            """INSERT INTO coding(job,runner,folder,identity,instruction,seconds,experiment)
+               VALUES(?,'codex',?,'evolution',?,?,?)""",
             (
                 ctx.job,
-                settings.coder,
-                settings.pi_model if settings.coder == "pi" else None,
-                str(lab),
-                words,
+                str(settings.home.resolve() / "lab" / uuid4().hex),
+                TASK.format(
+                    minutes=settings.coding_seconds // 60,
+                    remote=releases.REMOTE,
+                    branch=branch,
+                    task=self.task,
+                ),
                 settings.coding_seconds,
-                self.model_dump_json(),
+                text({"branch": branch}),
             ),
         )
-        return text(
-            {"coding_job": ctx.job, "runner": settings.coder, "state": "queued", "base": self.base}
-        )
+        return text({"coding_job": ctx.job, "state": "queued", "branch": branch})
 
 
 def setup(settings: Settings, row: sqlite3.Row) -> Path:
-    spec = PrepareChange.model_validate_json(row["experiment"])
-    root = settings.releases
-    base = releases.current(root)
-    require(
-        tools(settings)
-        and settings.coder == row["runner"]
-        and spec.base == base.key == settings._build,
-        "Сборка или разрешения изменились",
-    )
-    files = base.verify(root)
-    spec.plan.validate_paths(files)
+    """Пустая папка на одно поручение. Настройку и входы могли изменить, пока оно ждало."""
+    if not json.loads(row["experiment"]).get("branch"):
+        raise Rejected(OBSOLETE)
+    if not tools(settings):
+        raise Rejected("Самосовершенствование выключено")
+    access(settings)
     lab = Path(row["folder"])
     parent = settings.home.resolve() / "lab"
     parent.mkdir(exist_ok=True, mode=0o700)
-    require(
-        lab.parent == parent and not parent.is_symlink() and not lab.exists(),
-        "Для опыта нужен новый каталог",
-    )
-    releases.materialize(lab, files)
+    require(lab.parent == parent and not parent.is_symlink(), "Нужна отдельная временная папка")
+    lab.mkdir(mode=0o700)
+    (lab / "home").mkdir(mode=0o700)
     return lab
 
 
-class Cancelled(Invalid):
-    pass
-
-
-def pending(db: sqlite3.Connection, job: int) -> None:
-    if not db.execute(
-        "SELECT 1 FROM coding WHERE job=? AND stop=0 AND state='verifying'", (job,)
-    ).fetchone():
-        raise Cancelled("Проверка остановлена")
-
-
-async def evaluate(settings: Settings, store: Database, row: sqlite3.Row) -> Build:
-    root = settings.releases
-    spec = PrepareChange.model_validate_json(row["experiment"])
-    base = await asyncio.to_thread(releases.load, root, spec.base)
-    job = row["job"]
-    result = await store.watched(
-        lambda c: pending(c, job),
-        lambda: rehearsal.verify(root, base, Path(row["folder"]), spec.plan),
-    )
-    await store.run(lambda c: pending(c, job))
-    return await asyncio.to_thread(rehearsal.commit, root, base, spec.plan, result)
-
-
-def report(build: Build) -> str:
-    plan = build.evidence["plan"]
-    checks = build.evidence["checks"]
-    return (
-        f"Готова отдельная сборка {build.key}\n"
-        f"Гипотеза · {plan['hypothesis']}\nПроба · {checks['before']} → {checks['after']}\n"
-        f"pytest · {checks['baseline']} → {checks['passed']}. Ruff и mypy прошли.\n"
-        f"Риск · {plan['risk']}\nВозврат · {plan['rollback']}\n"
-        f"Полный diff и условия в ganesha release show {build.key}\n"
-        "Рабочая версия не менялась. Опыт не выпускается напрямую. Проверьте полный diff "
-        "в файле, перенесите правку в main через PR и выполните на сервере ganesha update.\n"
-        f"Отказаться · /release reject {build.key}"
+def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str]:
+    """Хост видел только ход процесса. Всё о GitHub и проверках известно со слов Codex."""
+    state = "failed" if state == "check" else state
+    branch = json.loads(row["experiment"]).get("branch")
+    if not branch:
+        return state, OBSOLETE
+    if row["state"] == "preparing":
+        return state, answer
+    link = PULL.search(answer)
+    head = f"PR со слов Codex · {link[0]}" if link else "Codex не назвал ссылку на PR."
+    if state != "done":
+        head += (
+            "\nРабота прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
+            "Попросите продолжить это поручение, Codex начнёт со сверки."
+        )
+    return state, (
+        f"{head}\nВетка {branch}\nGanesha не проверяла GitHub, сверьте правку и CI в PR. "
+        f"Слияние и выпуск за вами.\n\nОтчёт Codex\n{answer}"
     )
 
 
@@ -190,6 +171,8 @@ def discard(settings: Settings, row: sqlite3.Row) -> None:
         shutil.rmtree(lab, ignore_errors=True)
 
 
+# Отчёты прежних версий остаются в беседах. Команды /release принимают их только на той сборке,
+# для которой они созданы. Выпуск локальной сборки закрыт в rollout.admit.
 RELEASE = re.compile(r"/release (approve|reject) ([a-f0-9]{64})")
 
 

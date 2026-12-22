@@ -108,17 +108,18 @@ class AppServer:
 
 
 def environment(settings: Settings, runner: str) -> dict[str, str]:
-    profile = settings.home / (runner + "-cli")
+    # Обычные сеансы Codex содержат проекты владельца. У самосовершенствования свой профиль.
+    profile = settings.home / ("evolution-cli/codex" if runner == "evolution" else runner + "-cli")
     home = settings.home / "cli-home"
     for folder in (profile, home):
         folder.mkdir(mode=0o700, exist_ok=True)
         if folder.is_symlink() or folder.stat().st_mode & 0o077:
             raise PermissionError("Профиль CLI должен быть отдельным приватным каталогом")
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "LANG": "C.UTF-8"}
-    if runner == "codex":
-        env["CODEX_HOME"] = str(profile)
-    else:
+    if runner == "pi":
         env.update(PI_CODING_AGENT_DIR=str(profile), PI_OFFLINE="1")
+    else:
+        env["CODEX_HOME"] = str(profile)
     return env
 
 
@@ -153,12 +154,14 @@ async def version(settings: Settings, runner: str) -> str:
 async def channel(
     settings: Settings, runner: str, args: list[str], cwd: Path | None
 ) -> AsyncIterator[AppServer]:
-    env = await asyncio.to_thread(environment, settings, runner)
-    program = settings.codex_cli if runner == "codex" else settings.pi_cli
-    prefix = []
-    if cwd and (settings._managed or settings._build):
-        from .isolation import workspace
+    from .isolation import improvement, workspace
 
+    env = await asyncio.to_thread(environment, settings, runner)
+    program = settings.pi_cli if runner == "pi" else settings.codex_cli
+    prefix = []
+    if cwd and runner == "evolution":
+        prefix = await asyncio.to_thread(improvement, settings.home, cwd, program)
+    elif cwd and (settings._managed or settings._build):
         prefix = await asyncio.to_thread(
             workspace, settings.home, cwd, runner=runner, executable=program
         )
@@ -208,7 +211,9 @@ async def channel(
 
 
 @asynccontextmanager
-async def app_server(settings: Settings, cwd: Path | None = None) -> AsyncIterator[AppServer]:
+async def app_server(
+    settings: Settings, cwd: Path | None = None, runner: str = "codex"
+) -> AsyncIterator[AppServer]:
     args = [
         "app-server",
         "--stdio",
@@ -217,7 +222,7 @@ async def app_server(settings: Settings, cwd: Path | None = None) -> AsyncIterat
         "-c",
         "check_for_update_on_startup=false",
     ]
-    async with channel(settings, "codex", args, cwd) as client:
+    async with channel(settings, runner, args, cwd) as client:
         async with asyncio.timeout(10):
             params: dict[str, Any] = {"clientInfo": {"name": "ganesha", "version": "0.1.0"}}
             if cwd:
