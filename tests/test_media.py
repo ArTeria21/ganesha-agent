@@ -5,13 +5,18 @@ import os
 import shutil
 import subprocess
 from collections.abc import AsyncGenerator, Callable, Coroutine
+from functools import partial
 from typing import Any, cast
+from unittest.mock import AsyncMock, call
 
+import aiohttp
 import httpx2
 import pytest
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import GetFile, TelegramMethod
 from aiogram.types import BufferedInputFile, File, Update
+from multidict import CIMultiDict
 from pydantic import SecretStr
 from pydantic_ai.messages import (
     BinaryContent,
@@ -137,7 +142,7 @@ class Conversation:
         self.calls = list(calls)
         self.blobs = blobs
 
-    async def read(self, key: str) -> bytes:
+    async def read(self, key: str, expected: int | None) -> bytes:
         self.downloads.append(key)
         return self.blobs[key]
 
@@ -340,10 +345,133 @@ async def test_correction_during_transcription(
     assert len(await store.rows("SELECT 1 FROM costs")) == 1
 
 
-async def test_download_errors_and_limits(settings: Settings, store: Database) -> None:
+async def test_voice_recovers_from_broken_stream(
+    settings: Settings, store: Database, voice: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    class BrokenStream(DownloadWire):
+        async def stream_content(self, *args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+            if len(self.fetched) == 1:
+                yield self.data[:10]
+                raise TimeoutError("321:TEST_ONLY")
+            yield self.data
+
+    settings.voice_mode = "native"
+    settings.native_audio_models = MODEL
+    wire = BrokenStream(voice)
+    ctx = Conversation(settings, {})
+    engine = ctx.engine(store)
+    engine.download = None
+    await bind(store)
+    async with running(engine, wire):
+        wire.input.put_nowait([update(2, "", TOPIC, voice=VOICE)])
+        assert (await wire.sent.get()).text == "Ответ"
+    assert wire.fetched == ["secret-handle"] * 2
+    assert len(ctx.requests) == 1 and ctx.inputs() == [voice]
+    assert len(await store.rows("SELECT 1 FROM outbox WHERE kind='text'")) == 1
+    assert "TimeoutError" in caplog.text
+    assert "TEST_ONLY" not in caplog.text and "secret-handle" not in caplog.text
+
+
+async def test_download_rate_limit_then_short_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    wire = DownloadWire(b"complete")
+    method = GetFile(file_id="abc")
+    get = AsyncMock(
+        side_effect=[
+            TelegramRetryAfter(method, "limited", retry_after=7),
+            File(**MEDIA, file_path="first", file_size=None),
+            File(**MEDIA, file_path="second", file_size=None),
+        ]
+    )
+    monkeypatch.setattr(wire.bot, "get_file", get)
+
+    async def stream(*, url: str, **kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"short" if url.endswith("/first") else wire.data
+
+    monkeypatch.setattr(wire, "stream_content", stream)
+    assert await download(wire.bot, "abc", len(wire.data)) == wire.data
+    assert sleep.await_args_list == [call(7), call(2)]
+
+
+@pytest.mark.parametrize("status, attempts", [(403, 1), (429, 3), (503, 3)])
+async def test_download_http_status(
+    monkeypatch: pytest.MonkeyPatch, status: int, attempts: int
+) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    wire = DownloadWire(b"audio")
+    failure = aiohttp.ClientResponseError(
+        AsyncMock(), (), status=status, headers=CIMultiDict({"Retry-After": "9"})
+    )
+    monkeypatch.setattr(wire.bot, "download_file", AsyncMock(side_effect=failure))
+    with pytest.raises(Unavailable):
+        await download(wire.bot, "abc")
+    assert len(wire.fetched) == attempts
+    assert sleep.await_args_list == [call(9)] * (attempts - 1)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_interrupt_voice_download(
+    settings: Settings, voice: bytes, monkeypatch: pytest.MonkeyPatch, restart: bool
+) -> None:
+    settings.voice_mode = "native"
+    settings.native_audio_models = MODEL
+    wire = DownloadWire(voice)
+    waiting = asyncio.Event()
+    ctx = Conversation(settings, {})
+    original = wire.bot.get_file
+
+    async def busy(file_id: str, **kwargs: Any) -> File:
+        waiting.set()
+        raise TelegramRetryAfter(GetFile(file_id=file_id), "limited", retry_after=60)
+
+    monkeypatch.setattr(wire.bot, "get_file", busy)
+    async with Database(settings.database, create=True) as db:
+        await bind(db, update(2, "", TOPIC, voice=VOICE))
+        engine = ctx.engine(db)
+        engine.download = partial(download, wire.bot)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            worker = group.create_task(engine.run(1))
+            await waiting.wait()
+            if restart:
+                worker.cancel()
+            else:
+                await packet(db, update(3, "/stop", TOPIC))
+        assert not ctx.requests and not wire.fetched
+    monkeypatch.setattr(wire.bot, "get_file", original)
+    async with Database(settings.database) as db:
+        await db.run(recover)
+        engine = ctx.engine(db)
+        engine.download = partial(download, wire.bot)
+        await engine.run(1)
+        assert len(ctx.requests) == len(wire.fetched) == int(restart)
+
+
+async def test_download_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = DownloadWire(b"")
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with monkeypatch.context() as patch:
+        method = GetFile(file_id="abc")
+        for error, attempts in [
+            (TelegramBadRequest(method, "bad file"), 1),
+            (TelegramRetryAfter(method, "limited", retry_after=120), 1),
+            (TelegramNetworkError(method, "disconnected"), 3),
+        ]:
+            get = AsyncMock(side_effect=error)
+            patch.setattr(wire.bot, "get_file", get)
+            with pytest.raises(Unavailable):
+                await download(wire.bot, "abc")
+            assert get.await_count == attempts
+        assert sleep.await_args_list == [call(1), call(2)]
     with pytest.raises(Unavailable, match="загрузить") as failed:
-        await download(DownloadWire(b"").bot, "abc")
+        await download(wire.bot, "abc")
     assert "TEST_ONLY" not in str(failed.value)
+    assert len(wire.fetched) == 3
+
+
+async def test_media_limits(settings: Settings, store: Database) -> None:
     for data, kind in [(b"OggS bad", "voice"), (b"abc", "photo"), (b"", "document")]:
         with pytest.raises(Unavailable):
             await inspect_media(data, kind)

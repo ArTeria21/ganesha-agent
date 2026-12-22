@@ -18,7 +18,7 @@ from .media_api import transcribe
 from .media_codec import MAX_INPUT, inspect_media
 from .tools import Context, Tool, ToolFailure
 
-type Download = Callable[[str], Awaitable[bytes]]
+type Download = Callable[[str, int | None], Awaitable[bytes]]
 
 
 @dataclass(frozen=True)
@@ -99,7 +99,7 @@ async def prepare_item(ctx: Context, row: sqlite3.Row, download: Download) -> No
         size = row["size"]
         if size is not None and not 0 < size <= MAX_INPUT:
             raise Unavailable("Нужен непустой файл до 20 МБ.")
-        data = await download(row["file_id"])
+        data = await download(row["file_id"], size)
         if size is not None and len(data) != size:
             raise Unavailable("Получен неполный файл из Telegram.")
         mime, seconds = await inspect_media(data, row["kind"])

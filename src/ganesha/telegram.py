@@ -1,6 +1,7 @@
 """Один явный getUpdates. Владелец и команды проверяются до запуска модели."""
 
 import asyncio
+import logging
 import re
 import secrets
 import sqlite3
@@ -13,6 +14,7 @@ from functools import partial
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
+import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import (
     AiogramError,
@@ -34,6 +36,8 @@ from .media import Upload
 from .media_codec import MAX_INPUT
 from .progress import save_click
 from .telegram_sessions import receive
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -113,27 +117,72 @@ def attachment(message: Message) -> Upload | None:
     return None
 
 
-async def download(bot: Bot, file_id: str) -> bytes:
+def _download_delay(error: Exception, attempt: int) -> int | None:
+    if isinstance(error, TelegramRetryAfter):
+        return max(1, error.retry_after)
+    if isinstance(error, aiohttp.ClientResponseError):
+        if error.status not in (408, 429) and not 500 <= error.status < 600:
+            return None
+        if error.headers and (value := error.headers.get("Retry-After")):
+            return max(1, int(value)) if value.isdecimal() and len(value) <= 3 else None
+    elif not isinstance(
+        error,
+        (
+            TelegramNetworkError,
+            TelegramServerError,
+            TimeoutError,
+            ConnectionError,
+            aiohttp.ClientConnectionError,
+            aiohttp.ClientPayloadError,
+        ),
+    ):
+        return None
+    return attempt
+
+
+async def download(bot: Bot, file_id: str, expected: int | None = None) -> bytes:
+    """Повторяем только чтение. Каждая попытка получает свежий путь и пустой буфер."""
+
     class Buffer(BytesIO):
         def write(self, data: BytesLike, /) -> int:
             if self.tell() + memoryview(data).nbytes > MAX_INPUT:
                 raise Unavailable("Вложение превышает 20 МБ.")
             return super().write(data)
 
-    try:
-        async with asyncio.timeout(90):
-            info = await bot.get_file(file_id)
-            if info.file_size and info.file_size > MAX_INPUT:
-                raise Unavailable("Вложение превышает 20 МБ.")
-            if not info.file_path:
-                raise Unavailable("Файл Telegram недоступен.")
-            buf = Buffer()
-            await bot.download_file(info.file_path, destination=buf, timeout=60)
-            return buf.getvalue()
-    except Unavailable:
-        raise
-    except Exception:  # noqa: BLE001 — ошибка транспорта может содержать URL с токеном
-        raise Unavailable("Не удалось загрузить вложение из Telegram.") from None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 90
+    for attempt in range(1, 4):
+        stage = "getFile"
+        try:
+            async with asyncio.timeout_at(deadline):
+                info = await bot.get_file(file_id, request_timeout=15)
+                if info.file_size and info.file_size > MAX_INPUT:
+                    raise Unavailable("Вложение превышает 20 МБ.")
+                if not info.file_path:
+                    raise Unavailable("Файл Telegram недоступен.")
+                stage = "download"
+                with Buffer() as buf:
+                    await bot.download_file(info.file_path, destination=buf, timeout=60)
+                    data = buf.getvalue()
+                size = expected if expected is not None else info.file_size
+                if not data or (size is not None and len(data) != size):
+                    raise aiohttp.ClientPayloadError("Неполный файл")
+                return data
+        except Unavailable:
+            raise
+        except Exception as error:  # noqa: BLE001 — текст исключения может содержать токен
+            delay = _download_delay(error, attempt)
+            log.warning(
+                "Telegram %s attempt=%d error=%s status=%s",
+                stage,
+                attempt,
+                type(error).__name__,
+                error.status if isinstance(error, aiohttp.ClientResponseError) else "-",
+            )
+        if delay is None or attempt == 3 or delay >= deadline - loop.time():
+            break
+        await asyncio.sleep(delay)
+    raise Unavailable("Не удалось загрузить вложение из Telegram.")
 
 
 def extract(update: Update, bot: int, username: str) -> Text | None:
