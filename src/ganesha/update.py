@@ -1,14 +1,17 @@
-"""Обновление службы из общей main. Запускает и подтверждает владелец в своём терминале."""
+"""Обновление службы из общей main. Терминал и Telegram используют одну сверку и подготовку."""
 
 import asyncio
 import signal
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 
 import httpx2
 
@@ -20,6 +23,7 @@ READY = 60
 WORKFLOW = ".github/workflows/ci.yml"
 RUNS = "https://api.github.com/repos/ArTeria21/ganesha-agent/actions/workflows/ci.yml/runs"
 HELP = "Порядок для этого случая · docs/operations.md, раздел «Обновление из GitHub»."
+PATCH = 4_000_000
 
 
 def fetch(root: Path) -> str:
@@ -49,7 +53,7 @@ def fetch(root: Path) -> str:
     return releases.git(root, "rev-parse", "--verify", MAIN + "^{commit}").decode().strip()
 
 
-def ci(revision: str) -> int:
+def ci(revision: str, say: Callable[[str], object]) -> int:
     """Успешный запуск на push именно этого коммита в main. Проверка из PR его не заменяет."""
     expected = (revision, "main", "push", WORKFLOW)
     try:
@@ -80,7 +84,7 @@ def ci(revision: str) -> int:
         f"CI не прошёл ({link}). Исправьте main через новый PR. При сбое самого GitHub "
         "перезапустите проверку там же",
     )
-    print(f"CI прошёл · {link}")
+    say(f"CI прошёл · {link}")
     return int(last["id"])
 
 
@@ -114,18 +118,109 @@ def confirmed(home: Path, service: rollout.Systemd, key: str) -> None:
     )
 
 
-def prepare(
-    root: Path, base: Build, target: str, files: Sources, changes: list[str], run: int
-) -> Build:
-    patch = releases.diff(root, base.revision, target, 4_000_000)
+@dataclass(frozen=True)
+class Offer:
+    """Выбранная при сверке ревизия. Новое слияние во время проверки её не меняет."""
+
+    base: Build
+    target: str
+    files: Sources
+    changes: list[str]
+    patch: str
+    run: int
+
+
+def review(
+    home: Path,
+    say: Callable[[str], object],
+    cancelled: Event,
+    show: Callable[[Path, rollout.Systemd], str] = launcher.show,
+) -> Offer | None:
+    """Сверка без изменения службы. Возвращает ревизию, которую можно готовить к выпуску."""
+
+    def proceed() -> None:
+        # Начатый шаг ограничен своим таймаутом. После отмены не начинаем следующий.
+        require(not cancelled.is_set(), "Проверка отменена")
+
+    require((home / "manager/gate.pyz").is_file(), "Сначала выполните ganesha service install")
+    root = home / "releases"
+    service = rollout.Systemd(home)
+    say(show(home, service))
+    state = rollout.read(home)
+    base = releases.current(root)
+    require(
+        state.stage not in rollout.PENDING | {"manual"} and state.stable == base.key,
+        "Сначала завершите предыдущий переход. См. ganesha service status",
+    )
+
+    proceed()
+    target = fetch(root)
+    proceed()
+    say(f"\nmain · Git {target}")
+    if target == base.revision:
+        say("Обновлений нет.")
+        return None
+    require(
+        releases.contains(root, target, base.revision),
+        "Рабочей ревизии нет в истории main. На сервере несведённая правка либо история main "
+        "переписана. Служба не менялась. " + HELP,
+    )
+    log = releases.git(root, "log", "--format=%h %s", f"{base.revision}..{target}")
+    changes = [printable(line) for line in log.decode(errors="replace").splitlines()]
+    say("\n  ".join(["Изменения после рабочей версии", *changes]))
+    proceed()
+    old, files = base.verify(root), releases.export(root, target)
+    if files == old:
+        say("Файлы поставки совпадают. Перезапуск не нужен.")
+        return None
+    blocked, patch, run = obstacles(home, old, files), "", 0
+    proceed()
+    try:
+        patch = releases.diff(root, base.revision, target, PATCH)
+    except Invalid as exc:
+        blocked.append(f"{exc}.")
+    proceed()
+    try:
+        run = ci(target, say)
+    except Invalid as exc:
+        blocked.append(f"{exc}.")
+    require(
+        not blocked,
+        " ".join(["Обычное обновление недоступно.", *blocked, "Служба не менялась.", HELP]),
+    )
+    proceed()
+    rollout.allowed(home)
+    confirmed(home, service, base.key)
+    return Offer(base, target, files, changes, patch, run)
+
+
+async def threaded[T](work: Callable[[Event], T]) -> T:
+    """Отмена просит поток остановиться и ждёт его, иначе он писал бы в уже удалённую папку."""
+    cancelled = Event()
+    task = asyncio.create_task(asyncio.to_thread(work, cancelled))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled.set()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def prepare(root: Path, offer: Offer) -> Build:
+    """Собрать и проверить версию рядом с работающей службой. Указатель и журнал не меняются."""
+    base, files = offer.base, offer.files
     runtime = releases.runtime_id(files)
     with limits.heavy(), tempfile.TemporaryDirectory(dir=root / "builds") as tmp:
         folder = Path(tmp)
-        releases.materialize(folder, files)
-        env = releases.sync(root, folder, runtime, offline=False)
-        passed = asyncio.run(rehearsal.quality(folder, root / "envs" / runtime))
+
+        def install(cancelled: Event) -> str:
+            releases.materialize(folder, files)
+            return releases.sync(root, folder, runtime, offline=False, cancelled=cancelled)
+
+        env = await threaded(install)
+        passed = await rehearsal.quality(folder, root / "envs" / runtime)
         build = Build(
-            target,
+            offer.target,
             base.key,
             releases.content(files),
             sha256(files["uv.lock"]).hexdigest(),
@@ -135,13 +230,24 @@ def prepare(
             {
                 "source": releases.REMOTE,
                 "checked": datetime.now(UTC).isoformat(),
-                "changes": changes,
-                "checks": {"ruff": "passed", "mypy": "passed", "pytest": passed, "ci": run},
+                "changes": offer.changes,
+                "checks": {"ruff": "passed", "mypy": "passed", "pytest": passed, "ci": offer.run},
             },
-            patch,
+            offer.patch,
         )
-        build.save(root, folder)
+        await threaded(lambda _: build.save(root, folder))
     return build
+
+
+def summary(build: Build, changes: str) -> str:
+    """Что именно подтверждает владелец. Одинаково в терминале и Telegram."""
+    return (
+        f"Изменения\n  {changes}\n"
+        f"CI, Ruff и mypy прошли, pytest на сервере · {build.evidence['checks']['pytest']}\n"
+        f"Git {build.revision}\nСборка {build.key}\nИсходная {build.parent}\n"
+        "Новая версия получит права службы, включая доступ к данным, ключам и сети. "
+        "Если она не ответит при запуске, вернётся исходная."
+    )
 
 
 def update(home: Path, *, check: bool) -> None:
@@ -149,45 +255,9 @@ def update(home: Path, *, check: bool) -> None:
         check or (sys.stdin.isatty() and sys.stdout.isatty()),
         "Для решения нужен терминал. Сверка без выпуска · ganesha update --check",
     )
-    require((home / "manager/gate.pyz").is_file(), "Сначала выполните ganesha service install")
-    root = home / "releases"
-    service = rollout.Systemd(home)
-    print(launcher.show(home, service))
-    state = rollout.read(home)
-    base = releases.current(root)
-    require(
-        state.stage not in rollout.PENDING | {"manual"} and state.stable == base.key,
-        "Сначала завершите предыдущий переход. См. ganesha service status",
-    )
-
-    target = fetch(root)
-    print(f"\nmain · Git {target}")
-    if target == base.revision:
-        print("Обновлений нет.")
+    offer = review(home, print, Event())
+    if not offer:
         return
-    require(
-        releases.contains(root, target, base.revision),
-        "Рабочей ревизии нет в истории main. На сервере несведённая правка либо история main "
-        "переписана. Служба не менялась. " + HELP,
-    )
-    log = releases.git(root, "log", "--format=%h %s", f"{base.revision}..{target}")
-    changes = [printable(line) for line in log.decode(errors="replace").splitlines()]
-    print("Изменения после рабочей версии", *changes, sep="\n  ")
-    old, files = base.verify(root), releases.export(root, target)
-    if files == old:
-        print("Файлы поставки совпадают. Перезапуск не нужен.")
-        return
-    blocked, run = obstacles(home, old, files), 0
-    try:
-        run = ci(target)
-    except Invalid as exc:
-        blocked.append(f"{exc}.")
-    require(
-        not blocked,
-        " ".join(["Обычное обновление недоступно.", *blocked, "Служба не менялась.", HELP]),
-    )
-    rollout.allowed(home)
-    confirmed(home, service, base.key)
     if check:
         print("Подготовить и выпустить · ganesha update")
         return
@@ -195,21 +265,17 @@ def update(home: Path, *, check: bool) -> None:
     # Обрыв SSH должен убрать временные файлы так же, как Ctrl+C.
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     print("\nГотовлю и проверяю сборку. Служба продолжает работать.", flush=True)
-    build = prepare(root, base, target, files, changes, run)
+    root = home / "releases"
+    build = asyncio.run(prepare(root, offer))
     print(releases.show(root, build.key))
-    print(
-        f"\nПолный diff выше. Изменения\n  {'\n  '.join(changes)}\n"
-        f"CI, Ruff и mypy прошли, pytest на сервере · {build.evidence['checks']['pytest']}\n"
-        f"Git {target}\nСборка {build.key}\nИсходная {base.key}\n"
-        "Новая версия получит права службы, включая доступ к данным, ключам и сети. "
-        "Если она не ответит при запуске, вернётся исходная."
-    )
+    print("\nПолный diff выше. " + summary(build, "\n  ".join(offer.changes)))
     answer = input(f"Перезапустить службу со сборкой {build.key}? Введите «да» · ")
     if answer.strip().lower() not in ("да", "yes"):
         print("Выпуск отменён. Рабочая версия не менялась.")
         return
-    rollout.decide(home, base.key, build.key, 0, True)
+    rollout.decide(home, build.parent, build.key, 0, True)
     # Исход берём из журнала. Код systemctl не говорит, какая версия ответила.
+    service = rollout.Systemd(home)
     with suppress(Invalid):
         service.run("start", service.gate, timeout=1220)
     state = rollout.abandon(home, build.key)

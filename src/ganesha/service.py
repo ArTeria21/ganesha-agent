@@ -17,7 +17,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 
-from . import a2a, a2a_server, office, research, schedule, scheduler
+from . import a2a, a2a_server, office, research, schedule, scheduler, telegram_update
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .coding import CODING_TOOLS
@@ -69,13 +69,11 @@ async def controls(store: Database, settings: Settings, address: Address) -> Non
             await event.wait()
             continue
         job, raw = pending[0]
-        from . import evolution
-
         item = Input.model_validate_json(raw)
         command = DISCONNECT.fullmatch(item.text)
         result = "Команда недоступна."
-        if evolution.RELEASE.fullmatch(item.text):
-            result = await evolution.release(store, settings, job, item)
+        if telegram_update.RELEASE.fullmatch(item.text):
+            result = await telegram_update.release(store, settings, job, item)
         elif command:
             try:
                 result = await disconnect(store, settings, command[1])
@@ -89,6 +87,7 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     store = engine.store
     store.retry_transient = True
     await store.run(recover)
+    await store.run(telegram_update.recover)
     started = set()
     async with (
         exporting(engine.settings),
@@ -101,6 +100,7 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
         tasks.create_task(scheduler.serve(engine), name="scheduler")
         tasks.create_task(supervise(engine.settings, store), name="coding")
         tasks.create_task(controls(store, engine.settings, address), name="controls")
+        tasks.create_task(telegram_update.serve(store, engine.settings), name="update")
         tasks.create_task(poll(bot, username, store, engine.settings), name="getUpdates")
         while True:
             event = store.changed

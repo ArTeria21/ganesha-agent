@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import httpx2
@@ -61,7 +62,7 @@ class Server:
         )
         self.units = Units(settings.home)
         self.units.answered(base.key)
-        self.gate = 0
+        self.gate = self.requested = 0
         self.answer: tuple[int, dict[str, object]] = 200, {}
 
     def github(self, url: str, *, params: dict[str, str], timeout: float) -> httpx2.Response:
@@ -89,6 +90,10 @@ class Server:
         if args == ("start", self.units.gate):
             self.gate += 1
             rollout.apply(self.home, self.units)
+        if args == ("start", "--no-block", self.units.gate):
+            self.requested += 1  # Запрос из самой службы. Переключатель работает отдельно.
+        if args[0] == "is-active":
+            return "active"
         return str(self.units.active) if "--value" in args else ""
 
     def untouched(self) -> bool:
@@ -98,7 +103,9 @@ class Server:
         )
 
 
-def sync(root: Path, code: Path, runtime: str, *, offline: bool) -> str:
+def sync(
+    root: Path, code: Path, runtime: str, *, offline: bool, cancelled: Event | None = None
+) -> str:
     folder = root / "envs" / runtime
     if folder.exists():
         return releases.environment(folder)
@@ -122,6 +129,17 @@ def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> 
     return command
 
 
+SUPPLY = {name: body.decode() for name, body in GATE.items()} | {
+    PATH: OLD,
+    BOT: "retry = 0\n",
+    TEST: "def test_first(): assert True\n",
+    "src/ganesha/cli.py": "",
+    "src/ganesha/schema.py": "VERSION = 1\n",
+    "pyproject.toml": '[project]\nname = "ganesha-agent"\ndependencies = []\n',
+    "uv.lock": "version = 1\npackage = []\n",
+}
+
+
 @pytest.fixture(params=["sha1", "sha256"])
 def server(
     request: pytest.FixtureRequest,
@@ -132,20 +150,12 @@ def server(
 ) -> Server:
     remote = Remote(tmp_path / "github", request.param)
     remote.commit("старое", {"docs/note": "до первой установки"})
-    remote.commit(
-        "A",
-        {name: body.decode() for name, body in GATE.items()}
-        | {
-            PATH: OLD,
-            BOT: "retry = 0\n",
-            TEST: "def test_first(): assert True\n",
-            "src/ganesha/cli.py": "",
-            "src/ganesha/schema.py": "VERSION = 1\n",
-            "pyproject.toml": '[project]\nname = "ganesha-agent"\ndependencies = []\n',
-            "uv.lock": "version = 1\npackage = []\n",
-        },
-    )
+    remote.commit("A", SUPPLY)
     monkeypatch.setattr(releases, "REMOTE", str(remote.path))
+    return install(settings, remote, monkeypatch)
+
+
+def install(settings: Settings, remote: Remote, monkeypatch: pytest.MonkeyPatch) -> Server:
     monkeypatch.setattr(releases, "sync", sync)
 
     async def checked(folder: Path, venv: Path, seconds: int, *args: str) -> str:
@@ -398,6 +408,24 @@ def test_binary_change_is_shown_in_full(server: Server, run: Run) -> None:
     server.remote.commit("Образец", {})
     shown = run(server, "update", answer=lambda _: "нет")
     assert "GIT binary patch" in shown and "Binary files" not in shown
+
+
+async def test_cancelled_step_waits_for_its_thread() -> None:
+    """Временную папку удаляют только после потока, который в неё пишет."""
+    started, done = asyncio.Event(), []
+    loop = asyncio.get_running_loop()
+
+    def work(cancelled: Event) -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert cancelled.wait(5)
+        done.append(True)
+
+    task = asyncio.create_task(update.threaded(work))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert done
 
 
 def test_documents_do_not_restart(server: Server, run: Run) -> None:

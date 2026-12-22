@@ -67,7 +67,9 @@ def mark(
     changed = db.execute(
         """UPDATE outbox SET state=?,error=?,message_id=coalesce(?,message_id),retry_at=?,file_id=?,
                   delivered=?,
-                  kind=CASE WHEN ? THEN 'plain' ELSE kind END
+                  -- Карточка без разметки остаётся карточкой, по ней ещё принимают решение.
+                  markup=CASE WHEN ? AND kind='coding' THEN NULL ELSE markup END,
+                  kind=CASE WHEN ? AND kind!='coding' THEN 'plain' ELSE kind END
                   WHERE job=? AND part=? AND (state='sending' OR (state='pending' AND ?='failed'))""",
         (
             state,
@@ -76,6 +78,7 @@ def mark(
             time.time() + retry if retry else 0,
             file_id,
             time.time() if state == "sent" else None,
+            plain,
             plain,
             job,
             part,
@@ -193,7 +196,7 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
         (time.time(), job, part),
     )
     if kind == "coding":
-        return Outgoing(job, part, body, topic, "plain")
+        return Outgoing(job, part, body, topic, "text" if row["markup"] else "plain", row["markup"])
     if kind == "google":
         from .google_login import link
 
@@ -317,7 +320,7 @@ async def deliver(bot: Bot, store: Database, address: Address, route: str) -> in
                 not current(db, outgoing.job)
                 and not db.execute(
                     """SELECT 1 FROM inbox i JOIN routes r ON r.route=i.route WHERE i.id=?
-                   AND (i.actor='owner' OR EXISTS (
+                   AND (i.actor='owner' OR json_extract(i.payload,'$.text') GLOB '/release show *' OR EXISTS (
                         SELECT 1 FROM coding_notes n WHERE n.job=i.id AND n.kind='result'))
                    AND i.generation=r.generation AND i.status IN ('done','failed')""",
                     (outgoing.job,),
