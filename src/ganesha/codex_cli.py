@@ -6,10 +6,11 @@ import os
 import re
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
+from . import limits
 from .config import Settings
 from .db import Database
 from .json_data import json_object
@@ -161,6 +162,8 @@ async def channel(
     prefix = []
     if cwd and runner == "evolution":
         prefix = await asyncio.to_thread(improvement, settings.home, cwd, program)
+        # Предел общий для Codex и всего, что он запустит, включая тесты.
+        prefix = limits.limited(prefix)
     elif cwd and (settings._managed or settings._build):
         prefix = await asyncio.to_thread(
             workspace, settings.home, cwd, runner=runner, executable=program
@@ -187,6 +190,8 @@ async def channel(
     client = AppServer(process, pi=runner == "pi")
     drain = asyncio.create_task(client.drain_errors())
     try:
+        if runner == "evolution":
+            await limits.entered(process)
         yield client
     finally:
 
@@ -222,14 +227,15 @@ async def app_server(
         "-c",
         "check_for_update_on_startup=false",
     ]
-    async with channel(settings, runner, args, cwd) as client:
-        async with asyncio.timeout(10):
-            params: dict[str, Any] = {"clientInfo": {"name": "ganesha", "version": "0.1.0"}}
-            if cwd:
-                params["capabilities"] = {"experimentalApi": True}
-            await client.call("initialize", params)
-            await client.send({"method": "initialized", "params": {}})
-        yield client
+    with limits.heavy() if runner == "evolution" else nullcontext():
+        async with channel(settings, runner, args, cwd) as client:
+            async with asyncio.timeout(10):
+                params: dict[str, Any] = {"clientInfo": {"name": "ganesha", "version": "0.1.0"}}
+                if cwd:
+                    params["capabilities"] = {"experimentalApi": True}
+                await client.call("initialize", params)
+                await client.send({"method": "initialized", "params": {}})
+            yield client
 
 
 async def device_login(settings: Settings) -> bool:

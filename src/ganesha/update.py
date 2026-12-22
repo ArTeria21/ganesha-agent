@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx2
 
-from . import launcher, rehearsal, releases, rollout
+from . import launcher, limits, rehearsal, releases, rollout
 from .releases import MAIN, Build, Invalid, Sources, require
 from .terminal import printable
 
@@ -119,7 +119,7 @@ def prepare(
 ) -> Build:
     patch = releases.diff(root, base.revision, target, 4_000_000)
     runtime = releases.runtime_id(files)
-    with tempfile.TemporaryDirectory(dir=root / "builds") as tmp:
+    with limits.heavy(), tempfile.TemporaryDirectory(dir=root / "builds") as tmp:
         folder = Path(tmp)
         releases.materialize(folder, files)
         env = releases.sync(root, folder, runtime, offline=False)

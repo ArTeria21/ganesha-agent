@@ -1,6 +1,7 @@
 """Улучшение от поручения до PR. Git и навык настоящие, Codex, gh и bubblewrap на подменах."""
 
 import asyncio
+import contextvars
 import json
 import os
 import shutil
@@ -18,11 +19,11 @@ from test_skills import call
 from test_telegram import bind, packet, update, wait_db
 from test_update import BOT, TEST, Remote
 
-from ganesha import coding, coding_worker, evolution, releases
+from ganesha import coding, coding_worker, evolution, limits, releases
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
-from ganesha.releases import Build
+from ganesha.releases import Build, Invalid
 
 base = base_fixture
 ROOT = Path(releases.__file__).parents[2]
@@ -122,6 +123,7 @@ def work(words):
     assert passes()
     sh(push,BRANCH=branch)
     if mode=='lost': os._exit(2)
+    if mode=='memory': os.kill(os.getpid(),9)
     Path('home/body').write_text('label(3) возвращал 3, теперь 03. Тест tests/test_label.py.')
     if not pulls: sh(create,BRANCH=branch,TITLE='Месяц с ведущим нулём',BODY=os.path.abspath('home/body'))
     sh(ci,BRANCH=branch)
@@ -198,7 +200,11 @@ class GitHub:
 
 @pytest.fixture
 def github(
-    settings: Settings, base: Build, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    settings: Settings,
+    base: Build,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server_limits: Path,
 ) -> GitHub:
     folder = tmp_path / "outside"
     folder.mkdir()
@@ -234,7 +240,7 @@ async def ask(
 
 @with_skill
 async def test_improvement_opens_pull_request(
-    settings: Settings, store: Database, base: Build, github: GitHub
+    settings: Settings, store: Database, base: Build, github: GitHub, server_limits: Path
 ) -> None:
     ordinary = settings.home / "codex-cli"
     ordinary.mkdir()
@@ -270,6 +276,9 @@ async def test_improvement_opens_pull_request(
     seen = [path for path in view["ro"] if Path(path).is_relative_to(home)]
     assert seen == [str(profile / "gh")]
     assert not [p for p in view["rw"] + view["ro"] if home.is_relative_to(p)]
+    # Codex и всё, что он запускал, шли в одном ограниченном scope. Сеанс systemd внутрь не попал.
+    assert len((server_limits / "scopes").read_text().splitlines()) == 1
+    assert limits.SESSION not in view["env"] and str(server_limits) not in str(view)
     assert not list(ordinary.iterdir()) and ordinary.stat().st_mode & 0o777 == 0o755
     assert MARK not in str(view["env"]) and view["env"]["CODEX_HOME"] == str(profile / "codex")
 
@@ -344,6 +353,8 @@ async def test_owner_words_do_not_reach_codex(
         await Engine(settings, store, steer.direct, coding.CODING_TOOLS).run(job)
         assert "не получает сообщений" in str(steer.requests[-1])
         assert (await row(store, first))["state"] == "running"
+        with pytest.raises(Invalid, match="Уже идёт"), limits.heavy():
+            pass
         await packet(store, update(122, f"/stop {first}", 7))
     assert (await row(store, first))["state"] == "cancelled"
     kinds = await store.rows("SELECT kind,reply FROM coding_notes")
@@ -424,6 +435,59 @@ async def test_no_start_without_separate_access(
         _, script = await ask(settings, store)
         assert message in str(script.requests[-1]) and not await store.rows("SELECT * FROM coding")
     assert not github.called and not github.pulls()
+
+
+@with_skill
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("busy", "Уже идёт"),
+        ("meminfo", "отложена"),
+        ("cgroup/app.slice/run-test.scope/memory.max", "недоступно"),
+    ],
+)
+async def test_heavy_work_is_postponed(
+    settings: Settings,
+    store: Database,
+    github: GitHub,
+    server_limits: Path,
+    defect: str,
+    message: str,
+) -> None:
+    """Без места или предела Codex не стартует. Просьба продолжить идёт обычным путём."""
+    first, _ = await ask(settings, store)
+    if defect == "busy":
+        with limits.heavy():
+            work = asyncio.create_task(launch(settings, store), context=contextvars.Context())
+            await work
+    else:
+        file = server_limits / defect
+        before = file.read_text()
+        file.write_text("MemAvailable: 1000000 kB\n")
+        await launch(settings, store)
+        file.write_text(before)
+    postponed = await row(store, first)
+    assert postponed["state"] == "failed" and message in postponed["answer"]
+    assert "могли уже появиться" not in postponed["answer"] and not github.called
+    assert not await store.run(coding_worker.claim)
+    second, _ = await ask(settings, store, 3, previous=first)
+    await launch(settings, store)
+    assert (await row(store, second))["state"] == "done" and len(github.pulls()) == 1
+
+
+@with_skill
+async def test_killed_by_limit_is_not_repeated(
+    settings: Settings, store: Database, github: GitHub
+) -> None:
+    github.mode("memory")
+    job, _ = await ask(settings, store)
+    await launch(settings, store)
+    lost = await row(store, job)
+    assert lost["state"] == "failed" and limits.KILLED in lost["answer"]
+    assert "могли уже появиться" in lost["answer"] and not github.pulls()
+    assert not await store.run(coding_worker.claim)
+    with limits.heavy():  # Место освобождено.
+        pass
 
 
 async def test_unconfirmed_network_and_second_task(

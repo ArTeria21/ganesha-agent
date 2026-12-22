@@ -4,14 +4,20 @@ import asyncio
 import re
 from pathlib import Path
 
-from . import isolation
+from . import isolation, limits
 from .releases import Invalid, require
 from .tools import stop_process
 
 
 async def run(code: Path, venv: Path, seconds: int, *args: str) -> str:
+    """Одна проверка с общим пределом нагрузки. Без него она не начинается."""
+    with limits.heavy():
+        return await isolated(code, venv, seconds, *args)
+
+
+async def isolated(code: Path, venv: Path, seconds: int, *args: str) -> str:
     """Доступны только код, среда, системные файлы и пустой временный каталог."""
-    cmd = await asyncio.to_thread(isolation.check, code, venv)
+    cmd = limits.limited(await asyncio.to_thread(isolation.check, code, venv))
     spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *cmd,
@@ -32,6 +38,7 @@ async def run(code: Path, venv: Path, seconds: int, *args: str) -> str:
     label = " ".join(args[:2])
     output = bytearray()
     try:
+        await limits.entered(proc)
         async with asyncio.timeout(seconds):
             assert proc.stdout
             while chunk := await proc.stdout.read(8192):
@@ -46,6 +53,8 @@ async def run(code: Path, venv: Path, seconds: int, *args: str) -> str:
     value = output.decode(errors="replace").strip()
     if status:
         detail = "".join(c if c.isprintable() or c == "\n" else "?" for c in value[-1200:])
+        if limits.killed(status):
+            detail = limits.KILLED + "\n" + detail
         raise Invalid(f"Проверка {label} завершилась с кодом {status}.\n{detail}")
     return value
 

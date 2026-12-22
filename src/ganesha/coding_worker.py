@@ -7,7 +7,7 @@ import time
 from functools import partial
 from typing import Any
 
-from . import coding, coding_files, evolution
+from . import coding, coding_files, evolution, limits
 from .codex_cli import AppServer, Refused, alive, occupied, version
 from .coding_protocol import Dialogue, Update, connect
 from .config import Settings
@@ -363,6 +363,10 @@ async def execute(settings: Settings, store: Database, row: sqlite3.Row) -> None
             if isinstance(exc, (Rejected, Invalid))
             else f"Проверьте CLI, доступ и срок работы ({type(exc).__name__})."
         )
+        # После таймаута процесс останавливаем мы сами, предел памяти здесь ни при чём.
+        lost = client if row["experiment"] and not isinstance(exc, TimeoutError) else None
+        if lost and limits.killed(lost.process.returncode):
+            body = limits.KILLED
     if client and client.warnings:
         await store.run(
             lambda db: event(

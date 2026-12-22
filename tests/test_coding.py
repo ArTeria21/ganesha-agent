@@ -5,13 +5,14 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from test_engine import Script, final
 from test_skills import call
 from test_telegram import ADDRESS, BOT, Wire, bind, message, packet, update, wait_db
 
-from ganesha import codex_cli, coding, coding_files, coding_worker
+from ganesha import codex_cli, coding, coding_files, coding_worker, limits
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.delivery import deliver
@@ -153,6 +154,9 @@ def project(settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     settings.codex_cli = settings.pi_cli = str(cli)
     settings.pi_model = "demo/sample"
     monkeypatch.setenv("SYNTHETIC_TOKEN", "must-not-inherit")
+    # Предел нагрузки не касается обычных поручений.
+    for name in ("heavy", "limited"):
+        monkeypatch.setattr(limits, name, Mock(side_effect=AssertionError))
     folder = settings.workspace / "work"
     folder.mkdir()
     return folder
