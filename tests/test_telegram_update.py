@@ -148,10 +148,15 @@ def clean(server: Server) -> bool:
 
 @pytest.fixture
 def topic() -> dict[str, Any]:
+    # В личке номер сообщения о создании темы отличается от номера самой темы.
     return {
         "is_topic_message": True,
         "reply_to_message": message(
-            7, "", 7, forum_topic_created={"name": "Тема", "icon_color": 123}
+            91,
+            "",
+            7,
+            is_topic_message=True,
+            forum_topic_created={"name": "Тема", "icon_color": 123},
         ),
     }
 
@@ -212,7 +217,8 @@ async def test_update_from_phone(
         assert key in done and settings._build == key
         phone.say(f"/release approve {key}")
         assert key in await phone.read("Работает новая версия")
-        phone.say("/update check")
+        phone.say("/check", **topic)
+        assert "Сверяю" in (await phone.sent.get()).text
         shown = await phone.read("Проверить сборку")
         assert f"Работает сборка {key}\nGit {target}" in shown and later in shown
         assert "Последнее обновление\nРаботает новая версия" in shown
@@ -387,7 +393,7 @@ async def test_old_reports_name_real_version(
 
 
 @one_format
-@pytest.mark.parametrize("text", ["/update", "/update check"])
+@pytest.mark.parametrize("text", ["/update", "/update check", "/check"])
 async def test_quoted_command_starts_nothing(
     settings: Settings, server: Server, checks: Checks, text: str, topic: dict[str, Any]
 ) -> None:

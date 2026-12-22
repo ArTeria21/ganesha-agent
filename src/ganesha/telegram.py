@@ -24,7 +24,14 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import BotFullInfo, Message, Update
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotFullInfo,
+    MenuButtonCommands,
+    Message,
+    Update,
+)
 
 from . import tracing
 from .config import Settings
@@ -35,7 +42,7 @@ from .inbox import Input
 from .media import Upload
 from .media_codec import MAX_INPUT
 from .progress import save_click
-from .telegram_sessions import receive
+from .telegram_sessions import COMMANDS, receive
 
 log = logging.getLogger(__name__)
 
@@ -225,7 +232,8 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         reply
         and reply.forum_topic_created
         and reply.chat.id == message.chat.id
-        and reply.message_id == message.message_thread_id
+        and message.message_thread_id is not None
+        and (reply.message_thread_id or reply.message_id) == message.message_thread_id
         and not message.quote
     ):
         reply = None
@@ -500,6 +508,21 @@ async def create_findings_topic(bot: Bot, store: Database, settings: Settings) -
     return created.message_thread_id
 
 
+async def command_menu(bot: Bot, owner: int) -> None:
+    """Личное меню после проверки привязки. Сбой меню не должен лишать владельца связи."""
+    try:
+        await bot.set_my_commands(
+            commands=[BotCommand(command=name, description=hint) for name, hint in COMMANDS],
+            scope=BotCommandScopeChat(chat_id=owner),
+            request_timeout=4,
+        )
+        await bot.set_chat_menu_button(
+            chat_id=owner, menu_button=MenuButtonCommands(), request_timeout=4
+        )
+    except (AiogramError, OSError):
+        log.warning("Не удалось настроить меню Telegram. Повтор при следующем запуске.")
+
+
 async def identify(
     bot: Bot, store: Database, settings: Settings, pair: bool
 ) -> tuple[Address, str]:
@@ -510,6 +533,7 @@ async def identify(
     if address:
         if pair:
             print("Владелец уже привязан.")
+        await command_menu(bot, address.owner)
         return address, me.username
     if not pair:
         raise RuntimeError("Выполните ganesha pair для привязки владельца")
@@ -520,5 +544,6 @@ async def identify(
             address = await poll(bot, me.username, store, settings, code=code)
     except TimeoutError:
         raise RuntimeError("Время привязки истекло. Повторите ganesha pair.") from None
+    await command_menu(bot, address.owner)
     print("Владелец привязан. Запустите ganesha serve.")
     return address, me.username

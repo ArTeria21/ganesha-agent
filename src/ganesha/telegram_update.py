@@ -31,7 +31,7 @@ class Closed(Exception):
 
 def request(db: sqlite3.Connection, source: str, job: int, item: Input) -> str:
     text = item.text
-    if not item.unquoted or text not in ("/update", "/update check"):
+    if not item.unquoted or text not in ("/update", "/update check", "/check"):
         return (
             "Отправьте команду отдельным сообщением, без цитаты и оформления.\n"
             "Проверить и подготовить обновление · /update\nТолько проверить · /update check"
