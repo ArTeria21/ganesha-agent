@@ -29,10 +29,11 @@ def stop(db: sqlite3.Connection, route: str, closed: list[int] | None = None) ->
            AND job IN (SELECT id FROM inbox WHERE route=? AND actor='owner' AND status='done')""",
         (route, route),
     )
-    from .coding import cancel
+    from . import coding, telegram_update
 
-    cancelled = cancel(db, route)
-    return bool(pending or outgoing.rowcount or cancelled)
+    cancelled = coding.cancel(db, route)
+    update = telegram_update.cancel(db, route)
+    return bool(pending or outgoing.rowcount or cancelled or update)
 
 
 def stop_request(
@@ -173,7 +174,7 @@ def receive(
         item.reply_to
         and not upload
         and text not in ("/new", "/resume")
-        and not text.startswith(("/stop", "/release"))
+        and not text.startswith(("/stop", "/release", "/update"))
         and db.execute(
             """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
             WHERE n.job=? AND o.kind='coding' AND o.route=?
@@ -225,14 +226,19 @@ def receive(
         # Команда адресована хосту. С этого момента новые обращения к профилю закрыты.
         return
     if settings and re.match(r"^/release(?:\s|$)", text):
-        from .evolution import ordered, redisplay
+        from .telegram_update import ordered
 
-        if redisplay(db, settings, job, item) or ordered(db, settings, job, item):
+        if ordered(db, job, item):
             return
         answer = (
-            "Нужна точная команда из доставленного отчёта этой беседы и включённая подготовка версий. "
-            "Чтобы ещё раз получить отчёт и файл, отправьте /release show ИДЕНТИФИКАТОР."
+            "Нужна точная команда из отчёта об обновлении в этой теме, без цитаты и оформления. "
+            "После /stop и /new отчёт нужно показать заново · /release show ИДЕНТИФИКАТОР. "
+            "Подготовить новое обновление · /update"
         )
+    elif settings and re.match(r"^/update(?:\s|$)", text):
+        from .telegram_update import request
+
+        answer = request(db, source, job, item)
     elif text == "/new":
         switch(db, route, job, job, closed)
         db.execute("INSERT INTO activity(job) VALUES(?)", (job,))
@@ -266,7 +272,7 @@ def receive(
     elif not text:
         answer = "Не удалось прочитать сообщение. Пришлите текст."
     else:
-        answer = "Доступны /new, /resume, /model, /jobs и /stop."
+        answer = "Доступны /new, /resume, /model, /jobs, /update и /stop."
     finish(db, job, "done", answer)
     if text == "/resume":
         db.execute(

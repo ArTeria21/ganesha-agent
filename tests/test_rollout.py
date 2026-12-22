@@ -9,6 +9,7 @@ import sys
 import zipfile
 from contextlib import closing, suppress
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
@@ -27,13 +28,13 @@ from ganesha import (
     artifacts,
     coding,
     delivery,
-    evolution,
     launcher,
     memory_files,
     releases,
     rollout,
     service,
     snapshots,
+    telegram_update,
 )
 from ganesha.config import Settings
 from ganesha.db import Database
@@ -283,12 +284,45 @@ async def issue(
     return result["id"], Input.model_validate_json(result["payload"]), result["status"]
 
 
+async def new_report(settings: Settings, store: Database, base: Build) -> str:
+    """Карточка обновления из main. Самосовершенствование для неё не нужно."""
+    assert not settings.evolution
+    await bind(store)
+    releases.git(settings.releases, "update-ref", releases.MAIN, base.revision)
+    build = replace(base, parent=base.key, evidence=RELEASE)
+    releases.materialize(build.folder(settings.releases), base.verify(settings.releases))
+    atomic_write(settings.releases / "manifests" / build.key, releases.encode(asdict(build)))
+    await issue(store, settings, 20, "/update")
+    (job,) = (await store.rows("SELECT id FROM inbox WHERE route='update'"))[0]
+    body = f"Обновление\n/release approve {build.key}"
+    await store.run(
+        partial(telegram_update.answer, job=job, body=body, key=build.key, report="+label = 2")
+    )
+    return build.key
+
+
+async def test_old_experiment_report_is_closed(
+    settings: Settings, store: Database, base: Build
+) -> None:
+    initialize(settings.home, base)
+    key = await old_report(settings, store, base)
+    await store.execute(
+        "UPDATE outbox SET state='sent',message_id=100+part WHERE job IN (SELECT job FROM coding_notes)"
+    )
+    for i, action in enumerate(("approve", "reject", "show")):
+        job, _, status = await issue(store, settings, 200 + i, f"/release {action} {key}")
+        (row,) = await store.rows("SELECT answer FROM inbox WHERE id=?", job)
+        assert status == "done" and "/update" in row[0]
+        assert len(await store.rows("SELECT 1 FROM outbox WHERE job=?", job)) == 1
+    assert not rollout.read(settings.home).entries
+
+
 async def test_exact_owner_decision_and_receipt(
     settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = settings.home
     initialize(home, base)
-    key = await old_report(settings, store, base)
+    key = await new_report(settings, store, base)
     cmd = f"/release approve {key}"
     assert (await issue(store, settings, 2000, cmd))[2] == "done"
     wire = Documents()
@@ -305,10 +339,6 @@ async def test_exact_owner_decision_and_receipt(
     assert not rollout.read(home).entries
     first, item, status = await issue(store, settings, 2004, cmd)
     assert status == "queued"
-    assert "ganesha update" in await evolution.release(store, settings, first, item)
-    assert not rollout.read(home).entries
-    # Порядок решения в беседе проверяем отдельно от источника сборки.
-    monkeypatch.setattr(rollout, "admit", Mock())
 
     def switch(*args: str) -> str:
         state = rollout.read(home)
@@ -318,8 +348,8 @@ async def test_exact_owner_decision_and_receipt(
 
     notify = Mock(side_effect=switch)
     monkeypatch.setattr(rollout.Systemd, "run", notify)
-    assert "Ошибка проверки" in await evolution.release(store, settings, first, item)
-    assert "Ошибка проверки" in await evolution.release(store, settings, first, item)
+    assert "Ошибка проверки" in await telegram_update.release(store, settings, first, item)
+    assert "Ошибка проверки" in await telegram_update.release(store, settings, first, item)
     notify.assert_called_once()
     worker = asyncio.create_task(service.controls(store, settings, ADDRESS))
     try:
@@ -471,7 +501,7 @@ def test_separate_interpreter_lease(
         rollout.ready(home, candidate)
 
 
-@pytest.mark.parametrize("event", ["decline", "stop", "gate", "obsolete", "disabled"])
+@pytest.mark.parametrize("event", ["decline", "stop", "gate", "obsolete"])
 async def test_command_before_switch(
     settings: Settings,
     store: Database,
@@ -481,27 +511,24 @@ async def test_command_before_switch(
 ) -> None:
     home = settings.home
     initialize(home, base)
-    key = await old_report(settings, store, base)
+    key = await new_report(settings, store, base)
     cmd = f"/release approve {key}"
     await store.execute(
-        "UPDATE outbox SET state='sent',message_id=100+part WHERE job IN (SELECT job FROM coding_notes WHERE kind='result')"
+        "UPDATE outbox SET state='sent',message_id=100+part WHERE job IN (SELECT job FROM outbox WHERE part=1)"
     )
     first, item, status = await issue(store, settings, 200, cmd)
     assert status == "queued"
-    monkeypatch.setattr(rollout, "admit", Mock())
     notify = Mock(side_effect=Invalid("unit"))
     monkeypatch.setattr(rollout.Systemd, "run", notify)
     if event == "decline":
         last, other, _ = await issue(store, settings, 201, "/release reject " + key)
-        assert "последующий отказ" in await evolution.release(store, settings, first, item)
-        assert "отклонён" in await evolution.release(store, settings, last, other)
-    elif event == "disabled":
-        settings.evolution = False
+        assert "последующий отказ" in await telegram_update.release(store, settings, first, item)
+        assert "отклонён" in await telegram_update.release(store, settings, last, other)
     elif event == "stop":
         (home / "manager/STOP").touch()
     elif event == "obsolete":
         await issue(store, settings, 201, "/new")
-    text = await evolution.release(store, settings, first, item)
+    text = await telegram_update.release(store, settings, first, item)
     state = rollout.read(home)
     if event == "gate":
         notify.assert_called_once()
@@ -640,9 +667,9 @@ async def test_lost_file_receipt_requires_fresh_display(
     settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     initialize(settings.home, base)
-    key = await old_report(settings, store, base)
+    key = await new_report(settings, store, base)
     cmd = f"/release approve {key}"
-    card = (await store.rows("SELECT job FROM coding_notes WHERE kind='result'"))[0][0]
+    card = (await store.rows("SELECT job FROM outbox WHERE part=1"))[0][0]
     await store.execute(
         "UPDATE outbox SET state='sent',message_id='1002' WHERE job=? AND part=0", card
     )
@@ -652,9 +679,12 @@ async def test_lost_file_receipt_requires_fresh_display(
     show = f"/release show {key}"
     await issue(store, settings, 1004, show, topic=8)
     await issue(store, settings, 1005, show, plain=False)
-    assert len(await store.rows("SELECT job FROM coding_notes WHERE kind='result'")) == 1
-    await issue(store, settings, 1006, show)
-    (fresh,) = await store.rows("SELECT job FROM coding_notes WHERE kind='result' AND job!=?", card)
+    assert len(await store.rows("SELECT job FROM outbox WHERE part=1")) == 1
+    # После /stop прежний показ не действует, но отчёт можно вернуть без новой проверки.
+    await issue(store, settings, 1006, "/stop")
+    job, item, _ = await issue(store, settings, 1007, show)
+    assert not await telegram_update.release(store, settings, job, item)
+    (fresh,) = await store.rows("SELECT job FROM outbox WHERE part=1 AND job!=?", card)
     for part in (0, 1):
         (old, new) = await store.rows(
             "SELECT kind,body FROM outbox WHERE job IN (?,?) AND part=? ORDER BY job",
@@ -663,8 +693,8 @@ async def test_lost_file_receipt_requires_fresh_display(
             part,
         )
         assert tuple(old) == tuple(new)
-    await store.execute("UPDATE outbox SET state='sent',message_id=1007+part WHERE job=?", fresh[0])
-    assert (await issue(store, settings, 1009, cmd))[2] == "queued"
+    await store.execute("UPDATE outbox SET state='sent',message_id=1008+part WHERE job=?", fresh[0])
+    assert (await issue(store, settings, 1010, cmd))[2] == "queued"
 
 
 def test_recover_after_confirmed_launch(
