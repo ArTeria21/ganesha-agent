@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .releases import Invalid, require
+from .releases import require
 
 
 def foundation(*, network: bool) -> list[str]:
@@ -47,31 +47,56 @@ def bind(args: list[str], path: Path, *, writable: bool = False) -> None:
     args.extend(["--bind" if writable else "--ro-bind", str(path), str(path)])
 
 
+def programs(args: list[str], *names: str) -> None:
+    for binary in names:
+        if path := shutil.which(binary):
+            resolved = Path(path).resolve()
+            if not resolved.is_relative_to("/usr"):
+                if resolved.parent.name == "bin" and resolved.parents[1].name.startswith("v"):
+                    bind(args, resolved.parents[1])
+                else:
+                    bind(args, resolved)
+                if Path(path) != resolved:
+                    args.extend(["--symlink", str(resolved), path])
+
+
 def workspace(home: Path, cwd: Path, *, runner: str = "", executable: str = "") -> list[str]:
     root = home.resolve()
     folder = cwd.resolve(strict=True)
     require(not root.is_relative_to(folder), "Нужна отдельная папка проекта")
     if folder.is_relative_to(root):
-        if folder.is_relative_to(root / "workspace"):
-            folder = root / "workspace"
-        elif not runner or not folder.is_relative_to(root / "lab"):
-            raise Invalid("Служебные каталоги недоступны")
+        require(folder.is_relative_to(root / "workspace"), "Служебные каталоги недоступны")
+        folder = root / "workspace"
     args = foundation(network=True)
     bind(args, folder, writable=True)
     if runner:
         # Единственный приватный каталог CLI — профиль самого исполнителя.
         bind(args, root / (runner + "-cli"), writable=True)
-        for binary in (executable, "node"):
-            if path := shutil.which(binary):
-                resolved = Path(path).resolve()
-                if not resolved.is_relative_to("/usr"):
-                    if resolved.parent.name == "bin" and resolved.parents[1].name.startswith("v"):
-                        bind(args, resolved.parents[1])
-                    else:
-                        bind(args, resolved)
-                    if Path(path) != resolved:
-                        args.extend(["--symlink", str(resolved), path])
+        programs(args, executable, "node")
     return [*args, "--setenv", "HOME", "/tmp/user", "--chdir", str(cwd), "--"]
+
+
+def improvement(home: Path, cwd: Path, executable: str) -> list[str]:
+    """Самосовершенствование. Из данных Ganesha видны временная папка и два отдельных входа."""
+    root = home.resolve()
+    folder = cwd.resolve(strict=True)
+    require(folder.parent == root / "lab", "Нужна отдельная папка самосовершенствования")
+    args = foundation(network=True)
+    bind(args, folder, writable=True)
+    bind(args, root / "evolution-cli/codex", writable=True)
+    bind(args, root / "evolution-cli/gh")
+    python = Path(sys.executable).resolve()
+    if not python.is_relative_to("/usr"):
+        bind(args, python.parents[1])
+    programs(args, executable, "node", "git", "gh", "uv")
+    values = {
+        "HOME": folder / "home",
+        "GH_CONFIG_DIR": root / "evolution-cli/gh",
+        "UV_PYTHON": python,
+    }
+    for name, value in values.items():
+        args.extend(["--setenv", name, str(value)])
+    return [*args, "--chdir", str(folder), "--"]
 
 
 def check(code: Path, venv: Path) -> list[str]:

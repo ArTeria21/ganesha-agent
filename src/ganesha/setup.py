@@ -42,7 +42,7 @@ LABELS = KEYS | {
     "coder": "Исполнитель CLI",
     "pi_model": "Своя модель Pi",
     "coding_seconds": "Лимит CLI, секунд",
-    "evolution": "Подготовка новых версий",
+    "evolution": "Самосовершенствование",
     "timezone": "Часовой пояс",
     "google_client_id": "ID клиента Google Web",
     "google_redirect_uri": "HTTPS callback Google",
@@ -311,11 +311,11 @@ class Wizard:
                 self.voice()
             elif name == "evolution":
                 mode = self.screen.menu(
-                    "Подготовка новых версий",
-                    ["Выключить", "Разрешить подготовку через выбранный CLI"],
-                    "Только для установки с проверенными сборками и bubblewrap.",
-                    "Ganesha сможет сам поручать работу. У CLI отдельный расход.",
-                    "Для выпуска потребуется ваше решение по конкретной сборке.",
+                    "Самосовершенствование",
+                    ["Выключить", "Разрешить Codex открывать PR с улучшениями"],
+                    "Ganesha сможет сам поручать правки. Codex опубликует ветку и PR без вопросов.",
+                    "Нужны bubblewrap и отдельные входы в evolution-cli, см. docs/operations.md.",
+                    "Слияние PR и выпуск остаются за вами. У Codex отдельный расход.",
                 )
                 if mode is not None:
                     self.change(evolution=bool(mode))

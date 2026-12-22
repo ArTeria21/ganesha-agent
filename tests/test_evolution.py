@@ -1,38 +1,24 @@
-"""Доставка гипотезы в настоящий дочерний процесс и независимый Git. Без доступа наружу."""
+"""Сборки в независимом Git и видимые процессам файлы. Без доступа наружу."""
 
 import asyncio
-import json
 import os
 import signal
 import subprocess
-import sys
 import threading
 from pathlib import Path
-from typing import Any
 
 import pytest
-from test_coding import CLI, launch, row
-from test_engine import Script, final
-from test_skills import call
-from test_telegram import bind, update
 
 from ganesha import (
-    coding,
-    coding_worker,
-    evolution,
     isolation,
-    rehearsal,
     releases,
     research,
     setup,
-    telegram_sessions,
 )
 from ganesha.config import Settings
 from ganesha.db import Database
-from ganesha.engine import Engine
 from ganesha.inbox import Input
 from ganesha.installation import Installation
-from ganesha.rehearsal import Experiment
 from ganesha.releases import Build, Invalid
 from ganesha.schema import VERSION
 from ganesha.tools import Context
@@ -43,16 +29,6 @@ GATE = {
     f"src/ganesha/{name}.py": Path(releases.__file__).with_name(name + ".py").read_bytes()
     for name in ("launcher", "rollout", "snapshots", "files", "releases")
 }
-PLAN = Experiment(
-    hypothesis="Выводить месяц с ведущим нулём",
-    alternative="Это ошибка форматирования номера, память её не исправит",
-    files=[PATH],
-    probe="from ganesha.label import label; print(label(3))",
-    observed="3",
-    expected="03",
-    risk="Изменится формат",
-    rollback="Вернуть сборку без ведущего нуля",
-)
 OLD = "def label(m: int) -> str:\n    return str(m)\n"
 NEW = 'def label(m: int) -> str:\n    return f"{m:02}"\n'
 
@@ -125,220 +101,20 @@ def base(settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     return build
 
 
-async def synthetic(folder: Path, venv: Path, seconds: int, *args: str) -> str:
-    if args[1] == "-c":
-        assert args[2] == PLAN.probe
-        return "03" if (folder / PATH).read_text() == NEW else "3"
-    if "pytest" in args:
-        assert (folder / "tests/test_first.py").read_text().endswith("assert True\n")
-        return "2 passed, 1 skipped in 0.1s"
-    return "OK"
-
-
-async def start(
-    settings: Settings,
-    store: Database,
-    base: Build,
-    monkeypatch: pytest.MonkeyPatch,
-    runner: str = "codex",
-) -> int:
-    settings.evolution = True
-    program = settings.home.parent / "client"
-    program.write_text(
-        CLI.replace("assert Path.cwd().name=='work'", "assert Path.cwd().parent.name=='lab'")
-        .replace("        write(mode)", "        write(mode)\n        mode='done'")
-        .replace(
-            "    with open('log','a') as f:f.write(words+'\\n')",
-            f"    assert 'проверяющий' in words\n    Path({PATH!r}).write_text({NEW!r})",
-        )
-        .replace(
-            "            result={'disposition':'started'}",
-            "            emit(type='agent_end')\n            emit(type='agent_settled',aborted=False)\n            result={'disposition':'started'}",
-        )
-    )
-    program.chmod(0o700)
-    settings.codex_cli = settings.pi_cli = str(program)
-    settings.pi_model = "demo/sample"
-    settings.coder = "pi" if runner == "pi" else "codex"
-    monkeypatch.setattr(isolation, "workspace", lambda *a, **k: [])
-    monkeypatch.setattr(rehearsal, "run", synthetic)
-    script = Script(
-        call("read_release", "src", file=PATH),
-        call("prepare_change", "plan", base=base.key, plan=PLAN.model_dump()),
-        final(),
-    )
-    await bind(store, update(2, "В дате пропал ноль. Как можно поправить?", 7))
-    job = int((await store.rows("SELECT id FROM inbox WHERE actor='owner'"))[0][0])
-    await Engine(
-        settings, store, script.direct, (*coding.CODING_TOOLS, *evolution.tools(settings))
-    ).run(job)
-    assert (await row(store, job))["state"] == "queued"
-    assert OLD.splitlines()[1] in repr(script.requests[1])
-    return job
-
-
-@pytest.mark.parametrize("runner", ["codex", "pi"])
-async def test_checked_candidate(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch, runner: str
-) -> None:
-    assert not evolution.tools(settings)
-    await start(settings, store, base, monkeypatch, runner)
-    requested = await row(store)
-    assert json.loads(requested["experiment"])["plan"] == PLAN.model_dump()
-    assert "folder" not in coding.summary(requested)
-    assert not await asyncio.to_thread(Path(requested["folder"]).exists)
-    await launch(settings, store)
-    done = await row(store)
-    assert done["state"] == "done", done["answer"]
-    assert not await asyncio.to_thread(Path(done["folder"]).exists)
+def test_changed_build_is_refused(settings: Settings, base: Build) -> None:
     root = settings.releases
-    build = releases.load(root, done["candidate"])
-    assert base == releases.current(root)
-    assert build.key in done["answer"] and build.parent == base.key
-    assert build.evidence["checks"] == {
-        "changed": [PATH],
-        "before": "3",
-        "after": "03",
-        "baseline": 2,
-        "passed": 2,
-    }
-    assert build.verify(root)[PATH] == NEW.encode()
-    assert NEW.splitlines()[1] in build.patch
-    assert releases.git(root, "rev-parse", build.revision + "^").decode().strip() == base.revision
-    assert releases.git(root, "show", build.revision + ":docs/note") == b"external"
-    assert "pytest" in releases.show(root, build.key) or "passed" in releases.show(root, build.key)
-    assert any(build.key in line[0] for line in await store.rows("SELECT body FROM outbox"))
-    await coding_worker.reconcile(settings, store)
-    assert not await store.run(coding_worker.claim)
-
-
-@pytest.mark.parametrize(
-    "change", ["off", "base", "probe", "unrelated", "missing", "tests", "truncated", "interrupt"]
-)
-async def test_no_candidate(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    await start(settings, store, base, monkeypatch)
-    if change == "off":
-        settings.evolution = False
-    elif change == "base":
-        settings._build = "a" * 64
-    calls = []
-
-    async def reject(folder: Path, venv: Path, seconds: int, *cmd: str) -> str:
-        calls.append(cmd)
-        if change == "probe" and cmd[1] == "-c":
-            return "03"
-        if change == "unrelated" and cmd[1] == "-c" and folder == base.folder(settings.releases):
-            return "неожиданный сбой"
-        if change == "missing" and cmd[1] == "-c":
-            return "3"
-        if "pytest" in cmd and folder != base.folder(settings.releases):
-            if change == "tests":
-                raise Invalid("Не работает прежний чат")
-            if change == "truncated":
-                return "сбой"
-            if change == "interrupt":
-                raise OSError("private")
-        return await synthetic(folder, venv, seconds, *cmd)
-
-    monkeypatch.setattr(rehearsal, "run", reject)
-    await launch(settings, store)
-    failed = await row(store)
-    assert failed["state"] == "failed" and not failed["candidate"], failed["answer"]
-    assert "private" not in failed["answer"]
-    assert len(list((settings.releases / "manifests").iterdir())) == 1
-    assert releases.current(settings.releases) == base
-    if change in ("base", "off"):
-        assert not calls
-
-
-async def test_stop_verification(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await start(settings, store, base, monkeypatch)
-    entered, closed = asyncio.Event(), asyncio.Event()
-
-    async def slow(*args: Any) -> str:
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            closed.set()
-        return ""
-
-    monkeypatch.setattr(rehearsal, "run", slow)
-    task = asyncio.create_task(launch(settings, store))
-    async with asyncio.timeout(6):
-        await entered.wait()
-        route = (await store.rows("SELECT route FROM inbox WHERE id=1"))[0][0]
-        answer = await store.run(lambda db: telegram_sessions.stop_request(db, route, 2, "1"))
-        assert "№1" in answer
-        await task
-    assert closed.is_set() and (await row(store))["state"] == "cancelled"
-    assert not await store.run(coding_worker.claim)
-    assert not list((settings.home / "lab").iterdir())
-    await store.execute("UPDATE coding SET state='verifying',stop=0 WHERE job=1")
-    await coding_worker.reconcile(settings, store)
-    assert (await row(store))["state"] == "failed" and not await store.run(coding_worker.claim)
-
-
-@pytest.mark.parametrize(
-    "defect", ["outside", "tests", "protection", "link", "hidden", "setup", "permissions", "none"]
-)
-def test_freeze_limits(settings: Settings, base: Build, tmp_path: Path, defect: str) -> None:
-    root = settings.releases
-    lab = tmp_path / "work"
-    releases.materialize(lab, base.verify(root))
-    path = lab / PATH
-    plan = PLAN
-    if defect == "link":
-        path.unlink()
-        path.symlink_to(settings.database)
-    elif defect == "hidden":
-        (lab / ".secret").write_text("X")
-    elif defect == "permissions":
-        path.chmod(0o700)
-    elif defect == "setup":
-        (lab / "pyproject.toml").write_text('[project]\nname="other"\ndependencies=[]')
-        plan = PLAN.model_copy(update={"files": ["pyproject.toml"]})
-    elif defect in ("outside", "protection", "tests"):
-        name = "tests/test_first.py" if defect == "tests" else "src/ganesha/consent.py"
-        (lab / name).write_text("pass")
-        if defect != "outside":
-            plan = PLAN.model_copy(update={"files": [name]})
-    with pytest.raises(Invalid):
-        rehearsal.freeze(root, base, tmp_path / "frozen", lab, plan)
-
-
-async def test_commit_exact_tree(
-    settings: Settings, base: Build, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = settings.releases
-    lab = tmp_path / "lab"
-    releases.materialize(lab, base.verify(root))
-    (lab / PATH).write_text(NEW)
-    monkeypatch.setattr(rehearsal, "run", synthetic)
-    result = await rehearsal.verify(root, base, lab, PLAN)
-    (lab / PATH).write_text("late")
-    build = rehearsal.commit(root, base, PLAN, result)
-    assert build.verify(root)[PATH] == NEW.encode()
-    file = build.folder(root) / PATH
-    file.write_text("changed")
-    with pytest.raises(Invalid):
-        build.verify(root)
-    file.write_text(NEW)
-    binary = build.venv(root) / "bin/python"
-    binary.write_bytes(b"changed")
-    with pytest.raises(Invalid):
-        build.verify(root)
-    with pytest.raises(Invalid):
-        rehearsal.commit(root, base, PLAN, result)
-    (root / "manifests" / build.key).write_text("{}")
-    with pytest.raises(Invalid):
-        releases.load(root, build.key)
-    with pytest.raises(Invalid):
-        releases.load(root, "../current")
+    file, binary = base.folder(root) / PATH, base.venv(root) / "bin/python"
+    for path in (file, binary):
+        original = path.read_bytes()
+        path.write_bytes(b"changed")
+        with pytest.raises(Invalid):
+            base.verify(root)
+        path.write_bytes(original)
+        base.verify(root)
+    (root / "manifests" / base.key).write_text("{}")
+    for key in (base.key, "../current"):
+        with pytest.raises(Invalid):
+            releases.load(root, key)
 
 
 def test_sha256_repository_and_restart(
@@ -398,114 +174,19 @@ def test_project_view(settings: Settings, tmp_path: Path, monkeypatch: pytest.Mo
     cwd.mkdir()
     with pytest.raises(Invalid):
         isolation.workspace(settings.home, tmp_path)
-    with pytest.raises(Invalid):
-        isolation.workspace(settings.home, settings.home / "state")
-    args = isolation.workspace(settings.home, cwd)
-    assert str(settings.workspace) in args and str(settings.home) not in args
-    lab = settings.home / "lab" / "run"
-    lab.mkdir(parents=True)
-    with pytest.raises(Invalid):
-        isolation.workspace(settings.home, lab)
-    view = isolation.workspace(settings.home, lab, runner="pi")
-    assert str(lab) in view and str(settings.home / "pi-cli") in view
-    assert str(settings.home) not in view and str(settings.workspace) not in view
-
-
-async def test_off_during_restart(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await start(settings, store, base, monkeypatch)
-    work = await store.run(coding_worker.claim)
-    assert work
-    lab = evolution.setup(settings, work)
-    assert (lab / PATH).read_text() == OLD
-    await coding_worker.reconcile(settings, store)
-    assert (await row(store))["state"] == "failed"
-    assert not list((settings.home / "lab").iterdir())
-    assert not await store.run(coding_worker.claim)
-
-
-async def test_no_downgrade_to_unconfined(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    safe = isolation.workspace
-    await start(settings, store, base, monkeypatch)
-    monkeypatch.setattr(isolation, "workspace", safe)
-    monkeypatch.setattr("sys.platform", "darwin")
-    await launch(settings, store)
-    done = await row(store)
-    assert done["state"] == "failed" and "bubblewrap" in done["answer"]
-    assert not done["thread"]
-
-
-async def test_probe_uses_stdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        isolation,
-        "check",
-        lambda *a: [sys.executable, "-c", "import warnings; warnings.warn('old'); print('03')"],
-    )
-    assert await rehearsal.observe(tmp_path, tmp_path, PLAN) == "03"
-
-
-def test_release_guard() -> None:
-    for module in (
-        "cli",
-        "coding",
-        "coding_worker",
-        "coding_protocol",
-        "files",
-        "mail",
-        "appointments",
-        "consent",
-        "schema",
-        "db",
-    ):
-        plan = PLAN.model_copy(update={"files": [f"src/ganesha/{module}.py"]})
-        with pytest.raises(Invalid):
-            plan.validate_paths({})
-
-
-async def test_stopped_experiment_keeps_lab_until_worker_is_done(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await start(settings, store, base, monkeypatch)
-    entered, finish = threading.Event(), threading.Event()
-    lab = Path((await row(store))["folder"])
-
-    def freeze(*args: Any, **kwargs: Any) -> None:
-        entered.set()
-        finish.wait(4)
-        raise Invalid("Временная копия передана на сверку")
-
-    monkeypatch.setattr(rehearsal, "freeze", freeze)
-    task = asyncio.create_task(launch(settings, store))
-    try:
-        assert await asyncio.to_thread(entered.wait, 3)
-        await store.execute("UPDATE coding SET stop=1")
-        await asyncio.sleep(0.1)
-        assert not task.done() and (await asyncio.to_thread(lab.is_dir))
-    finally:
-        finish.set()
-        await task
-    assert (await row(store))["state"] == "cancelled" and not await asyncio.to_thread(lab.exists)
-
-
-@pytest.mark.parametrize("stage", ["starting", "running", "verifying"])
-async def test_interrupted_experiment(
-    settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch, stage: str
-) -> None:
-    await start(settings, store, base, monkeypatch)
-    lab = await asyncio.to_thread(evolution.setup, settings, await row(store))
-    await store.execute("UPDATE coding SET state=?", stage)
-    await coding_worker.reconcile(settings, store)
-    done = await row(store)
-    assert (
-        done["state"] == "failed"
-        and not done["candidate"]
-        and not await asyncio.to_thread(lab.exists)
-    )
-    assert "resolve" not in done["answer"]
-    assert not await store.run(coding_worker.claim)
+    args = isolation.workspace(settings.home, cwd, runner="pi")
+    assert str(settings.workspace) in args and str(settings.home / "pi-cli") in args
+    assert str(settings.home) not in args and "evolution-cli" not in str(args)
+    # Обычному поручению не видны вход и временная папка самосовершенствования.
+    for name in ("state", "lab/run", "evolution-cli", "evolution-cli/gh"):
+        folder = settings.home / name
+        folder.mkdir(parents=True, exist_ok=True)
+        for runner in ("", "codex", "pi"):
+            with pytest.raises(Invalid):
+                isolation.workspace(settings.home, folder, runner=runner)
+        if name != "lab/run":
+            with pytest.raises(Invalid):
+                isolation.improvement(settings.home, folder, "codex")
 
 
 async def test_browser_child_imports_selected_build(

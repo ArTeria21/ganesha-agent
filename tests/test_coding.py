@@ -24,7 +24,7 @@ from ganesha.work import resolve
 CLI = r"""#!/usr/bin/env python3
 import json,sys,os,subprocess
 from pathlib import Path
-assert not set(os.environ).intersection({'SYNTHETIC_TOKEN','OPENAI_API_KEY','GANESHA_HOME'})
+assert not set(os.environ).intersection({'SYNTHETIC_TOKEN','OPENAI_API_KEY','GANESHA_HOME','GH_CONFIG_DIR'})
 if '--version' in sys.argv:
     print("0.177.4")
     sys.exit(0)
@@ -83,6 +83,8 @@ for raw in sys.stdin:
     elif method in ('thread/start','thread/resume'):
         assert params['sandbox']=='workspace-write' and params['approvalsReviewer']=='user'
         assert "почтой" in params['developerInstructions']
+        assert params['approvalPolicy']=='on-request'
+        assert params['config']=={'sandbox_workspace_write.network_access':False}
         answer(thread={'id':'thread'},cwd=params['cwd'],approvalPolicy='on-request',
             approvalsReviewer='user',sandbox={'type':'workspaceWrite','networkAccess':False,'writableRoots':[]})
     elif method=='thread/read':

@@ -47,8 +47,7 @@ def summary(row: sqlite3.Row, *, details: bool = True) -> dict[str, Any]:
     data["coding_job"] = row["job"]
     if row["experiment"]:
         del data["folder"]
-        data["candidate"] = row["candidate"]
-        data["base"] = json.loads(row["experiment"])["base"]
+        data["branch"] = json.loads(row["experiment"]).get("branch")
     if details:
         data.update(
             version=row["version"],
@@ -69,6 +68,12 @@ CANCEL = re.compile(
     re.IGNORECASE,
 )
 PERMISSION_TTL = 900
+# Правка Ganesha публична. Слова владельца попадают к Codex только в новой обезличенной задаче.
+SEALED = (
+    "Codex готовит публичную правку и не получает сообщений владельца. Дождитесь итога или "
+    "остановите работу через /stop {run}. Затем попросите Ganesha продолжить поручение №{run} "
+    "с уточнением. Она составит новую задачу без личных данных."
+)
 
 
 def runner(name: str) -> str:
@@ -279,6 +284,8 @@ class CodingControl(TransactionTool):
         if self.action == "stop":
             db.execute("UPDATE coding SET stop=1 WHERE job=?", (self.run,))
             return text({"coding_job": self.run, "state": "stopping"})
+        if row["experiment"]:
+            raise Rejected(SEALED.format(run=self.run))
         if (
             row["state"] != "running"
             or db.execute("SELECT 1 FROM coding_notes WHERE job=?", (ctx.job,)).fetchone()
@@ -356,8 +363,6 @@ def notice(
     kind: str,
     body: str,
     packet: dict[str, Any] | None = None,
-    *,
-    diff: str | None = None,
 ) -> None:
     origin = db.execute(
         """SELECT i.source,i.route,i.session,r.generation FROM inbox i JOIN routes r USING(route,session)
@@ -376,13 +381,6 @@ def notice(
         "UPDATE inbox SET session=?,generation=? WHERE id=?",
         (origin["session"], origin["generation"], job),
     )
-    if diff:
-        db.execute(
-            "INSERT INTO outbox(job,part,route,kind,body) VALUES(?,1,?,'answer',?)",
-            (job, origin["route"], body + "\n\n" + diff),
-        )
-        if len(body) > 1800:
-            body = body[:1200] + "…\nПолные условия и diff в приложении.\n" + body[-480:]
     finish(db, job, "done", f"Поручение №{run} · " + body)
     db.execute("UPDATE outbox SET kind='coding' WHERE job=? AND part=0", (job,))
     db.execute(
@@ -393,12 +391,15 @@ def notice(
 
 def receive(db: sqlite3.Connection, job: int, item: Input) -> None:
     row = db.execute(
-        """SELECT n.*,c.state,c.stop,c.thread,c.turn,o.message_id,o.delivered
+        """SELECT n.*,c.state,c.stop,c.thread,c.turn,c.experiment,o.message_id,o.delivered
         FROM coding_notes n JOIN coding c ON c.job=n.run JOIN outbox o ON n.job=o.job
         JOIN inbox i ON i.id=c.job JOIN routes r USING(route,session,generation)
         WHERE n.job=? AND i.route=? AND o.part=0 AND o.state='sent'""",
         (item.reply_to, item.route),
     ).fetchone()
+    if row and row["experiment"]:
+        finish(db, job, "done", SEALED.format(run=row["run"]))
+        return
     words = item.text.strip()
     if (
         not row

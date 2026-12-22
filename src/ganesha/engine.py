@@ -42,7 +42,7 @@ from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
 
 # Их журнал уже различает поручения и поправки по входу владельца.
 JOURNALED = (
-    CONFIRMED + PREPARED + ("coding_control", "start_coding", "prepare_change", "a2a_action")
+    CONFIRMED + PREPARED + ("coding_control", "start_coding", "improve_ganesha", "a2a_action")
 )
 
 
@@ -457,7 +457,7 @@ class Engine:
 
             coding_guide = await self.store.run(lambda db: options(db, job, tools))
             instructions += "\n\n" + coding_guide
-        if "prepare_change" in tools:
+        if "improve_ganesha" in tools:
             from .evolution import GUIDE as evolution_guide
 
             instructions += "\n\n" + evolution_guide

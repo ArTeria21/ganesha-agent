@@ -91,6 +91,17 @@ class AgentServer(Endpoint):
         return values
 
 
+def repository(folder: Path) -> bool:
+    """Песочница Codex закрывает отсутствующий .git пустым каталогом без права записи. Это не Git."""
+    git = folder / ".git"
+    if git.is_symlink() or not git.is_dir() or os.access(git, os.W_OK):
+        return git.exists()
+    try:
+        return any(git.iterdir())
+    except OSError:
+        return True
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="GANESHA_",
@@ -221,7 +232,7 @@ class Settings(BaseSettings):
         if not home.is_absolute() or home in (Path.home(), home.parent) or ".." in home.parts:
             raise ValueError("Укажите отдельный абсолютный путь к данным Ganesha")
         destination = home.resolve()
-        if any((folder / ".git").exists() for folder in (destination, *destination.parents)):
+        if any(repository(folder) for folder in (destination, *destination.parents)):
             raise ValueError("Выберите папку данных вне репозитория Git")
         return home
 

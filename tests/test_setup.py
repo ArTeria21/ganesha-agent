@@ -368,6 +368,31 @@ def test_reject_git_directory_before_installation(tmp_path: Path) -> None:
         Installation.load(Path("relative"))
 
 
+@pytest.mark.parametrize("kind", ["stub", "head", "closed", "file", "link", "above"])
+def test_only_empty_sandbox_stub_is_not_git(tmp_path: Path, kind: str) -> None:
+    """Codex на Linux кладёт пустой .git 0555 в /tmp и рабочую папку. Всё остальное отклоняем."""
+    project = tmp_path / "above/project"
+    project.mkdir(parents=True)
+    git = project / ".git"
+    if kind == "file":
+        git.write_text("gitdir: /elsewhere")
+    elif kind == "link":
+        (tmp_path / "stub").mkdir(mode=0o555)
+        git.symlink_to(tmp_path / "stub", target_is_directory=True)
+    else:
+        git.mkdir()
+        if kind == "head":
+            (git / "HEAD").write_text("ref: refs/heads/main")
+        git.chmod(0 if kind == "closed" else 0o555)
+    if kind == "above":
+        (project.parent / ".git").mkdir()
+    if kind == "stub":
+        assert Installation.load(project / "private").home == project / "private"
+    else:
+        with pytest.raises(RuntimeError, match="вне репозитория"):
+            Installation.load(project / "private")
+
+
 async def test_restart_after_empty_db(settings: Settings) -> None:
     settings.database.touch(mode=0o600)
     config = Installation.load(settings.home)

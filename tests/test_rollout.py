@@ -16,15 +16,16 @@ from zoneinfo import ZoneInfo
 import pytest
 from aiogram.types import BufferedInputFile
 from pydantic import SecretStr
-from test_coding import launch, row
 from test_delivery import Documents
-from test_evolution import PATH, start
+from test_engine import Script, final
+from test_evolution import PATH
 from test_evolution import base as base_fixture
 from test_memory import erase, say
-from test_telegram import ADDRESS, bind, wait_db
+from test_telegram import ADDRESS, bind, update, wait_db
 
 from ganesha import (
     artifacts,
+    coding,
     delivery,
     evolution,
     launcher,
@@ -36,6 +37,7 @@ from ganesha import (
 )
 from ganesha.config import Settings
 from ganesha.db import Database
+from ganesha.engine import Engine
 from ganesha.files import atomic_write
 from ganesha.inbox import Input
 from ganesha.releases import Build, Invalid
@@ -243,6 +245,33 @@ async def test_local_readiness(settings: Settings, store: Database, base: Build)
         await service.local_probe(store, settings)
 
 
+async def old_report(settings: Settings, store: Database, base: Build) -> str:
+    """Отчёт об опыте, который прежняя версия оставила в беседе."""
+    settings.evolution = True
+    await bind(store, update(2, "В дате пропал ноль", 7))
+    (job,) = (await store.rows("SELECT id FROM inbox WHERE actor='owner'"))[0]
+    await Engine(settings, store, Script(final()).direct, ()).run(job)
+    build = replace(base, parent=base.key, evidence={"plan": {}, "checks": {"passed": 2}})
+    releases.materialize(build.folder(settings.releases), base.verify(settings.releases))
+    atomic_write(settings.releases / "manifests" / build.key, releases.encode(asdict(build)))
+
+    def write(db: sqlite3.Connection) -> None:
+        db.execute(
+            """INSERT INTO coding(job,runner,folder,identity,instruction,seconds,state,candidate,experiment)
+               VALUES(?,'codex','lab','evolution','',1,'done',?,?)""",
+            (job, build.key, json.dumps({"base": base.key, "plan": {}})),
+        )
+        coding.notice(db, job, "result", "Готова отдельная сборка " + build.key)
+        db.execute(
+            """INSERT INTO outbox(job,part,route,kind,body)
+               SELECT job,1,route,'answer',body||? FROM outbox WHERE kind='coding'""",
+            ("\n+label = 2",),
+        )
+
+    await store.run(write)
+    return build.key
+
+
 async def issue(
     store: Database, settings: Settings, i: int, text: str, *, topic: int = 7, plain: bool = True
 ) -> tuple[int, Input, str]:
@@ -259,10 +288,7 @@ async def test_exact_owner_decision_and_receipt(
 ) -> None:
     home = settings.home
     initialize(home, base)
-    job = await start(settings, store, base, monkeypatch)
-    await launch(settings, store)
-    result = await row(store, job)
-    key = result["candidate"]
+    key = await old_report(settings, store, base)
     cmd = f"/release approve {key}"
     assert (await issue(store, settings, 2000, cmd))[2] == "done"
     wire = Documents()
@@ -272,7 +298,7 @@ async def test_exact_owner_decision_and_receipt(
             break
     assert len(wire.documents) == 1
     document = wire.documents[0].document
-    assert isinstance(document, BufferedInputFile) and result["changes"] in document.data.decode()
+    assert isinstance(document, BufferedInputFile) and "+label = 2" in document.data.decode()
     assert (await issue(store, settings, 2001, cmd, topic=8))[2] == "done"
     assert (await issue(store, settings, 2002, cmd, plain=False))[2] == "done"
     assert (await issue(store, settings, 2003, cmd.replace(key, "0" * 64)))[2] == "done"
@@ -455,9 +481,7 @@ async def test_command_before_switch(
 ) -> None:
     home = settings.home
     initialize(home, base)
-    job = await start(settings, store, base, monkeypatch)
-    await launch(settings, store)
-    key = (await row(store, job))["candidate"]
+    key = await old_report(settings, store, base)
     cmd = f"/release approve {key}"
     await store.execute(
         "UPDATE outbox SET state='sent',message_id=100+part WHERE job IN (SELECT job FROM coding_notes WHERE kind='result')"
@@ -616,9 +640,7 @@ async def test_lost_file_receipt_requires_fresh_display(
     settings: Settings, store: Database, base: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     initialize(settings.home, base)
-    job = await start(settings, store, base, monkeypatch)
-    await launch(settings, store)
-    key = (await row(store, job))["candidate"]
+    key = await old_report(settings, store, base)
     cmd = f"/release approve {key}"
     card = (await store.rows("SELECT job FROM coding_notes WHERE kind='result'"))[0][0]
     await store.execute(
