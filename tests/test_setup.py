@@ -13,7 +13,7 @@ import termios
 import time
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
@@ -57,7 +57,7 @@ async def test_setup_idempotent(
     assert "private-value" not in repr(config)
     assert settings.timezone == "UTC"
     async with Database(settings.database) as db:
-        await db.execute("INSERT INTO telegram VALUES (1,9,10,11,unixepoch())")
+        await db.execute("INSERT INTO telegram VALUES (1,9,10,11,unixepoch(),NULL)")
         await db.execute("UPDATE memories SET body='Предпочтение владельца' WHERE name='identity'")
     identity = root / "memory" / "identity.md"
     identity.write_text("ручная правка")
@@ -402,3 +402,162 @@ async def test_cancelled_login_leaves_client_selectable(settings: Settings, tmp_
     assert not (settings.home / "google/client.json").exists()
     source.write_text(source.read_text().replace("test.apps", "other.apps"))
     assert google.desktop(settings.home, source)["installed"]["client_id"].startswith("other.")
+
+
+@pytest.mark.parametrize("recipient", [0, 1, None])
+async def test_findings_topic_in_wizard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipient: int | None
+) -> None:
+    from aiogram import Bot
+    from aiogram.types import ForumTopic
+    from test_telegram import ADDRESS, Wire, bind
+
+    from ganesha.setup import Wizard
+
+    config = Installation.load(tmp_path / "home")
+    settings = await install(
+        config,
+        Choices(),
+        {
+            "telegram_bot_token": "321:synthetic",
+            "openai_api_key": "test-key",
+            "background_budget_usd": "1",
+            "tariffs": {"openai:demo": {"context": 100000, "input": 1, "output": 1}},
+        },
+        {"background": "openai:demo"},
+    )
+    async with Database(settings.database) as db:
+        await bind(db)
+    screen = Mock()
+    screen.menu.return_value = 7
+    screen.confirm.return_value = False
+    me = await Wire().bot.get_me()
+    get_me = AsyncMock(return_value=me.model_copy(update={"has_topics_enabled": False}))
+    enable = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=ForumTopic(message_thread_id=85, name="Находки", icon_color=1))
+    monkeypatch.setattr(Bot, "get_me", get_me)
+    monkeypatch.setattr(Bot, "set_my_settings", enable)
+    monkeypatch.setattr(Bot, "create_forum_topic", create)
+    wizard = Wizard(screen, Installation.load(settings.home))
+    await asyncio.to_thread(wizard.integrations)
+    get_me.assert_not_awaited()
+    screen.confirm.return_value = True
+    await asyncio.to_thread(wizard.integrations)
+    enable.assert_awaited_once_with(has_topics_enabled=True, allows_users_to_create_topics=True)
+    create.assert_awaited_once_with(chat_id=42, name="Находки")
+    assert preview(settings).findings_topic == 85
+    again = Wizard(screen, Installation.load(settings.home))
+    await asyncio.to_thread(again.integrations)
+    create.assert_awaited_once()
+    screen.field.return_value = "2h"
+    screen.menu.side_effect = [6, recipient]
+    await asyncio.to_thread(again.integrations)
+    async with Database(settings.database) as db:
+        rows = await db.rows("SELECT route FROM plans")
+        assert [row[0] for row in rows] == (
+            [] if recipient is None else [ADDRESS.route(85 if recipient == 0 else None)]
+        )
+
+
+async def test_lost_topic_receipt(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiogram import Bot
+    from test_telegram import Wire, bind
+
+    from ganesha.setup import Wizard
+
+    config = Installation.load(settings.home)
+    settings = await install(config, Choices(), {"telegram_bot_token": "321:synthetic"}, {})
+    async with Database(settings.database) as db:
+        await bind(db)
+    me = await Wire().bot.get_me()
+    monkeypatch.setattr(
+        Bot,
+        "get_me",
+        AsyncMock(return_value=me.model_copy(update={"allows_users_to_create_topics": True})),
+    )
+    enable = AsyncMock()
+    create = AsyncMock(side_effect=TimeoutError("synthetic-secret"))
+    monkeypatch.setattr(Bot, "set_my_settings", enable)
+    monkeypatch.setattr(Bot, "create_forum_topic", create)
+    screen = Mock()
+    screen.menu.return_value = 7
+    screen.confirm.return_value = True
+    screen.field.return_value = ""
+    wizard = Wizard(screen, Installation.load(settings.home))
+    await asyncio.to_thread(wizard.integrations)
+    assert preview(settings).findings_topic == 0
+    assert "synthetic-secret" not in repr(screen.method_calls)
+    # Выбор того же пункта после перезапуска не является сверкой.
+    wizard = Wizard(screen, Installation.load(settings.home))
+    await asyncio.to_thread(wizard.integrations)
+    enable.assert_not_awaited()
+    create.assert_awaited_once()
+    screen.field.return_value = "нет темы"
+    await asyncio.to_thread(wizard.integrations)
+    assert create.await_count == 2
+
+
+async def test_migrate_paired_chat_before_configuring_topics(settings: Settings) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from ganesha.db import APP_ID
+    from ganesha.schema import MIGRATIONS
+
+    with closing(sqlite3.connect(settings.database)) as db:
+        db.executescript(
+            "".join(MIGRATIONS[:17])
+            + f"PRAGMA application_id={APP_ID}; PRAGMA user_version=17;"
+            + "INSERT INTO telegram VALUES (1,321,42,11,101);"
+            + "INSERT INTO offsets VALUES ('telegram:321',17);"
+        )
+    settings.database.chmod(0o600)
+    choices = preview(settings)
+    assert choices == Choices(bot=321, owner=42)
+    await install(Installation.load(settings.home), choices, {}, {})
+    assert preview(settings) == choices
+    async with Database(settings.database) as store:
+        assert tuple((await store.rows("SELECT * FROM telegram"))[0]) == (1, 321, 42, 11, 101, None)
+        assert tuple((await store.rows("SELECT * FROM offsets"))[0]) == ("telegram:321", 17)
+
+
+async def test_topics_only_for_confirmed_binding(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogram import Bot
+    from test_telegram import Wire, bind
+
+    config = Installation.load(settings.home)
+    settings = await install(config, Choices(), {"telegram_bot_token": "321:synthetic"}, {})
+    me = await Wire().bot.get_me()
+    get_me = AsyncMock(return_value=me.model_copy(update={"id": 423}))
+    enable, create = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Bot, "get_me", get_me)
+    monkeypatch.setattr(Bot, "set_my_settings", enable)
+    monkeypatch.setattr(Bot, "create_forum_topic", create)
+    with pytest.raises(Unavailable, match="привяжите"):
+        await connect(7, settings, confirmed="", binding=preview(settings))
+    async with Database(settings.database) as store:
+        await bind(store)
+    old = preview(settings)
+    with pytest.raises(RuntimeError, match="проверить бота"):
+        await connect(7, settings, confirmed="", binding=old)
+    async with Database(settings.database) as store:
+        await store.execute("UPDATE telegram SET findings_topic=0")
+    with pytest.raises(Unavailable, match="изменились"):
+        await connect(7, settings, confirmed="", binding=old)
+    get_me.assert_awaited_once()
+    create.assert_not_awaited()
+    enable.assert_not_awaited()
+
+
+def test_wizard_cannot_switch_to_unreviewed_copy(settings: Settings, tmp_path: Path) -> None:
+    from ganesha import snapshots
+    from ganesha.setup import Wizard
+
+    first = Installation.load(tmp_path / "empty")
+    wizard = Wizard(Mock(), first)
+    (settings.home / snapshots.HOLD).touch()
+    with pytest.raises(RuntimeError, match="проверки"):
+        wizard.open(Installation.load(settings.home))
+    assert wizard.config == first

@@ -648,6 +648,7 @@ async def test_migrate_consumed_groups(settings: Settings) -> None:
         assert (await db.rows("SELECT consumed FROM turns WHERE id=2"))[0][0] == 1
     with sqlite3.connect(settings.database) as old:
         old.executescript(
+            "ALTER TABLE telegram DROP COLUMN findings_topic;"
             "DROP TRIGGER index_publication; DROP INDEX publication;"
             "ALTER TABLE outbox DROP COLUMN finding; ALTER TABLE outbox DROP COLUMN attempted;"
             "DROP TABLE activity; DROP TABLE findings;"

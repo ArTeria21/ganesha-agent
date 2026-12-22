@@ -21,12 +21,14 @@ from .installation import (
     Choices,
     Installation,
     check_bot,
+    current,
     exported,
     install,
     preview,
     variable,
 )
 from .json_data import json_object
+from .releases import Invalid
 from .routing import payment, split_model
 from .terminal import Terminal, printable
 
@@ -106,6 +108,7 @@ async def connect(
     *,
     confirmed: str,
     extra: set[str] | None = None,
+    binding: Choices | None = None,
 ) -> str:
     """Общий замок с работающей службой, без запуска обработчика сообщений."""
     settings.prepare(create=False)
@@ -120,6 +123,20 @@ async def connect(
 
             await telegram(store, settings, pair=True)
             return "Владелец Telegram привязан."
+        if action == 7:
+            from aiogram import Bot
+
+            from .telegram import create_findings_topic
+
+            if not settings.telegram_bot_token or not binding or not binding.owner:
+                raise Unavailable("Сначала привяжите Telegram.")
+            if await store.run(current) != binding:
+                raise Unavailable("Привязка или тема изменились. Проверьте настройки заново.")
+            if binding.findings_topic:
+                return f"Тема «Находки» №{binding.findings_topic} уже сохранена."
+            async with Bot(settings.telegram_bot_token.get_secret_value()) as bot:
+                topic = await create_findings_topic(bot, store, settings)
+            return f"Создана тема «Находки» №{topic}. Её можно выбрать для собственного времени."
         if action == 2:
             from .google_auth import desktop_login
 
@@ -151,6 +168,9 @@ class Wizard:
         self.open(config)
 
     def open(self, config: Installation) -> None:
+        from . import snapshots
+
+        snapshots.reviewed(config.home)
         lines = environment(config.home)
         settings = config.settings()
         choices = preview(settings)
@@ -536,6 +556,7 @@ class Wizard:
 
     def own_time(self) -> None:
         from .schedule import ScheduleJob
+        from .telegram import Address
         from .timetable import INTERVAL
 
         model = self.model("background")
@@ -555,19 +576,31 @@ class Wizard:
         if not INTERVAL.fullmatch(rule):
             self.screen.pause("Укажите число и единицу времени, например 2h.")
             return
+        route = "local"
+        destination = "Основная личка Telegram"
+        topic = self.choices.findings_topic
+        if self.choices.bot and topic:
+            title = f"Тема «Находки» №{topic}"
+            choice = self.screen.menu("Куда присылать находки", [title, destination])
+            if choice is None:
+                return
+            if choice == 0:
+                route = Address(self.choices.bot, self.choices.owner).route(topic)
+                destination = title
         if self.screen.confirm(
             "Создать задание",
             f"{model} · {payment(model)} · интервал {interval} · лимит платного фона {self.settings.background_budget_usd} USD за сутки",
             "Видны общая память и история. Разрешены рабочая среда, календарь на чтение и веб. Работа с почтой запрещена.",
-            "Находки придут в личку. Для отдельной темы создайте задание в ней через /jobs wake.",
+            destination + ". Для другого адреса создайте задание в нужной теме через /jobs wake.",
             action="Создать",
         ):
             self.template(
                 ScheduleJob(action="create", kind="wake", body="Собственное время", rule=rule),
                 "own-time",
+                route,
             )
 
-    def template(self, change: "ScheduleJob", key: str) -> None:
+    def template(self, change: "ScheduleJob", key: str, route: str = "local") -> None:
         from .schedule import describe
         from .tools import ToolFailure
 
@@ -577,12 +610,10 @@ class Wizard:
             async with Database(settings.database) as store:
 
                 def apply(db: sqlite3.Connection) -> str:
-                    from .installation import current
-
                     if current(db) != self.choices:
                         raise Unavailable("Установка изменилась. Выберите задание заново.")
                     return describe(
-                        change.change(db, settings, "local", None, int(time.time()), template=key)
+                        change.change(db, settings, route, None, int(time.time()), template=key)
                     )
 
                 return await store.run(apply)
@@ -608,6 +639,7 @@ class Wizard:
                 "Войти в Codex CLI · исполнитель",
                 "Расписание · проверять доступ Google раз в сутки",
                 "Расписание · собственное время Ganesha",
+                "Темы Telegram · создать «Находки»",
             ],
             *connected(current, self.choices),
             "Для входа нужен приватный терминал.",
@@ -620,6 +652,21 @@ class Wizard:
         if n == 5:
             self.daily_access()
             return
+        if n == 7:
+            if not self.choices.owner or not current.telegram_bot_token:
+                self.screen.pause("Сначала привяжите Telegram.")
+                return
+            if self.choices.findings_topic:
+                self.screen.pause(f"Сохранена тема «Находки» №{self.choices.findings_topic}.")
+                return
+            if self.choices.findings_topic == 0:
+                answer = self.screen.field(
+                    "Проверьте Telegram",
+                    "Ответ на создание темы потерян. Если она появилась, настройте в ней /jobs wake.",
+                    "Только если вы проверили, что темы нет, введите «нет темы».",
+                )
+                if (answer or "").strip().casefold() != "нет темы":
+                    return
         source = None
         extra: set[str] = set()
         rights = "только чтение"
@@ -656,18 +703,21 @@ class Wizard:
             if not path:
                 return
             source = Path(path)
-        prompt = [
-            "Вход по коду устройства заменит прежний профиль Ganesha. Настройки Codex CLI сохранятся.",
-            "Для привязки будут получены обновления отдельного бота. Понадобится код из терминала.",
-            f"Google · чтение Gmail и календаря. Выбор · {rights}. Любое действие требует согласия в чате. На VPS нужен SSH-туннель до порта на 127.0.0.1.",
-            f"{route} · {payment(route)}. Два запроса с искусственным словом, без личных данных. Требуется GANESHA_LIVE_TESTS и для API лимит с тарифом.",
-            "Отдельный вход для разработки по подписке. Он заменит авторизацию исполнителя. Профиль беседы сохранится.",
-        ][n]
+        prompt = {
+            0: "Вход по коду устройства заменит прежний профиль Ganesha. Настройки Codex CLI сохранятся.",
+            1: "Для привязки будут получены обновления отдельного бота. Понадобится код из терминала.",
+            2: f"Google · чтение Gmail и календаря. Выбор · {rights}. Любое действие требует согласия в чате. На VPS нужен SSH-туннель до порта на 127.0.0.1.",
+            3: f"{route} · {payment(route)}. Два запроса с искусственным словом, без личных данных. Требуется GANESHA_LIVE_TESTS и для API лимит с тарифом.",
+            4: "Отдельный вход для разработки по подписке. Он заменит авторизацию исполнителя. Профиль беседы сохранится.",
+            7: "Включить темы в личках этого бота, разрешить пользователям создавать и удалять свои темы и создать «Находки» у вас. Действующие расписания сохранят свои адреса.",
+        }[n]
         if not self.screen.confirm("Подтверждение подключения", prompt, action="Начать"):
             return
         try:
             print("  Подключение…", flush=True)
-            result = asyncio.run(connect(n, current, source, confirmed=route, extra=extra))
+            result = asyncio.run(
+                connect(n, current, source, confirmed=route, extra=extra, binding=self.choices)
+            )
         except Unavailable as issue:
             result = str(issue)
         except Exception as exc:  # noqa: BLE001 — SDK может включить токен и URL в текст
@@ -733,11 +783,10 @@ class Wizard:
                         continue
                     if path:
                         try:
-                            target = Installation.load(Path(path))
+                            self.open(Installation.load(Path(path)))
                         except RuntimeError as err:
                             self.screen.pause(str(err))
                             continue
-                        self.open(target)
                     self.edit("timezone", "Сейчас · " + self.settings.timezone)
                 elif n == 2:
                     self.options()
@@ -757,7 +806,7 @@ class Wizard:
                         index = 5
                 else:
                     self.integrations()
-            except Unavailable as issue:
+            except (Unavailable, Invalid) as issue:
                 self.screen.pause(str(issue))
             except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
                 why = (

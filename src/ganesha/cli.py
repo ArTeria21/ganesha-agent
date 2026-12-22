@@ -453,8 +453,8 @@ def main() -> None:
             return
         config = Installation.load(args.home)
         home = config.home.resolve()
-        if (home / snapshots.HOLD).exists() and args.command != "status":
-            raise RuntimeError("Восстановленная копия ожидает проверки. См. ganesha status.")
+        if args.command != "status":
+            snapshots.reviewed(home)
         if args.command == "backup":
             destination = Settings.absolute(args.destination.absolute()).resolve()
             if args.action == "restore" and args.journal:

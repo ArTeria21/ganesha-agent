@@ -110,16 +110,16 @@ def record(
             db.execute("UPDATE context_views SET state='cancelled' WHERE id=?", (view,))
         return
     # После отдельной квитанции фонового итога провайдер может завершить
-    # обмен пустым stop. Сам итог уже получен в полной группе и проверен хостом.
+    # обмен пустым stop. При смене модели полная группа передаётся без consumed.
     reported = bool(
-        consumed
-        and not response.text
+        not response.text
         and not response.tool_calls
         and db.execute(
             """SELECT 1 FROM calls c JOIN turns t ON t.id=c.turn JOIN inbox i ON i.id=t.job
-               WHERE i.id=? AND i.source='background' AND c.turn=? AND c.name='background_result'
+               WHERE i.id=? AND i.source='background' AND t.id=(SELECT max(id) FROM turns WHERE job=i.id)
+               AND t.problem IS NULL AND c.name='background_result'
                AND c.state='done' AND (SELECT count(*) FROM calls WHERE turn=t.id)=1""",
-            (job, consumed),
+            (job,),
         ).fetchone()
     )
     error = problem(response, reported=reported)

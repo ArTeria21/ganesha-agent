@@ -493,5 +493,9 @@ DROP INDEX coding_project;
 CREATE UNIQUE INDEX coding_project ON coding(identity)
     WHERE state IN ('queued','preparing','starting','running','verifying','check');
 """,
+    """
+-- NULL — мастер не создавал тему, 0 — запрос начат, но нет квитанции.
+ALTER TABLE telegram ADD COLUMN findings_topic INTEGER CHECK(findings_topic>=0);
+""",
 )
 VERSION = len(MIGRATIONS)

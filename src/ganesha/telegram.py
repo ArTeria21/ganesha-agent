@@ -21,7 +21,7 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import Message, Update
+from aiogram.types import BotFullInfo, Message, Update
 
 from .config import Settings
 from .consent import click
@@ -253,7 +253,7 @@ def save_packet(
             address = Address(bot, event.owner)
             paired_message = event.message
             db.execute(
-                "INSERT INTO telegram VALUES (1,?,?,?,unixepoch())",
+                "INSERT INTO telegram(singleton,bot,owner,paired_message,received) VALUES (1,?,?,?,unixepoch())",
                 (bot, event.owner, paired_message),
             )
             continue
@@ -389,21 +389,53 @@ async def answer_click(
         return
 
 
-async def identify(
-    bot: Bot, store: Database, settings: Settings, pair: bool
-) -> tuple[Address, str]:
+async def account(
+    bot: Bot, store: Database, settings: Settings
+) -> tuple[BotFullInfo, Address | None]:
     me = await bot.get_me()
     if not me.is_bot or me.id != bot.id or not me.username:
         raise RuntimeError("Не удалось проверить бота Telegram")
+    rows = await store.rows("SELECT bot,owner FROM telegram")
+    if not rows:
+        return me, None
+    address = Address(rows[0]["bot"], rows[0]["owner"])
+    if address.bot != me.id or settings.telegram_owner_id not in (None, address.owner):
+        raise RuntimeError("Бот или владелец не соответствует сохранённой привязке")
+    return me, address
+
+
+async def create_findings_topic(bot: Bot, store: Database, settings: Settings) -> int:
+    """Мастер держит замок установки и уже сверил решение о создании темы."""
+    me, address = await account(bot, store, settings)
+    if not address:
+        raise Unavailable("Сначала привяжите владельца Telegram.")
+    enabled = me.has_topics_enabled and me.allows_users_to_create_topics
+    if not enabled and not await bot.set_my_settings(
+        has_topics_enabled=True, allows_users_to_create_topics=True
+    ):
+        raise Unavailable("Telegram не включил темы. Обычная личка по-прежнему доступна.")
+    # При потере ответа тема могла появиться. Нужна ручная сверка до нового запроса.
+    await store.execute("UPDATE telegram SET findings_topic=0")
+    try:
+        created = await bot.create_forum_topic(chat_id=address.owner, name="Находки")
+    except (AiogramError, OSError):
+        raise Unavailable(
+            "Нет подтверждения создания «Находок». Проверьте темы в Telegram."
+        ) from None
+    if created.message_thread_id <= 0:
+        raise Unavailable("Нет номера темы. Проверьте «Находки» в Telegram.")
+    await store.execute("UPDATE telegram SET findings_topic=?", created.message_thread_id)
+    return created.message_thread_id
+
+
+async def identify(
+    bot: Bot, store: Database, settings: Settings, pair: bool
+) -> tuple[Address, str]:
+    me, address = await account(bot, store, settings)
+    assert me.username
     if pair:
         print("Темы в личке включены." if me.has_topics_enabled else "Одна личка. Темы выключены.")
-    rows = await store.rows("SELECT bot,owner FROM telegram")
-    if rows:
-        address = Address(rows[0]["bot"], rows[0]["owner"])
-        if address.bot != me.id or (
-            settings.telegram_owner_id and address.owner != settings.telegram_owner_id
-        ):
-            raise RuntimeError("Бот или владелец не соответствует сохранённой привязке")
+    if address:
         if pair:
             print("Владелец уже привязан.")
         return address, me.username

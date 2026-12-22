@@ -126,7 +126,12 @@ def show(home: Path, service: Systemd) -> str:
     if (home / "manager/STOP").exists():
         lines.append("Аварийный стоп. Возобновить локально через ganesha service start.")
     if key := state.recovery:
-        lines.append(f"Проверьте сборку и данные. Для возврата · ganesha service recover {key}")
+        hint = (
+            "Проверьте сборку и данные. Для возврата"
+            if state.stage == "manual"
+            else "При сбое можно вернуться"
+        )
+        lines.append(f"{hint} · ganesha service recover {key}")
     try:
         lines.append(service.run("show", "-p", "ActiveState,MainPID,Result", service.app))
         pid = service.pid()

@@ -87,7 +87,7 @@ def read(home: Path) -> Journal:
 
 
 def allowed(home: Path) -> None:
-    require(not (home / snapshots.HOLD).exists(), "Восстановленная копия ожидает проверки")
+    snapshots.reviewed(home)
     require(not (home / "manager/STOP").exists(), "Включена аварийная остановка")
 
 

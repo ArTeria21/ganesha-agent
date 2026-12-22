@@ -17,6 +17,7 @@ from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 
 from .artifacts import Artifact, prepare
 from .costs import Unavailable, reserve, settle_cost
+from .formatting import links
 from .media_codec import inspect_media
 from .parallel import MAX_TEXT, Data, ceiling
 from .tools import Context, Tool, ToolFailure
@@ -47,13 +48,33 @@ def expire(home: Path, days: int) -> None:
                 shutil.rmtree(path)
 
 
+def excerpt_links(excerpts: list[str], body: str | None, remaining: int) -> list[str]:
+    # Склейка выдержек добавляет пробелы, которые маскируют обрыв адреса.
+    confirmed: set[str] = set()
+    edges: set[str] = set()
+    for piece in excerpts:
+        if remaining <= 0:
+            break
+        for url, edge in links(piece[:remaining]):
+            (edges if edge else confirmed).add(url)
+        remaining -= len(piece) + 2
+    if body and edges:
+        for url, edge in links(body[:MAX_TEXT]):
+            if url in edges and not (edge and len(body) >= MAX_TEXT):
+                confirmed.add(url)
+    return sorted(confirmed)
+
+
 def store_text(home: Path, stamp: int, item: Data) -> Data:
     row = dict(item)
     body = row.pop("full_content", None)
-    pieces = "\n\n".join(row.pop("excerpts", []))
+    excerpts = row.pop("excerpts", [])
+    pieces = "\n\n".join(excerpts)
     text = body or pieces
     if text:
         row["excerpt"] = (pieces or text)[:1500]
+        if pieces:
+            row["excerpt_links"] = excerpt_links(excerpts, body, len(row["excerpt"]))
         row["truncated"] = len(text) >= MAX_TEXT
         row["preview_only"] = len(text) > len(row["excerpt"]) or row["excerpt"] != text
         row["format"] = "page" if body else "excerpts"
@@ -213,6 +234,7 @@ def finish(
             if version := page.pop("version", None):
                 page["sha256"] = version["digest"]
             page.pop("image", None)
+            page.pop("excerpt_links", None)
             result.append(page)
     if visit.charge:
         settle_cost(

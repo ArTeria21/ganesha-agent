@@ -19,6 +19,12 @@ from .releases import encode, require
 Object = tuple[int, str]
 
 
+def reviewed(home: Path) -> None:
+    require(
+        not (home / HOLD).exists(), "Восстановленная копия ожидает проверки. См. ganesha status."
+    )
+
+
 def file_refs(db: sqlite3.Connection) -> set[Object]:
     refs: set[Object] = set()
     for job, doc in db.execute(

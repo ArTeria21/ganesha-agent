@@ -4,6 +4,7 @@ import asyncio
 import time
 from decimal import Decimal
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -364,7 +365,10 @@ async def test_two_competing_model_reservations(settings: Settings, store: Datab
     assert not await store.rows("SELECT 1 FROM costs WHERE profile!='background'")
 
 
-async def test_no_progress_before_completion_across_restart(settings: Settings) -> None:
+@pytest.mark.parametrize("switch", [False, True])
+async def test_no_progress_before_completion_across_restart(
+    settings: Settings, switch: bool
+) -> None:
     async with Database(settings.database, create=True) as db:
         await bind(db, update(2, "О книгах", TOPIC))
         await db.run(lambda c: finish(c, 1, "done", "Хорошо"))
@@ -381,11 +385,19 @@ async def test_no_progress_before_completion_across_restart(settings: Settings) 
         new = await enqueue(db, text="Поменялись планы")
         await db.run(lambda c: finish(c, new, "done", "Хорошо"))
     settings.background_budget_usd = Decimal(2)
+    model = MODEL
+    if switch:
+        model = "openai:morning"
+        settings.tariffs[model] = settings.tariffs[MODEL]
+        settings.background_model = model
     async with Database(settings.database) as db, Router(settings, db) as router:
         await db.run(recover)
-        reply = Script(final())
-        router.models[MODEL] = reply.direct
+        reply = Script(ModelResponse([], finish_reason="stop") if switch else final())
+        router.models[model] = reply.direct
         assert job == await launch(Engine(settings, db, router))
+        if switch:
+            turn = (await db.rows("SELECT model,consumed FROM turns ORDER BY id DESC"))[0]
+            assert tuple(turn) == (model, None)
         assert "Поменялись планы" not in repr(reply.requests)
         assert len(await db.rows("SELECT * FROM findings")) == 1
         assert (await db.rows("SELECT cursor FROM plans"))[0][0] == 1
@@ -845,3 +857,85 @@ async def test_web_tip_requires_explicit_event_decision(
     )
     await launch(worker(settings, store, script))
     assert all('"dates"' in repr(req) for req in script.requests[:2])
+
+
+@pytest.mark.parametrize("prefix", ["", "[Запись]("])
+def test_unfinished_link_in_page_preview(tmp_path: Path, prefix: str) -> None:
+    from ganesha.sources import store_text
+
+    url = B + "/programme/12"
+    short = "X" * (1499 - len(prefix + url)) + " " + prefix + url
+    page = store_text(tmp_path, 0, {"url": C, "full_content": short + "5) Далее"})
+    assert page["preview_only"] and page["excerpt"].endswith(url)
+    assert not background.contains_link(page, url)
+    assert not background.contains_link({**page, "excerpt": url + "?"}, url)
+    assert background.contains_link(page, C)
+    assert background.contains_link({**page, "final_url": url}, url)
+    assert background.contains_link({**page, "excerpt": f"[Запись]({url})"}, url)
+    assert background.contains_link({**page, "excerpt": url + " и далее"}, url)
+    assert background.contains_link({"excerpt": url}, url)
+
+
+def test_fragment_boundaries(tmp_path: Path) -> None:
+    from ganesha.sources import store_text
+
+    url = B + "/programme/12"
+    item = {
+        "url": C,
+        "excerpts": ["Запись " + url, "А также " + B + "/other здесь."],
+        "full_content": "Запись " + url + "5 доступна.",
+    }
+    source = store_text(tmp_path, 0, item)
+    assert not background.contains_link(source, url)
+    assert background.contains_link(source, B + "/other")
+    confirmed = {**item, "excerpts": ["Запись " + url], "full_content": url + " доступна."}
+    assert background.contains_link(store_text(tmp_path, 0, confirmed), url)
+    split = {"url": C, "excerpts": [url + "?", "Ещё одна выдержка"]}
+    assert not background.contains_link(store_text(tmp_path, 0, split), url)
+    split["excerpts"] = [f"[Запись]({url})", "Ещё одна выдержка"]
+    assert background.contains_link(store_text(tmp_path, 0, split), url)
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_recover_after_background_receipt(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, switch: bool
+) -> None:
+    from ganesha import engine
+
+    invoke = engine.invoke
+    committed = asyncio.Event()
+
+    async def stop_after_commit(*args: Any) -> None:
+        await invoke(*args)
+        committed.set()
+        await asyncio.Future[None]()
+
+    async with Database(settings.database, create=True) as db:
+        await bind(db)
+        await start(db, settings)
+        async with Router(settings, db) as router:
+            plan = Script(report())
+            router.models[MODEL] = plan.direct
+            with monkeypatch.context() as patch:
+                patch.setattr(engine, "invoke", stop_after_commit)
+                task = asyncio.create_task(launch(Engine(settings, db, router)))
+                await asyncio.wait_for(committed.wait(), 4)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert [tuple(r) for r in await db.rows("SELECT name,state FROM calls")] == [
+            ("background_result", "done")
+        ]
+    if switch:
+        settings.background_model = "openai:morning"
+        settings.tariffs["openai:morning"] = settings.tariffs[MODEL]
+    async with Database(settings.database) as db, Router(settings, db) as router:
+        await db.run(recover)
+        assert tuple((await db.rows("SELECT interrupted FROM turns"))[0]) == (1,)
+        router.models[settings.background_model or MODEL] = Script(
+            ModelResponse([], finish_reason="stop")
+        ).direct
+        await launch(Engine(settings, db, router))
+        assert [r[0] for r in await db.rows("SELECT outcome FROM runs")] == ["found"]
+        assert len(await db.rows("SELECT 1 FROM findings")) == 1
+        assert len(await db.rows("SELECT 1 FROM calls")) == 1

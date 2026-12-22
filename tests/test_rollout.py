@@ -292,6 +292,9 @@ async def test_sealed_backup(settings: Settings, tmp_path: Path) -> None:
         with pytest.raises(Invalid):
             snapshots.restore(home, archive, restored, VERSION)
     assert (restored / snapshots.HOLD).exists()
+    with pytest.raises(Invalid, match="ожидает проверки"):
+        async with Database(restored / snapshots.DATABASE):
+            pytest.fail("Заблокированная копия не должна открываться для работы")
     assert not (restored / "state/objects" / doc.digest).exists()
     with closing(snapshots.connect(restored)) as conn:
         assert conn.execute("SELECT status FROM inbox WHERE id=1").fetchone() == ("forgotten",)
@@ -591,7 +594,14 @@ def test_recover_after_confirmed_launch(
         return ""
 
     monkeypatch.setattr(rollout.Systemd, "run", Mock(side_effect=controller))
-    assert f"service recover {base.key}" in launcher.command(home, "status")
+    next_build = replace(candidate, parent=candidate.key)
+    rollout.save(
+        settings.releases / "manifests" / next_build.key, releases.encode(asdict(next_build))
+    )
+    rollout.decide(home, candidate.key, next_build.key, 8, False)
+    shown = launcher.command(home, "status")
+    assert f"service recover {base.key}" in shown
+    assert "Проверьте сборку и данные" not in shown
     with pytest.raises(Invalid):
         launcher.command(home, "recover", candidate.key)
     assert "returned" in launcher.command(home, "recover", base.key)
@@ -650,3 +660,32 @@ os._exit(0)
         snapshots.create(settings.home, tmp_path / "backup", VERSION)
     with closing(snapshots.connect(tmp_path / "backup")) as db:
         assert db.execute("SELECT length(answer) FROM inbox").fetchone()[0] != 131072
+
+
+async def test_old_release_blocks_migration(settings: Settings, base: Build) -> None:
+    from ganesha.installation import Installation, install, preview
+    from ganesha.schema import MIGRATIONS
+
+    root = settings.releases
+    old = replace(base, schema=17)
+    rollout.save(root / "manifests" / old.key, releases.encode(asdict(old)))
+    rollout.save(root / "current", old.key.encode())
+    with closing(sqlite3.connect(settings.database)) as db:
+        db.executescript(
+            "".join(MIGRATIONS[:17])
+            + f"PRAGMA application_id={snapshots.APP_ID}; PRAGMA user_version=17;"
+            + "INSERT INTO telegram VALUES (1,321,42,11,101);"
+        )
+    settings.database.chmod(0o600)
+    config = Installation.load(settings.home)
+    choices = preview(settings)
+    with pytest.raises(RuntimeError, match="сборк"):
+        await install(config, choices, {"timezone": "Europe/Vienna"}, {})
+    with pytest.raises(RuntimeError, match="сборк"):
+        async with Database(settings.database, create=True):
+            pytest.fail("init не должен менять схему под работающей версией")
+    assert releases.current(root) == old and preview(settings) == choices
+    assert not (settings.home / "settings.json").exists()
+    with closing(snapshots.connect(settings.home)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (17,)
+        assert db.execute("SELECT * FROM telegram").fetchone() == (1, 321, 42, 11, 101)

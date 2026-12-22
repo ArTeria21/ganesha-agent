@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from . import routing
 from .config import Settings
 from .costs import Unavailable
-from .formatting import formatted, matches, units
+from .formatting import formatted, links, units
 from .public_web import public_url
 from .recall import Data, prompt, text
 from .tools import Context, Rejected, Tool, TransactionTool
@@ -144,10 +144,12 @@ def normalize(value: str) -> str:
 def contains_link(source: Data, link: str) -> bool:
     if link in (source.get("url"), source.get("final_url")):
         return True
-    for span in matches(source.get("excerpt") or ""):
-        if span["href"] == link or span.group().rstrip(".,;!?)»]") == link:
-            return True
-    return False
+    if "excerpt_links" in source:
+        return link in source["excerpt_links"]
+    return any(
+        url == link and not (edge and source.get("preview_only"))
+        for url, edge in links(source.get("excerpt") or "")
+    )
 
 
 class Event(BaseModel):

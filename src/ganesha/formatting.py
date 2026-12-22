@@ -17,7 +17,7 @@ _INLINE = regex.compile(
     r"|(?=\*\*)(?<![^\s«(\x22])(?<!\w\(\h*+)"
     r"\*\*(?![\s\x22)»])(?P<bold>[^*\n]++)(?<![\s\x22(«])\*\*(?=\s|[.,:;!?…»)\x22]|\Z)(?!\h+[+*/-]\h*\d)"
     r"|(?<!`)`(?P<code>[^`\n]++)`(?!`)"
-    r"|(?i:https?)://[^\s<>`]++"
+    r"|(?P<bare>(?i:https?)://[^\s<>`]++)"
 )
 _MARKUP = regex.compile(
     r"(?m)^[ \t]{0,3}```[^`\n]*\n[\s\S]*?(?:^[ \t]{0,3}```[ \t]*\r?$|(?P<unclosed>\Z))|"
@@ -33,6 +33,15 @@ def matches(text: str) -> Iterator[regex.Match[str]]:
             yield from _INLINE.finditer(text, match.start())
             return
         yield match
+
+
+def links(text: str) -> Iterator[tuple[str, bool]]:
+    """Адрес и признак, что он упирается в край текста без закрывающей скобки."""
+    for span in matches(text):
+        if href := span["href"]:
+            yield href, False
+        elif bare := span["bare"]:
+            yield bare.rstrip(".,;!?)»]"), span.end() == len(text)
 
 
 def tokens(text: str, spans: Iterator[regex.Match[str]]) -> Iterator[tuple[int, str]]:

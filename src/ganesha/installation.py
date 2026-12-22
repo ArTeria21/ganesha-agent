@@ -116,13 +116,16 @@ class Choices:
     models: dict[str, str] = field(default_factory=dict)
     bot: int | None = None
     owner: int | None = None
+    findings_topic: int | None = None
 
 
 def current(db: sqlite3.Connection) -> Choices:
     models = dict(
         db.execute("SELECT profile,model FROM preferences WHERE profile IN ('chat','background')")
     )
-    row = db.execute("SELECT bot,owner FROM telegram").fetchone()
+    # Мастер показывает настройки и до подтверждения миграции.
+    topic = "findings_topic" if db.execute("PRAGMA user_version").fetchone()[0] >= 18 else "NULL"
+    row = db.execute(f"SELECT bot,owner,{topic} FROM telegram").fetchone()
     return Choices(models, *row) if row else Choices(models)
 
 

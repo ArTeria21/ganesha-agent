@@ -12,7 +12,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from . import snapshots
+from . import releases, snapshots
 from .schema import MIGRATIONS, VERSION
 
 APP_ID = snapshots.APP_ID
@@ -55,6 +55,12 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         if version < VERSION:
             if not create:
                 raise RuntimeError("Для обновления схемы выполните ganesha init")
+            root = path.parent.parent / "releases"
+            if (root / "current").exists() and releases.current(root).schema != VERSION:
+                raise releases.Invalid(
+                    "Выбранная сборка несовместима с новой схемой. Сохраните копию старой "
+                    "программой и выполните ручной переход по docs/operations.md."
+                )
             sql = "\n".join(MIGRATIONS[version:])
             db.executescript(
                 f"BEGIN;{sql} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION};"
@@ -72,7 +78,9 @@ def _open(path: Path, create: bool) -> sqlite3.Connection:
         db.execute(
             "SELECT job,part,route,body,state,message_id,retry_at,error,kind,file_id,markup,delivered,attempted,finding FROM outbox LIMIT 0"
         )
-        db.execute("SELECT singleton,bot,owner,paired_message,received FROM telegram LIMIT 0")
+        db.execute(
+            "SELECT singleton,bot,owner,paired_message,received,findings_topic FROM telegram LIMIT 0"
+        )
         db.execute("SELECT route,session,generation,menu,choices FROM routes LIMIT 0")
         db.execute("SELECT model,operation,checked FROM probes LIMIT 0")
         db.execute("SELECT profile,model FROM preferences LIMIT 0")
@@ -177,6 +185,7 @@ class Database:
         self._lock = self.path.with_suffix(".lock").open("a")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            snapshots.reviewed(self.path.parent.parent)
             self._db = _open(self.path, self.create)
         except BaseException:
             self._lock.close()
