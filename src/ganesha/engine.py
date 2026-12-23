@@ -452,9 +452,8 @@ class Engine:
         tools = background.tools(self.tools) if wake else {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
         if "shell" in tools:
-            instructions += "\n\n" + await asyncio.to_thread(
-                shell_guide, self.settings, owner=ctx.message.actor == "owner"
-            )
+            # Без переменной HOME домашняя папка читается из базы пользователей системы.
+            instructions += "\n\n" + await asyncio.to_thread(shell_guide, self.settings)
         if "read_skill" in tools:
             await self.store.run(lambda db: skills.options(db, job, tools))
         if "gmail" in tools:

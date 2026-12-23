@@ -151,6 +151,32 @@ async def test_local_shell_has_user_environment(
     assert await Shell(command="cat projects/app/log", cwd="~").execute(ctx) == "exit=0\nx\nx\n"
 
 
+@pytest.mark.parametrize("known", [True, False])
+async def test_local_shell_home_from_system(
+    ctx: Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: bool
+) -> None:
+    import pwd
+    from threading import current_thread, main_thread
+
+    def account(uid: int) -> Mock:
+        # Обращение к базе пользователей не должно задерживать event loop.
+        assert current_thread() is not main_thread()
+        if not known:
+            raise KeyError(uid)
+        return Mock(pw_dir=str(tmp_path / "account"))
+
+    ctx.settings.local_shell = True
+    monkeypatch.delenv("HOME")
+    monkeypatch.setattr(pwd, "getpwuid", account)
+    command = Shell(command="echo $HOME; echo hit >> count")
+    if known:
+        assert await command.execute(ctx) == f"exit=0\n{tmp_path}/account\n"
+    else:
+        with pytest.raises(Rejected, match="Команда не запущена"):
+            await command.execute(ctx)
+    assert (ctx.settings.workspace / "count").exists() == known
+
+
 async def test_local_shell_keeps_direct_tools_and_coding_bounded(
     ctx: Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

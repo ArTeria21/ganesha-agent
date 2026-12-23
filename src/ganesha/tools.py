@@ -262,22 +262,23 @@ class Shell(Tool):
             json.dumps([self.name, path_key(settings, self.cwd), self.command]).encode()
         ).hexdigest()
 
-    def prepare(self, settings: Settings) -> tuple[Path, list[str]]:
-        """Рабочая папка и префикс изоляции. Здесь ещё ничего не запущено."""
+    def prepare(self, settings: Settings) -> tuple[Path, dict[str, str], list[str]]:
+        """Рабочая папка, окружение и префикс изоляции. Здесь ещё ничего не запущено."""
+        env = settings.shell_environment()
         if settings.local_shell:
             # С правами пользователя команда сама доходит до любой папки, проверка cwd лишняя.
             path = settings.project_root() / Path(self.cwd).expanduser()
-            return path.resolve(strict=True), []
+            return path.resolve(strict=True), env, []
         cwd = project_path(settings, self.cwd)
         if not settings.shell_isolated:
-            return cwd, []
+            return cwd, env, []
         from .isolation import workspace
 
-        return cwd, workspace(settings.home, cwd)
+        return cwd, env, workspace(settings.home, cwd)
 
     async def execute(self, ctx: Context) -> str:
         try:
-            cwd, prefix = await asyncio.to_thread(self.prepare, ctx.settings)
+            cwd, env, prefix = await asyncio.to_thread(self.prepare, ctx.settings)
         except (OSError, RuntimeError, ValueError) as exc:
             raise Rejected(f"Команда не запущена. {exc}") from exc
         spawn = asyncio.create_task(
@@ -286,7 +287,7 @@ class Shell(Tool):
                 *BASH,
                 self.command,
                 cwd=cwd,
-                env=ctx.settings.shell_environment(),
+                env=env,
                 start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

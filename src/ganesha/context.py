@@ -1,7 +1,6 @@
 """Один срез общей биографии и каждой беседы. Локальное продолжение хранит turns."""
 
 import json
-import shutil
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -23,23 +22,15 @@ GUIDE = prompt("guide")
 FIRST = prompt("first")
 
 
-def shell_guide(settings: Settings, *, owner: bool) -> str:
+def shell_guide(settings: Settings) -> str:
     """Показываем среду самой команды, без переменных и профилей службы."""
-    env = settings.shell_environment()
-    facts = {"os": sys.platform, "workspace": str(settings.workspace), "HOME": env["HOME"]}
+    home = settings.shell_environment()["HOME"]
+    facts = {"os": sys.platform, "workspace": str(settings.workspace), "HOME": home}
     if settings.shell_isolated:
         scope = "Видны системные программы и workspace или проект, выбранный через cwd."
     else:
         scope = "Команды работают с правами системного пользователя."
-    guide = f"Bash. {scope} {text(facts)}"
-    if owner and settings.local_shell and shutil.which("hermes", path=env["PATH"]):
-        guide += (
-            "\nЕсли владелец просит поговорить с Hermes, представься как Ganesha. "
-            "Для новой беседы запусти hermes --cli chat -Q --query-file - <<'END' "
-            "с текстом и завершающим END на отдельных строках. Для продолжения добавь "
-            "--resume с полученным session_id. Обсуждай сам вопрос без личных данных."
-        )
-    return guide
+    return f"Bash. {scope} {text(facts)}"
 
 
 @dataclass(frozen=True)
