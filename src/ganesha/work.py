@@ -157,6 +157,15 @@ def claim(db: sqlite3.Connection, job: int) -> str | None:
     return str(row["payload"])
 
 
+def mark_interrupted(db: sqlite3.Connection, job: int) -> None:
+    """При возобновлении сверить уже выполненные действия, даже если у модели новые ID."""
+    db.execute(
+        """UPDATE turns SET interrupted=1 WHERE id=(
+           SELECT max(id) FROM turns WHERE job=? AND problem IS NULL)""",
+        (job,),
+    )
+
+
 def recover(db: sqlite3.Connection) -> None:
     """Вызывать при старте под блокировкой, до запуска обработчиков."""
     from .scheduler import recover as recover_timers
@@ -214,9 +223,5 @@ def recover(db: sqlite3.Connection) -> None:
                    AND turn IN (SELECT id FROM turns WHERE job=?)""",
                 (job,),
             )
-            db.execute(
-                """UPDATE turns SET interrupted=1 WHERE id=(
-                    SELECT max(id) FROM turns WHERE job=? AND problem IS NULL)""",
-                (job,),
-            )
+            mark_interrupted(db, job)
             db.execute("UPDATE inbox SET status='queued' WHERE id=?", (job,))

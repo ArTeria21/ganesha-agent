@@ -12,7 +12,7 @@ from .db import Database
 from .schedule import enqueue, get
 from .timetable import ONCE, local, next_due, timezone
 from .tools import Rejected, ToolFailure
-from .work import active, claim, finish, settle
+from .work import active, claim, finish, mark_interrupted, settle
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -139,6 +139,8 @@ def tick(db: sqlite3.Connection, now: int) -> tuple[list[tuple[int, str]], int |
         job = row["job"]
         if not (payload := claim(db, job)):
             continue
+        if row["outcome"] == "budget":
+            mark_interrupted(db, job)
         db.execute(
             "UPDATE runs SET started=coalesce(started,?),attempts=attempts+1,retry_at=0,outcome=NULL WHERE job=?",
             (now, job),

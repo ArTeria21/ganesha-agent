@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timedelta
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar, Literal, Self
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -104,7 +104,10 @@ def guide(db: sqlite3.Connection, job: int) -> str:
         "due": run["due"],
         "zone": run["zone"],
         "previous": [
-            dict(row)
+            # В своё время можно вернуться к записи, не перечитывая причины прошлых пауз.
+            {"event": f"event:{row['job']}", "ended": row["ended"]}
+            if run["kind"] == "wake"
+            else dict(row)
             for row in db.execute(
                 """SELECT r.job,r.ended,r.outcome,r.note,substr(i.answer,1,600) AS log
                FROM runs r JOIN inbox i ON i.id=r.job
@@ -116,7 +119,8 @@ def guide(db: sqlite3.Connection, job: int) -> str:
         "recent": [
             dict(row)
             for row in db.execute(
-                """SELECT f.subject,f.venue,f.facts,o.state FROM findings f JOIN outbox o ON o.finding=f.id
+                """SELECT substr(f.subject,1,240) AS subject,f.venue,f.facts,o.state
+               FROM findings f JOIN outbox o ON o.finding=f.id
                WHERE o.kind IN ('text','plain') AND o.state NOT IN ('cancelled','failed') ORDER BY f.id DESC LIMIT 16"""
             )
         ],
@@ -200,21 +204,25 @@ class Event(BaseModel):
 
 
 class Finding(BaseModel):
+    """Личная мысль или вопрос — достаточно body. Для находки из веба укажи источники и event."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
     sources: list[Annotated[int, Field(gt=0, lt=2**63)]] = Field(
         default_factory=list,
         max_length=30,
         description="Номера source из веб-материалов этого запуска",
     )
-    subject: str = Field(
+    subject: str | None = Field(
+        default=None,
         min_length=1,
         max_length=240,
-        description="Стабильный предмет, включая дату и место события. Без ссылки.",
+        description="Предмет веб-находки без ссылки. Для event определится по данным события.",
     )
-    facts: str = Field(
+    facts: str | None = Field(
+        default=None,
         min_length=1,
         max_length=400,
-        description="Существенные факты в постоянном порядке, без URL и времени проверки",
+        description="Существенные факты веб-находки без URL. Для event определятся по данным события.",
     )
     body: str = Field(
         min_length=1,
@@ -222,24 +230,37 @@ class Finding(BaseModel):
         description="Готовое сообщение. Для события только название, причина и что нового, реквизиты добавит хост.",
     )
     event: Event | None = Field(
-        description="Обязательное поле. Объект для афиши, приглашения, посещения или изменения условий. Только для прочих заметок null.",
+        default=None,
+        description="Для афиши, посещения или изменения условий укажи объект, для прочих веб-находок явно null.",
     )
     files: bool = Field(
         default=False, description="Включить подготовленные через attach_file версии"
     )
 
+    @property
+    def personal(self) -> bool:
+        return not (self.sources or self.event or self.subject or self.facts)
+
+    @model_validator(mode="after")
+    def explicit_event(self) -> Self:
+        if not self.personal and "event" not in self.model_fields_set:
+            raise ValueError("Для события заполни event, для прочих находок укажи event=null.")
+        return self
+
     def content(self) -> tuple[str, str, str]:
         body = self.body.strip()
+        if self.personal:
+            return normalize(body), "личная мысль", body
         if event := self.event:
             # При повторе на другой афише текст рекомендации может быть совершенно другим.
             subject = normalize(f"{event.organizer} {event.start().isoformat(timespec='minutes')}")
             fee = re.sub(r"€|евро", " eur ", event.price.casefold())
             return subject, normalize(f"{fee} {event.registration}"), body + "\n" + event.line()
-        return normalize(self.subject), normalize(self.facts), body
+        return normalize(self.subject or ""), normalize(self.facts or ""), body
 
 
 class BackgroundResult(TransactionTool):
-    """Реши, чем закончить фоновый ход. findings пуст, если владельцу ничего не предназначено. Последнее решение заменяет предыдущее. Вступит в силу после завершения хода."""
+    """Поделись мыслью, вопросом или находкой в findings. Пустой список оставляет всё в журнале. Последнее решение заменяет предыдущее и вступает в силу после завершения хода."""
 
     name = "background_result"
     effect: ClassVar[Literal["read", "write"]] = "read"
@@ -264,6 +285,8 @@ class BackgroundResult(TransactionTool):
 
         if ctx.message.actor != "background":
             raise Rejected("Только для фонового хода.")
+        if self.outcome == "quiet" and self.findings:
+            raise Rejected("Для публикации выбери found, для тишины оставь findings пустым.")
         if sum(item.files for item in self.findings) > 1:
             raise Rejected("Привяжи подготовленные документы к одной находке.")
         subjects = set()
@@ -364,6 +387,16 @@ def same_place(left: str | None, right: str | None) -> bool:
     return bool(a and b and (a <= b or b <= a))
 
 
+def published_files(db: sqlite3.Connection, finding: int) -> list[str]:
+    # У разных работ может быть одна подпись. Квитанция включает имя, размер и SHA-256.
+    rows = db.execute(
+        """SELECT body FROM outbox WHERE finding=? AND kind='document'
+           AND state NOT IN ('cancelled','failed') ORDER BY part""",
+        (finding,),
+    )
+    return [row[0] for row in rows]
+
+
 def publish(db: sqlite3.Connection, run: sqlite3.Row, item: Finding, part: int) -> int:
     from .delivery import documents
 
@@ -371,35 +404,40 @@ def publish(db: sqlite3.Connection, run: sqlite3.Row, item: Finding, part: int) 
     expires = int(item.event.start().timestamp()) if item.event else None
     if expires is not None and expires <= time.time():
         return part
+    job = run["job"]
+    files = documents(db, job) if item.files else []
     # Сравниваем с последним сообщением, а не со всеми ценами за всю историю.
     prior = db.execute(
-        """SELECT f.facts,f.venue FROM findings f JOIN outbox o ON o.finding=f.id
+        """SELECT f.id,f.facts,f.venue FROM findings f JOIN outbox o ON o.finding=f.id
            WHERE f.subject=? AND o.kind IN ('text','plain') AND o.state NOT IN ('cancelled','failed')
            ORDER BY f.id DESC LIMIT 1""",
         (subject,),
     ).fetchone()
     venue = item.event.venue if item.event else None
-    if prior and prior["facts"] == facts and same_place(venue, prior["venue"]):
+    if (
+        prior
+        and prior["facts"] == facts
+        and same_place(venue, prior["venue"])
+        and (not files or files == published_files(db, prior["id"]))
+    ):
         return part
-    job = run["job"]
     number = db.execute(
         "INSERT INTO findings(job,subject,facts,sources,body,expires,venue) VALUES(?,?,?,?,?,?,?)",
         (job, subject, facts, text(item.sources), body, expires, venue),
     ).lastrowid
     # Находка всегда занимает ровно одно сообщение. Файлы получают её же адрес.
-    [(message, style)] = formatted(f"Находка №{number}\n{body}")
+    [(message, style)] = formatted(body if item.personal else f"Находка №{number}\n{body}")
     db.execute(
         "INSERT INTO outbox(job,part,route,body,markup,finding) VALUES(?,?,?,?,?,?)",
         (job, part, run["route"], message, style, number),
     )
     part += 1
-    if item.files:
-        for payload in documents(db, job):
-            db.execute(
-                "INSERT INTO outbox(job,part,route,kind,body,finding) VALUES(?,?,?,'document',?,?)",
-                (job, part, run["route"], payload, number),
-            )
-            part += 1
+    for payload in files:
+        db.execute(
+            "INSERT INTO outbox(job,part,route,kind,body,finding) VALUES(?,?,?,'document',?,?)",
+            (job, part, run["route"], payload, number),
+        )
+        part += 1
     return part
 
 
@@ -445,20 +483,21 @@ def finish(db: sqlite3.Connection, job: int, state: str) -> None:
            WHERE t.job=? AND c.name='background_result' ORDER BY c.turn DESC,c.ordinal DESC LIMIT 1""",
         (job,),
     ).fetchone()
-    outcome, note = "quiet", "Итог оставлен во внутреннем журнале."
+    outcome = "quiet"
     if row and row["state"] == "done":
         report = BackgroundResult.model_validate_json(row["result"])
         outcome, note = report.outcome, report.reason
         part = skipped = 0
-        for item in report.findings:
+        # В старых квитанциях при quiet мог остаться список сообщений.
+        for item in report.findings if outcome != "quiet" else ():
             new_part = publish(db, run, item, part)
             skipped += new_part == part
             part = new_part
         if skipped:
             note += f" Пропущено повторов или устаревших событий · {skipped}."
+        db.execute("UPDATE runs SET note=? WHERE job=?", (note, job))
     if run["frontier"] is not None:
         db.execute("UPDATE plans SET cursor=? WHERE id=?", (run["frontier"], run["plan"]))
-    db.execute("UPDATE runs SET note=? WHERE job=?", (note, job))
     close(db, run, now, outcome)
 
 
