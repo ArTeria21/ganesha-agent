@@ -123,10 +123,14 @@ def file_label(args: dict[str, Any], writing: bool) -> str:
     if not isinstance(path, str) or not path.isprintable() or "\\" in path or "://" in path:
         return "файл"
     name = path.rsplit("/", 1)[-1]
-    if SENSITIVE.search(name) or not re.fullmatch(
-        r"(?:README|[a-zа-яё]{1,20}(?:[-_ ][a-zа-яё]{1,20}){0,5})(?:[-_][0-9]{1,4})?"
-        r"\.(?:md|csv|txt|py|json|yaml|toml|html|rst|tsv)",
-        name,
+    if (
+        SENSITIVE.search(path)
+        or re.search(r"(?i)(?:^|[/ _-])(?:pin|пин)(?![a-zа-яё])", path)
+        or not re.fullmatch(
+            r"(?:README|[a-zа-яё]{1,20}(?:[-_ ][a-zа-яё]{1,20}){0,5})(?:[-_][0-9]{1,4})?"
+            r"\.(?:md|csv|txt|py|json|yaml|toml|html|rst|tsv)",
+            name,
+        )
     ):
         return "файл"
     return shorten(name)

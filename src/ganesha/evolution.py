@@ -31,7 +31,7 @@ Codex возьмёт свежую main, подготовит и проверит
 coding_control может только остановить его. С уточнением дождись итога или остановки, затем передай
 previous и новую task, где уточнение пересказано без личных данных. Слияние PR и выпуск командой /update решает только владелец."""
 OWNER = "ArTeria21"
-PULL = re.compile(rf"https://github\.com/{OWNER}/ganesha-agent/pull/[1-9]\d*")
+PULL = re.compile(rf"https://github\.com/{OWNER}/ganesha-agent/pull/[1-9][0-9]{{0,9}}(?![\w-])")
 OBSOLETE = (
     "Этот опыт создан до перехода на PR и закрыт без продолжения. Попросите улучшение заново."
 )
@@ -43,7 +43,10 @@ TASK = """Подготовь одно улучшение Ganesha и открой
 3. Твоя ветка BRANCH={branch}. Она могла остаться от прерванной работы, начни со сверки.
 
 Задача
-{task}"""
+{task}
+
+Закончи отчёт строкой «Итог: ...» до 180 символов. Напиши простыми словами, что изменилось
+и как прошли проверки или что помешало. Без разметки, ссылок, ветки и хэшей в этой строке."""
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
@@ -141,25 +144,60 @@ def setup(settings: Settings, row: sqlite3.Row) -> Path:
     return lab
 
 
-def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str]:
+def digest(answer: str) -> str:
+    """Берём целые строки. Старые исполнители могли не выделить итог."""
+    change = checks = ""
+    for raw in reversed(answer.splitlines()):
+        line = raw.strip().lstrip("-• ").strip("*").replace("**", "").replace("`", "")
+        if (
+            len(line) > 190
+            or not line.isprintable()
+            or not any(c.isalpha() for c in line)
+            or line.endswith((":", "…", "..."))
+        ):
+            continue
+        if re.search(r"[|\[\]<>*_#/~]|\b[0-9a-f]{7,}\b|\bветк\w*|https?:", line, re.IGNORECASE):
+            continue
+        if line[-1] not in ".!?":
+            line += "."
+        if line.lower().startswith("итог:"):
+            change = line[5:].strip()
+            break
+        if re.search(r"\b(?:CI|проверк\w*|тест\w*|ошибк\w*|pytest)\b", line, re.IGNORECASE):
+            checks = checks or line
+        else:
+            change = line
+    if not checks or checks in change:
+        return change
+    if not change or len(change) + len(checks) > 190:
+        return checks
+    return f"{change} {checks}"
+
+
+def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str, str]:
     """Хост видел только ход процесса. Всё о GitHub и проверках известно со слов Codex."""
     state = "failed" if state == "check" else state
-    branch = json.loads(row["experiment"]).get("branch")
-    if not branch:
-        return state, OBSOLETE
+    if not json.loads(row["experiment"]).get("branch"):
+        return state, OBSOLETE, OBSOLETE
+    brief = digest(answer)
+    more = "Запросите полный отчёт по номеру поручения."
     if row["state"] == "preparing":
-        return state, answer
+        return state, answer, f"{brief or 'Задание не передано.'} {more}"
     link = PULL.search(answer)
     head = f"PR со слов Codex · {link[0]}" if link else "Codex не назвал ссылку на PR."
     if state != "done":
-        head += (
-            "\nРабота прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
+        action = (
+            "Работа прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
             "Попросите продолжить это поручение, Codex начнёт со сверки."
         )
-    return state, (
-        f"{head}\nВетка {branch}\nGanesha не проверяла GitHub, сверьте правку и CI в PR. "
-        f"Слияние и выпуск за вами.\n\nОтчёт Codex\n{answer}"
-    )
+    elif link:
+        brief = brief or "В отчёте нет краткого итога проверок."
+        action = "Сверьте правку и CI в PR. Слияние и выпуск за вами."
+    else:
+        action = "Попросите Codex сверить результат в этом же поручении."
+    full = f"{head}\n{action}\n\nОтчёт Codex\n{answer}"
+    note = "\n".join(filter(None, (head, brief, "Ganesha не проверяла GitHub. " + action, more)))
+    return state, full, note
 
 
 def discard(settings: Settings, row: sqlite3.Row) -> None:

@@ -317,3 +317,12 @@ async def test_sent_progress_cannot_revive(settings: Settings) -> None:
         assert not await db.rows("SELECT job FROM outbox WHERE body!=''")
         assert await deliver(wire.bot, db, ADDRESS, route) is None
         assert wire.edits.empty() and wire.sent.qsize() == 1
+
+
+def test_private_file_captions() -> None:
+    from ganesha.captions import file_label
+
+    for writing in (True, False):
+        for path in ("private/PIN-1234.txt", "private/report-2026.md", "notes/pin-1234.txt"):
+            assert file_label({"path": path}, writing) == "файл"
+        assert file_label({"path": "notes/report-2026.md"}, writing) == "report-2026.md"
