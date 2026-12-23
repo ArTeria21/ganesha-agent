@@ -46,7 +46,8 @@ TASK = """Подготовь одно улучшение Ganesha и открой
 {task}
 
 Закончи отчёт строкой «Итог: ...» до 180 символов. Напиши простыми словами, что изменилось
-и как прошли проверки или что помешало. Без разметки, ссылок, ветки и хэшей в этой строке."""
+и как прошли проверки или что помешало. Укажи отдельно результаты CI и локальных проверок.
+В этой строке пиши законченными предложениями без разметки, ссылок, ветки и хэшей."""
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
@@ -145,33 +146,33 @@ def setup(settings: Settings, row: sqlite3.Row) -> Path:
 
 
 def digest(answer: str) -> str:
-    """Берём целые строки. Старые исполнители могли не выделить итог."""
-    change = checks = ""
-    for raw in reversed(answer.splitlines()):
-        line = raw.strip().lstrip("-• ").strip("*").replace("**", "").replace("`", "")
+    """Показываем итог с дополнениями или весь короткий текст без догадок."""
+    lines = [raw.strip().lstrip("-• ").replace("**", "") for raw in answer.splitlines()]
+    summaries = [i for i, line in enumerate(lines) if line.lower().startswith("итог:")]
+    if len(summaries) > 1:
+        return ""
+    if summaries:
+        lines = lines[summaries[0] :]
+        lines[0] = lines[0][5:].strip()
+        if not lines[0]:
+            return ""
+
+    brief = ""
+    for line in lines:
+        if not line or PULL.fullmatch(line) or not any(c.isalnum() for c in line):
+            continue
         if (
-            len(line) > 190
-            or not line.isprintable()
-            or not any(c.isalpha() for c in line)
-            or line.endswith((":", "…", "..."))
+            not line.isprintable()
+            or not line.endswith((".", "!", "?"))
+            or line.endswith("...")
+            or re.search(r"[|\[\]<>*_#/~`]|\b[0-9a-f]{7,}\b|\bветк\w*|https?:", line, re.IGNORECASE)
         ):
-            continue
-        if re.search(r"[|\[\]<>*_#/~]|\b[0-9a-f]{7,}\b|\bветк\w*|https?:", line, re.IGNORECASE):
-            continue
-        if line[-1] not in ".!?":
-            line += "."
-        if line.lower().startswith("итог:"):
-            change = line[5:].strip()
-            break
-        if re.search(r"\b(?:CI|проверк\w*|тест\w*|ошибк\w*|pytest)\b", line, re.IGNORECASE):
-            checks = checks or line
-        else:
-            change = line
-    if not checks or checks in change:
-        return change
-    if not change or len(change) + len(checks) > 190:
-        return checks
-    return f"{change} {checks}"
+            return ""
+        if line not in brief:
+            brief = f"{brief} {line}".strip()
+            if len(brief) > 180:
+                return ""
+    return brief
 
 
 def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str, str]:
@@ -185,18 +186,20 @@ def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str, str]:
         return state, answer, f"{brief or 'Задание не передано.'} {more}"
     link = PULL.search(answer)
     head = f"PR со слов Codex · {link[0]}" if link else "Codex не назвал ссылку на PR."
+    if brief and not link:
+        brief = f"Итог со слов Codex · {brief}"
     if state != "done":
         action = (
             "Работа прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
             "Попросите продолжить это поручение, Codex начнёт со сверки."
         )
     elif link:
-        brief = brief or "В отчёте нет краткого итога проверок."
         action = "Сверьте правку и CI в PR. Слияние и выпуск за вами."
     else:
         action = "Попросите Codex сверить результат в этом же поручении."
     full = f"{head}\n{action}\n\nОтчёт Codex\n{answer}"
-    note = "\n".join(filter(None, (head, brief, "Ganesha не проверяла GitHub. " + action, more)))
+    brief = brief or "Не удалось выделить краткий итог."
+    note = f"{head}\n{brief}\nGanesha не проверяла GitHub. {action}\n{more}"
     return state, full, note
 
 

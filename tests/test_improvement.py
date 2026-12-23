@@ -646,3 +646,39 @@ def test_improvement_without_summary_or_link() -> None:
     line["state"] = "preparing"
     _, _, note = evolution.report(line, "failed", "Нет доступа.")
     assert "Нет доступа." in note and "могли уже появиться" not in note
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        "CI упал.\nЛокальные тесты прошли.",
+        "Локальные тесты прошли.\nCI упал.",
+    ],
+)
+def test_mixed_checks_without_summary(checks: str) -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    answer = f"Исправлена доставка.\n{checks}"
+    _, _, note = evolution.report(line, "done", answer)
+    assert answer.replace("\n", " ") in note
+    assert "со слов Codex" in note and "успешно" not in note
+    assert note.count("CI упал.") == note.count("Локальные тесты прошли.") == 1
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "Итог: CI упал.\nИтог: CI прошёл.",
+        "CI упал.\n" + "Длинное описание. " * 15 + "Локальные тесты прошли.",
+        "| CI | ошибка |\nЛокальные тесты прошли.",
+        "Итог: CI прошёл.\nЛокальные тесты…",
+        "Итог: CI прошёл в ветке ganesha/123.",
+        "Итог: CI прошёл на deadbeef.",
+        "Итог: CI прошёл, но",
+    ],
+)
+def test_unclear_improvement_notice(report: str) -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    _, full, note = evolution.report(line, "done", f"{LINK}\n{report}")
+    assert report in full and note.count(LINK) == 1
+    assert "Не удалось выделить" in note and "полный отчёт по номеру" in note
+    assert "CI прошёл" not in note and "CI упал" not in note and "Локальные" not in note
