@@ -430,6 +430,7 @@ async def test_browser_and_visual_reference(
 
     from pydantic_ai.messages import BinaryContent, UserPromptPart
     from test_media import sample
+    from test_memory import remember
 
     from ganesha import progress, research, sources
 
@@ -486,11 +487,17 @@ async def test_browser_and_visual_reference(
     ctx = Context(settings, store, job, message)
     item = OpenSource(source=1)
     assert "Вход свободный" in await item.execute(ctx)
+    await remember(ctx, "knowledge/venue", "Приглашение", ["source:1"])
+    other = await context(settings, store, "another")
+    shared = json.loads(await OpenSource(source=1, visual=True).execute(other))
+    assert shared["text"] == "Вход свободный" and shared["visual"] is None
     record, path = await sources.source(ctx, 1)
     filename = path / "objects" / record["version"]["digest"]
     filename.write_bytes(b"changed")
     with pytest.raises(ToolFailure):
         await item.execute(ctx)
+    with pytest.raises(ToolFailure):
+        await item.execute(other)
     old = path.with_name("1000")
     path.rename(old)
     sources.expire(settings.home, 30)

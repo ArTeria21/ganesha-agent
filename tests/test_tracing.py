@@ -285,6 +285,7 @@ async def test_wakes_and_helper(
     assert json.loads(attr(helper, OBS + "input"))[1]["role"] == "user"
     assert "Выставка за 20" in attr(root, OBS + "output")
     assert json.loads(attr(other, OBS + "metadata.outcome")) == "quiet"
+    assert attr(other, OBS + "output") == "Без новостей"
 
 
 async def test_budget_resume_one_trace(settings: Settings, exporter: InMemorySpanExporter) -> None:
@@ -766,6 +767,35 @@ async def test_provider_error_is_generation(
     assert first.name == second.name == "generate-response"
     assert json.loads(attr(first, OBS + "metadata.billing")) == "unknown"
     assert OBS + "metadata.billing" not in (second.attributes or {})
+
+
+async def test_command_errors_can_be_corrected_in_same_job(
+    settings: Settings, store: Database, exporter: InMemorySpanExporter
+) -> None:
+    script = Script(
+        ModelResponse(
+            [
+                ToolCallPart("shell", {"cwd": "bad\x00dir", "command": "touch unexpected"}, "s"),
+                ToolCallPart("write_file", {"path": "bad\x00file", "text": "x"}, "w"),
+                ToolCallPart("shell", {"command": "exit 17 | cat"}, "p"),
+            ],
+            finish_reason="tool_call",
+        ),
+        call("shell", "retry", command="printf '%s' {a,b}"),
+        final(),
+    )
+    async with tracing.exporting(settings):
+        await Engine(settings, store, script.direct).run(await enqueue(store))
+    rows = await store.rows("SELECT state,action,result FROM calls ORDER BY turn,ordinal")
+    states = [r["state"] for r in rows]
+    assert states == ["rejected", "rejected", "failed", "done"]
+    assert not rows[0]["action"] and not rows[1]["action"]
+    assert not list(settings.workspace.iterdir())
+    assert "exit=17" in rows[2]["result"] and "exit=0\nab" in rows[3]["result"]
+    steps = [s for s in exporter.get_finished_spans() if s.name in {"shell", "write_file"}]
+    assert [json.loads(attr(s, OBS + "metadata.state")) for s in steps] == states
+    assert all(attr(s, OBS + "level") == "ERROR" for s in steps[:3])
+    assert len(script.requests) == 3
 
 
 async def test_shell_timeout_is_unknown(

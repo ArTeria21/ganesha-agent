@@ -25,7 +25,7 @@ from ganesha.config import Settings
 from ganesha.costs import Unavailable
 from ganesha.db import Database
 from ganesha.installation import Choices, Installation, install, preview
-from ganesha.setup import connect, connected, setup
+from ganesha.setup import Wizard, connect, connected, setup
 from ganesha.tools import bind_source, project_path
 
 
@@ -91,6 +91,31 @@ async def test_setup_idempotent(
         Installation.load(root).settings().api_key("openai")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "explicit")
     assert latest.settings().api_key("anthropic") == "explicit"
+
+
+async def test_local_shell_is_explicit_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "new"
+    config = Installation.load(home)
+    await install(config, preview(config.settings()), {"timezone": "UTC"}, {})
+    config = Installation.load(home)
+    assert not config.settings().local_shell
+
+    answers = iter(["Команды с правами", "Ваши права", None])
+
+    def choose(title: str, items: list[str], *lines: str, start: int = 0) -> int | None:
+        word = next(answers)
+        return None if word is None else next(i for i, item in enumerate(items) if word in item)
+
+    wizard = Wizard(Mock(menu=choose), config)
+    wizard.options()
+    assert wizard.changes == {"local_shell": True}
+    assert "Команды · с правами пользователя, без изоляции" in wizard.summary()
+    await install(config, wizard.choices, wizard.changes, {})
+    assert Installation.load(home).settings().local_shell
+    monkeypatch.setenv("GANESHA_LOCAL_SHELL", "false")
+    assert not Installation.load(home).settings().local_shell
 
 
 async def test_setup_stale_or_invalid(tmp_path: Path) -> None:

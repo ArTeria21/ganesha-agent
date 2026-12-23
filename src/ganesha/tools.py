@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -22,6 +23,8 @@ from .files import atomic_write, read_regular
 from .inbox import Input
 
 OUTPUT_LIMIT = 65536
+# Код выхода конвейера берётся у упавшей команды, а не у последней.
+BASH = ("/bin/bash", "-o", "pipefail", "-c")
 
 
 @dataclass(frozen=True)
@@ -247,44 +250,44 @@ async def stop_process(process: asyncio.subprocess.Process) -> None:
 
 
 class Shell(Tool):
-    """Запустить локальную команду в workspace либо выбранном проекте. Не использовать для почты, отправок, календаря, изменения релиза или доступа к секретам."""
+    """Выполнить команду Bash. cwd — путь в workspace или абсолютный путь проекта. Вызовы независимы, фоновые процессы завершаются с ними. Для долгой команды увеличить timeout, после него исход неизвестен."""
 
     name = "shell"
     command: str = Field(min_length=1)
     cwd: str = "."
-    timeout: int = Field(default=60, ge=1, le=600)
+    timeout: int = Field(default=180, ge=1, le=600)
 
     def action_key(self, settings: Settings) -> str:
         return sha256(
             json.dumps([self.name, path_key(settings, self.cwd), self.command]).encode()
         ).hexdigest()
 
+    def prepare(self, settings: Settings) -> tuple[Path, dict[str, str], list[str]]:
+        """Рабочая папка, окружение и префикс изоляции. Здесь ещё ничего не запущено."""
+        env = settings.shell_environment()
+        if settings.local_shell:
+            # С правами пользователя команда сама доходит до любой папки, проверка cwd лишняя.
+            path = settings.project_root() / Path(self.cwd).expanduser()
+            return path.resolve(strict=True), env, []
+        cwd = project_path(settings, self.cwd)
+        if not settings.shell_isolated:
+            return cwd, env, []
+        from .isolation import workspace
+
+        return cwd, env, workspace(settings.home, cwd)
+
     async def execute(self, ctx: Context) -> str:
         try:
-            cwd = await asyncio.to_thread(project_path, ctx.settings, self.cwd)
-        except PermissionError as exc:
-            raise Rejected("Недопустимый рабочий каталог") from exc
-        prefix = []
-        if ctx.settings._managed or ctx.settings._build:
-            from .isolation import workspace
-            from .releases import Invalid
-
-            try:
-                prefix = await asyncio.to_thread(workspace, ctx.settings.home, cwd)
-            except Invalid as exc:
-                raise Rejected(str(exc)) from exc
+            cwd, env, prefix = await asyncio.to_thread(self.prepare, ctx.settings)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise Rejected(f"Команда не запущена. {exc}") from exc
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *prefix,
-                "/bin/sh",
-                "-c",
+                *BASH,
                 self.command,
                 cwd=cwd,
-                env={
-                    "PATH": os.environ.get("PATH", os.defpath),
-                    "HOME": str(ctx.settings.workspace),
-                    "LANG": "C.UTF-8",
-                },
+                env=env,
                 start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
@@ -293,10 +296,12 @@ class Shell(Tool):
         )
         try:
             process = await asyncio.shield(spawn)
-        except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError) as exc:
-            raise Rejected(
-                f"Команда не запущена ({type(exc).__name__}). Проверьте рабочую папку."
-            ) from exc
+        except (OSError, ValueError) as exc:
+            # Отказ chdir и exec приходит с именем файла, отказ fork — как EAGAIN.
+            # Другую ошибку asyncio может вернуть уже после запуска, её исход неизвестен.
+            if isinstance(exc, OSError) and not (exc.filename or exc.errno == errno.EAGAIN):
+                raise
+            raise Rejected(f"Команда не запущена. {exc}") from exc
         except asyncio.CancelledError:
             await stop_process(await spawn)
             raise

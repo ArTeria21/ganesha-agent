@@ -17,7 +17,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 
-from . import a2a, a2a_server, office, research, schedule, scheduler, telegram_update
+from . import a2a, a2a_server, memory_files, office, research, schedule, scheduler, telegram_update
 from .artifacts import AttachFile
 from .catalog import catalogs
 from .coding import CODING_TOOLS
@@ -97,6 +97,7 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
     ):
         if isinstance(engine.model, Router):
             tasks.create_task(catalogs(store, engine.settings), name="catalogs")
+        tasks.create_task(memory_files.watch(store, engine.settings.home), name="memory")
         tasks.create_task(scheduler.serve(engine), name="scheduler")
         tasks.create_task(supervise(engine.settings, store), name="coding")
         tasks.create_task(controls(store, engine.settings, address), name="controls")

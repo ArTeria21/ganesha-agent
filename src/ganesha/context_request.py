@@ -425,7 +425,13 @@ def save_view(
             text(candidate.metrics()),
             text(sorted(candidate.level.selected)),
             text(candidate.content.groups),
-            text({"allowed": allowed, "sent": [t.name for t in candidate.tools]}),
+            text(
+                {
+                    "allowed": allowed,
+                    "sent": [t.name for t in candidate.tools],
+                    "shell": ctx.settings.shell_mode,
+                }
+            ),
             state,
         ),
     ).lastrowid

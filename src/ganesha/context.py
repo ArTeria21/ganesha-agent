@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic_ai.messages import ModelMessage, UserContent
 
 from .compact import choices
+from .config import Settings
 from .memory import chronicles
 from .recall import EVENTS, Data, entry, event, prompt, room, text
 from .turns import Span, history
@@ -18,6 +20,17 @@ from .turns import Span, history
 BASE = "\n\n".join(prompt(p) for p in ("system", "constitution", "map", "safety"))
 GUIDE = prompt("guide")
 FIRST = prompt("first")
+
+
+def shell_guide(settings: Settings) -> str:
+    """Показываем среду самой команды, без переменных и профилей службы."""
+    home = settings.shell_environment()["HOME"]
+    facts = {"os": sys.platform, "workspace": str(settings.workspace), "HOME": home}
+    if settings.shell_isolated:
+        scope = "Видны системные программы и workspace или проект, выбранный через cwd."
+    else:
+        scope = "Команды работают с правами системного пользователя."
+    return f"Bash. {scope} {text(facts)}"
 
 
 @dataclass(frozen=True)

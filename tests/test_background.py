@@ -321,7 +321,15 @@ async def test_web_budget_resume_preserves_work(
         lookup = call(
             "research_python", "s", code=f"await extract(['{B}'])\nawait search('Афиша',['Film'])"
         )
-    script = Script(call("write_file", "w", path="proof", text="Этап 1"), lookup, report(), final())
+    command = "echo step >> journal"
+    script = Script(
+        call("write_file", "w", path="proof", text="Этап 1"),
+        call("shell", "first", command=command),
+        lookup,
+        call("shell", "after-pause", command=command),
+        report(),
+        final(),
+    )
     engine = worker(settings, store, script)
     job = await launch(engine)
     row = (await store.rows("SELECT * FROM runs"))[0]
@@ -334,6 +342,8 @@ async def test_web_budget_resume_preserves_work(
     await store.run(recover)
     assert await launch(engine) == job
     assert (settings.workspace / "proof").read_text() == "Изменено"
+    assert (settings.workspace / "journal").read_text() == "step\n"
+    assert (await store.rows("SELECT reused FROM calls WHERE call_id='after-pause'"))[0][0]
     assert len(provider.bodies) == 1 + int(nested)
     assert (await store.rows("SELECT outcome FROM runs"))[0][0] == "found"
     assert not await store.rows("SELECT * FROM costs WHERE profile!='background'")
@@ -367,9 +377,9 @@ async def test_two_competing_model_reservations(settings: Settings, store: Datab
     assert not await store.rows("SELECT 1 FROM costs WHERE profile!='background'")
 
 
-@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize("switch,legacy_quiet", [(False, False), (True, False), (False, True)])
 async def test_no_progress_before_completion_across_restart(
-    settings: Settings, switch: bool
+    settings: Settings, switch: bool, legacy_quiet: bool
 ) -> None:
     async with Database(settings.database, create=True) as db:
         await bind(db, update(2, "О книгах", TOPIC))
@@ -382,6 +392,14 @@ async def test_no_progress_before_completion_across_restart(
             job = await launch(Engine(settings, db, router))
             assert len(plan.requests) == 1
         assert (await db.rows("SELECT outcome,frontier FROM runs"))[0]["outcome"] == "budget"
+        if legacy_quiet:
+            # Прежняя версия принимала quiet с непустым списком сообщений.
+            await db.run(
+                lambda c: c.execute(
+                    """UPDATE calls SET result=json_set(result,'$.outcome','quiet')
+                       WHERE name='background_result'"""
+                )
+            )
         assert not await db.rows("SELECT * FROM findings")
         assert (await db.rows("SELECT cursor FROM plans"))[0][0] == 0
         new = await enqueue(db, text="Поменялись планы")
@@ -401,7 +419,12 @@ async def test_no_progress_before_completion_across_restart(
             turn = (await db.rows("SELECT model,consumed FROM turns ORDER BY id DESC"))[0]
             assert tuple(turn) == (model, None)
         assert "Поменялись планы" not in repr(reply.requests)
-        assert len(await db.rows("SELECT * FROM findings")) == 1
+        if legacy_quiet:
+            assert not await db.rows("SELECT * FROM findings")
+            assert not await db.rows("SELECT 1 FROM outbox WHERE job=?", job)
+            assert (await db.rows("SELECT outcome FROM runs"))[0][0] == "quiet"
+        else:
+            assert len(await db.rows("SELECT * FROM findings")) == 1
         assert (await db.rows("SELECT cursor FROM plans"))[0][0] == 1
         assert len(await db.rows("SELECT * FROM calls WHERE name='background_result'")) == 1
 
@@ -452,15 +475,117 @@ async def test_whole_constitution_in_chat_and_wake(
     assert [tuple(v) for v in views] == [(mode, "done")] * 4
 
 
-async def test_repeat_wakes_have_bounded_history(settings: Settings, store: Database) -> None:
+@pytest.mark.parametrize("kind", ["task", "wake"])
+async def test_repeat_runs_have_bounded_history(
+    settings: Settings, store: Database, kind: str
+) -> None:
     await bind(store)
-    await start(store, settings)
+    await start(store, settings, kind)
     count = 20
     script = Script(*(final(f"Приватный журнал {n}") for n in range(count)))
     engine = worker(settings, store, script)
     for n in range(count):
         await launch(engine, START + 3600 * (n + 1))
-    assert repr(script.requests[-1]).count("Приватный журнал") == 2
+    last = repr(script.requests[-1])
+    assert last.count("Приватный журнал") == (2 if kind == "task" else 0)
+    assert not await store.rows("SELECT * FROM outbox")
+    assert not await store.rows("SELECT 1 FROM runs WHERE outcome!='quiet' OR note IS NOT NULL")
+    history = await store.run(lambda c: schedule.menu(c, settings, ROUTE, count + 1, "1"))
+    assert f"Приватный журнал {count - 1}" in history
+
+
+async def test_own_time_quiet_and_personal_message(settings: Settings, store: Database) -> None:
+    await bind(store)
+    await start(store, settings)
+    pause = "Не буду отвлекать, пока нет афиши"
+    private = "Попробую записать дождь у окна"
+    body = "Я заметил, что в тишине слышу ритм дождя. А ты?"
+    share = call(
+        "background_result", "share", outcome="found", reason="Любопытно", findings=[{"body": body}]
+    )
+    script = Script(
+        call("background_result", "pause", outcome="quiet", reason=pause),
+        final(private),
+        share,
+        final("Записал наблюдение"),
+        share,
+        final(),
+        final("Давай послушаем"),
+    )
+    engine = worker(settings, store, script)
+    first = await launch(engine)
+    assert not await store.rows("SELECT * FROM outbox")
+    second = await launch(engine, START + 7200)
+    wake = repr(script.requests[2])
+    assert pause not in wake and private not in wake and f"event:{first}" in wake
+    assert (await store.run(lambda c: read(c, f"event:{first}", second)))["answer"] == private
+    wire = Wire()
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    sent = wire.sent.get_nowait()
+    assert sent.text == body and sent.message_thread_id == TOPIC
+    await store.run(recover)
+    third = await launch(engine, START + 10800)
+    assert len(await store.rows("SELECT 1 FROM outbox")) == 1
+    original = message(wire.ident, body, TOPIC, **{"from": BOT})
+    await packet(store, update(102, "Какой ритм?", TOPIC, reply_to_message=original))
+    await engine.run(third + 1)
+    reply = repr(script.requests[-1])
+    assert body in reply and "Находка №1" in reply and "Записал наблюдение" not in reply
+
+
+async def test_read_quiet_note_after_empty_stop(settings: Settings, store: Database) -> None:
+    await bind(store)
+    await start(store, settings)
+    reason = "Продолжу после дождя"
+    script = Script(
+        call("background_result", "pause", outcome="quiet", reason=reason),
+        ModelResponse([], finish_reason="stop"),
+        final(),
+    )
+    engine = worker(settings, store, script)
+    first = await launch(engine)
+    second = await launch(engine, START + 7200)
+    assert reason not in repr(script.requests[-1])
+    assert (await store.run(lambda c: read(c, f"event:{first}", second)))["reason"] == reason
+
+
+async def test_personal_message_with_new_attachment(settings: Settings, store: Database) -> None:
+    await bind(store)
+    await start(store, settings)
+    sketch = settings.workspace / "sketch.txt"
+    for i, contents in enumerate(["один", "один", "два"], start=1):
+        sketch.write_text(contents)
+        script = Script(
+            call("attach_file", "doc", path=sketch.name),
+            call(
+                "background_result",
+                "share",
+                outcome="found",
+                reason="Эскиз",
+                findings=[{"body": "Вот мой рисунок", "files": True}],
+            ),
+            final(),
+        )
+        await launch(worker(settings, store, script), START + i * 3600)
+    rows = await store.rows("SELECT body FROM outbox WHERE kind='document' ORDER BY job")
+    assert len(rows) == 2 and rows[0][0] != rows[1][0]
+
+
+async def test_quiet_with_message_cannot_publish(settings: Settings, store: Database) -> None:
+    await bind(store)
+    await start(store, settings)
+    conflict = call(
+        "background_result",
+        "quiet",
+        outcome="quiet",
+        reason="Передумал",
+        findings=[{"body": "Черновик"}],
+    )
+    await launch(worker(settings, store, Script(report(), conflict, final())))
+    assert [r[0] for r in await store.rows("SELECT state FROM calls ORDER BY turn")] == [
+        "done",
+        "rejected",
+    ]
     assert not await store.rows("SELECT * FROM outbox")
 
 

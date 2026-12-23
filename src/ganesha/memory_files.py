@@ -3,9 +3,12 @@
 import json
 import re
 import sqlite3
+import sys
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
+from .db import Database
 from .files import atomic_write, read_regular
 from .memory import BOOK, START, append, current
 from .tools import ToolFailure
@@ -46,18 +49,49 @@ def export(db: sqlite3.Connection, home: Path, key: str, *, initial: bool = Fals
     if not row:
         raise RuntimeError("Нет записи с таким именем")
     path = location(home, key)
+    content = encoded(row["id"], row["body"])
     previous = None
     if path.exists():
         if initial:
             return ""
         data = read_regular(path, LIMIT)
+        if data == content:
+            return str(path)
         rev, body = unpack(data)
         prior = db.execute("SELECT body FROM memories WHERE id=? AND name=?", (rev, key)).fetchone()
         if not prior or body not in (prior[0], row["body"]):
             raise RuntimeError("В файле есть правки. Сохраните их перед экспортом.")
         previous = sha256(data).hexdigest()
-    atomic_write(path, encoded(row["id"], row["body"]), previous=previous)
+    atomic_write(path, content, previous=previous)
     return str(path)
+
+
+async def refresh(store: Database, home: Path, after: int = 0) -> int:
+    """Сверить рабочие копии с уже зафиксированными редакциями, по одной за проход SQLite."""
+    for revision, key in await store.rows(
+        "SELECT id,name FROM current_memory WHERE id>? ORDER BY id", after
+    ):
+        after = revision
+        if not re.fullmatch(BOOK, key):
+            continue
+        try:
+            await store.run(partial(export, home=home, key=key))
+        except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+            print(
+                f"Не удалось обновить Markdown для memo:{revision} ({type(exc).__name__}). "
+                "Проверьте доступ и собственные правки файла.",
+                file=sys.stderr,
+            )
+    return after
+
+
+async def watch(store: Database, home: Path) -> None:
+    """При запуске догнать в том числе запись, после которой служба прервалась."""
+    after = 0
+    while True:
+        changed = store.changed
+        after = await refresh(store, home, after)
+        await changed.wait()
 
 
 def start_files(db: sqlite3.Connection, home: Path) -> None:

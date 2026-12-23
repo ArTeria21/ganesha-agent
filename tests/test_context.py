@@ -1,5 +1,6 @@
 import json
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -97,6 +98,60 @@ def test_two_original_pressure_steps() -> None:
 
 def call(name: str, ident: str, **args: Any) -> ModelResponse:
     return ModelResponse([ToolCallPart(name, args, ident)], finish_reason="tool_call")
+
+
+@pytest.mark.parametrize("program", ["hermes", "other-cli"], ids=["reference", "arbitrary"])
+async def test_shell_leaves_cli_discovery_to_model(
+    settings: Settings,
+    store: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    program: str,
+) -> None:
+    settings._managed = True
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    cli = tmp_path / ".local/bin" / program
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        """#!/bin/bash
+set -eu
+if [[ "$*" == --help ]]; then echo 'ask [--thread ID]'; exit 0; fi
+[[ "$*" == "ask" && ! -f dialogue ]] || [[ "$*" == "ask --thread ours" && -f dialogue ]] || exit 2
+cat >> dialogue
+echo "thread: ours" >&2
+cat dialogue
+"""
+    )
+    cli.chmod(0o700)
+    request = "Обсуди с другим агентом два варианта."
+    isolated = Script(final())
+    await Engine(settings, store, isolated.direct).run(await enqueue(store, text=request))
+    first = repr(isolated.requests[0][0])
+    assert "/tmp/user" in first and program not in first.lower()
+
+    settings.local_shell = True
+    script = Script(
+        call("shell", "help", command=f"command -v {program} && {program} --help"),
+        call("shell", "one", command=f"{program} ask <<'END'\nЯ Ganesha. $(touch unsafe)\nEND"),
+        call("shell", "two", command=f"{program} ask --thread ours <<'END'\nА второй?\nEND"),
+        final(),
+    )
+    engine = Engine(settings, store, script.direct)
+    job = await enqueue(store, "again", text=request)
+    await engine.run(job)
+    await engine.run(job)
+    prompt = repr(script.requests[0][0])
+    assert str(settings.workspace) in prompt and str(tmp_path) in prompt
+    assert program not in prompt.lower() and "--thread" not in prompt
+    help_text = repr(script.requests[1][-1])
+    assert str(cli) in help_text and "ask [--thread ID]" in help_text
+    assert "thread: ours" in repr(script.requests[2][-1])
+    expected = "Я Ganesha. $(touch unsafe)\nА второй?\n"
+    assert (settings.workspace / "dialogue").read_text() == expected
+    assert "Я Ganesha" in repr(script.requests[3][-1]) and "А второй?" in repr(
+        script.requests[3][-1]
+    )
+    assert not (settings.workspace / "unsafe").exists()
 
 
 def read_both() -> ModelResponse:
