@@ -4,21 +4,23 @@ import asyncio
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
-from unittest.mock import Mock
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_engine import Script, final
 from test_skills import call
 from test_telegram import ADDRESS, BOT, Wire, bind, message, packet, update, wait_db
 
-from ganesha import codex_cli, coding, coding_files, coding_worker, limits
+from ganesha import codex_cli, coding, coding_files, coding_worker, isolation, limits
+from ganesha.coding_protocol import Dialogue
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.delivery import deliver
 from ganesha.engine import Engine
 from ganesha.forget import forget
 from ganesha.inbox import Input
+from ganesha.releases import Invalid
 from ganesha.tools import Rejected
 from ganesha.work import resolve
 
@@ -80,6 +82,7 @@ for raw in sys.stdin:
         print("warning outside protocol"*8000,file=sys.stderr,flush=True)
         answer()
     elif method=='account/read':
+        assert params=={'refreshToken':False}
         answer(account={'type':'chatgpt'})
     elif method in ('thread/start','thread/resume'):
         assert params['sandbox']=='workspace-write' and params['approvalsReviewer']=='user'
@@ -93,6 +96,7 @@ for raw in sys.stdin:
     elif method=='thread/turns/list':
         answer(data=[{'id':'turn','status':'completed'}])
     elif method=='turn/start':
+        assert 'sandboxPolicy' not in params
         mode=params['input'][0]['text']
         write(mode)
         if mode=='lost':
@@ -436,6 +440,84 @@ async def test_cli_orders_independent_topics(
     assert (await row(store))["stop"]
 
 
+@pytest.mark.parametrize("external", [True, False])
+async def test_external_sandbox_only_for_isolated_process(external: bool) -> None:
+    login = Mock() if external else None
+    client = Mock(pi=False, login=login, call=AsyncMock(return_value={"turn": {"id": "t"}}))
+    # Одной пометки самосовершенствования в базе недостаточно, решает способ запуска процесса.
+    order = cast(sqlite3.Row, {"instruction": "x", "experiment": "{}"})
+    await Dialogue(client, order).start()
+    policy = {"type": "externalSandbox", "networkAccess": "enabled"} if external else None
+    assert client.call.call_args.args[1].get("sandboxPolicy") == policy
+
+
+async def test_improvement_requires_lab(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (settings.home / "evolution-cli").mkdir()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=AssertionError))
+    with pytest.raises(Rejected, match="папка самосовершенствования"):
+        async with codex_cli.channel(settings, "evolution", [], None):
+            pytest.fail("Запуск вне изоляции")
+
+
+def test_unchanged_evolution_login_is_not_rewritten(tmp_path: Path) -> None:
+    saved = tmp_path / "saved/auth.json"
+    saved.parent.mkdir(mode=0o700)
+    saved.write_text("old")
+    saved.chmod(0o600)
+    login = codex_cli.EvolutionLogin.issue(saved, tmp_path / "copy/auth.json")
+    before = saved.stat()
+    login.save()
+    after = saved.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    saved.write_text("owner")
+    with pytest.raises(Rejected):
+        login.save()
+    assert saved.read_text() == "owner"
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "plain", "folder", "missing", "versioned"])
+def test_improvement_mounts_only_codex_helper(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(isolation, "foundation", lambda *, network: ["bwrap"])
+    apps = tmp_path / ("v1/bin" if kind == "versioned" else "apps")
+    helper = apps / "codex-code-mode-host"
+    links = tmp_path / "links"
+    lab = settings.home / "lab/run"
+    for folder in (apps, links, lab, settings.workspace / "work"):
+        folder.mkdir(parents=True)
+    for name in ("codex", "personal"):
+        (apps / name).write_text("test")
+        (apps / name).chmod(0o700)
+    (links / "codex").symlink_to(apps / "codex")
+    monkeypatch.setenv("PATH", str(links))
+    if kind == "link":
+        helper.symlink_to(apps / "personal")
+        with pytest.raises(Invalid):
+            isolation.improvement(settings.home, lab, "codex")
+        return
+    if kind == "folder":
+        helper.mkdir()
+    elif kind != "missing":
+        helper.write_text("test")
+        helper.chmod(0o600 if kind == "plain" else 0o700)
+
+    args = isolation.improvement(settings.home, lab, "codex")
+    seen = [args[i + 1] for i, name in enumerate(args) if name in ("--ro-bind", "--bind")]
+    if kind == "versioned":
+        assert str(apps.parent) in seen and str(helper) not in seen
+    else:
+        assert seen.count(str(helper)) == (kind == "file")
+        assert str(apps / "codex") in seen and str(apps) not in seen
+    assert str(apps / "personal") not in seen and "evolution-cli/codex" not in str(args)
+    ordinary = isolation.workspace(
+        settings.home, settings.workspace / "work", runner="codex", executable="codex"
+    )
+    assert str(helper) not in ordinary
+
+
 async def test_model_control(settings: Settings, store: Database, project: Path) -> None:
     await run_model(store, settings, 2, "hold")
     async with asyncio.TaskGroup() as group:
@@ -693,7 +775,6 @@ async def test_pi_another_answer_same_session(
     settings: Settings, store: Database, project: Path
 ) -> None:
     from ganesha.codex_cli import AppServer
-    from ganesha.coding_protocol import Dialogue
 
     await run_model(store, settings, 2, "one", "Pi")
     await store.execute(

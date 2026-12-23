@@ -132,7 +132,7 @@ class Dialogue:
             self.thread = identifier(state["sessionId"])
             self.file = state["sessionFile"]
         else:
-            account = await self.client.call("account/read", {"refreshToken": False})
+            account = await self.client.account()
             if (
                 account.get("requiresOpenaiAuth") is not False
                 and (account.get("account") or {}).get("type") != "chatgpt"
@@ -216,9 +216,11 @@ class Dialogue:
                 raise Refused("prompt")
             self.turn = str(self.row["job"])
         else:
-            result = await self.client.call(
-                "turn/start", {"threadId": self.thread, "input": input_text(words)}
-            )
+            params: Data = {"threadId": self.thread, "input": input_text(words)}
+            if self.client.login:
+                # Вложенный bubblewrap Codex внутри нашего не запускается. Границу держит внешний.
+                params["sandboxPolicy"] = {"type": "externalSandbox", "networkAccess": "enabled"}
+            result = await self.client.call("turn/start", params)
             self.turn = identifier(result["turn"]["id"])
 
     async def stop(self) -> None:
