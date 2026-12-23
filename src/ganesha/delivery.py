@@ -230,6 +230,18 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
 
 
 async def show_card(bot: Bot, store: Database, address: Address, route: str, card: Card) -> int:
+    # После take могла измениться граница удаления. Поздняя квитанция
+    # также не возобновит повтор: mark принимает только активную отправку.
+    if not await store.rows(
+        """SELECT 1 FROM outbox o JOIN inbox i ON i.id=o.job
+           WHERE o.job=? AND i.task=? AND o.route=? AND o.state='sending'
+           AND i.status!='forgotten' AND o.body=?""",
+        card.job,
+        card.task,
+        route,
+        card.text,
+    ):
+        return 0
     topic = address.topic(route)
     message_id, error = None, None
     state, delay = "sent", EDIT_INTERVAL

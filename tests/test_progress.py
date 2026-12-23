@@ -27,6 +27,7 @@ class ProgressWire(Wire):
         self.alerts: asyncio.Queue[AnswerCallbackQuery] = asyncio.Queue()
         self.edits: asyncio.Queue[EditMessageText] = asyncio.Queue()
         self.edit_errors: list[int] = []
+        self.topics: dict[int, int | None] = {}
 
     async def make_request[T](
         self,
@@ -50,9 +51,17 @@ class ProgressWire(Wire):
                     self.edit_errors.pop(),
                     '{"ok":false,"error_code":429,"description":"again","parameters":{"retry_after":2}}',
                 )
-            result = message(method.message_id, method.text, 17, **{"from": BOT})
+            result = message(
+                method.message_id,
+                method.text,
+                self.topics.get(method.message_id, 17),
+                **{"from": BOT},
+            )
             return cast(T, Message.model_validate(result))
-        return await super().make_request(bot, method, timeout)
+        sent = await super().make_request(bot, method, timeout)
+        if isinstance(sent, Message):
+            self.topics[sent.message_id] = sent.message_thread_id
+        return sent
 
 
 def click(n: int, **changes: Any) -> Update:
@@ -323,7 +332,7 @@ async def test_timeline(store: Database, monkeypatch: pytest.MonkeyPatch) -> Non
     now += 2
     await deliver(wire.bot, store, ADDRESS, route)
     edit = wire.edits.get_nowait()
-    assert edit.text and edit.text.endswith("✍️ Пишу «Лунный рельеф» · lunar.md")
+    assert edit.text and edit.text.endswith("✍️ Пишу lunar.md")
     assert edit.reply_markup is None and "CANARY" not in edit.text
     now += 6
     await end_step(3)

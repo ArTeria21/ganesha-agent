@@ -1,34 +1,43 @@
-"""Разрешённые подписи журнала. Здесь нет вывода инструментов и произвольных аргументов."""
+"""Подписи из ограниченных форм аргументов и публичных метаданных."""
 
 import re
 from typing import Any
 
 from .public_web import public_url
 
-COMMANDS = frozenset(
-    {
-        "git status",
-        "git status --short",
-        "git status -s",
-        "git status --branch --short",
-        "git diff --stat",
-        "git diff --check",
-        "git diff --cached --stat",
-        "git --version",
-        "python --version",
-        "python3 --version",
-        "uv --version",
-        "uv lock --check",
-        "uv run --locked ruff check .",
-        "uv run --locked pytest",
-        "pytest",
-        "pytest -q",
-        "pwd",
-        "ls",
-        "ls -la",
-    }
+SENSITIVE = re.compile(
+    r"auth|bearer|basic|password|passwd|secret|token|key|credential|private|cookie|session|"
+    r"personal|confidential|login|email|address|phone|account|signature|invoice|passport|"
+    r"парол|секрет|токен|ключ|личн|почт|телефон|адрес|паспорт|приват|переписк",
+    re.IGNORECASE,
 )
-PROGRAMS = {cmd.split()[0] for cmd in COMMANDS} | {
+
+# У флагов нет значений. Позиционные аргументы допустимы только в роли
+# известной подкоманды. Даже один посторонний аргумент скрывает весь хвост.
+FLAGS = {
+    "git": {
+        "--short",
+        "--branch",
+        "--stat",
+        "--check",
+        "--cached",
+        "--name-only",
+        "--name-status",
+        "--oneline",
+        "--all",
+        "--graph",
+        "--staged",
+        "-s",
+        "-b",
+    },
+    "uname": set(),
+    "pytest": {"-q", "-v", "-x", "--verbose"},
+    "ls": {"--all", "--long"},
+    "uv": {"--check", "--locked", "--offline"},
+    "pwd": set(),
+}
+GIT_ACTIONS = {"status", "diff", "log", "show", "branch", "version", "rev-parse"}
+PROGRAMS = FLAGS.keys() | {
     "curl",
     "wget",
     "cat",
@@ -40,23 +49,53 @@ PROGRAMS = {cmd.split()[0] for cmd in COMMANDS} | {
     "printf",
     "npm",
     "node",
+    "python",
+    "python3",
 }
-SENSITIVE = re.compile(
-    r"auth|bearer|basic|password|passwd|secret|token|key|credential|private|cookie|session|"
-    r"personal|confidential|парол|секрет|токен|ключ|личн|почт|телефон",
-    re.IGNORECASE,
-)
+
+
+def simple(program: str, args: list[str]) -> bool:
+    if args in (["--help"], ["--version"]):
+        return True
+    if program not in FLAGS:
+        return False
+    if program == "git" and args and args[0] in GIT_ACTIONS:
+        action, *args = args
+        if action == "log":
+            args = [arg for arg in args if not re.fullmatch(r"-[1-9][0-9]?", arg)]
+    elif program == "uv" and args:
+        action, *args = args
+        if action == "run":
+            while args and args[0] in FLAGS["uv"]:
+                args.pop(0)
+            if args[:1] == ["pytest"]:
+                return simple("pytest", args[1:])
+            if args[:2] == ["ruff", "check"]:
+                return args[2:] in ([], ["."])
+            return False
+        if action != "lock":
+            return False
+    elif program in ("uname", "ls"):
+        letters = r"-[asnrvmpio]{1,9}" if program == "uname" else r"-[lahtrAS]{1,7}"
+        args = [arg for arg in args if not re.fullmatch(letters, arg)]
+    return all(arg in FLAGS[program] for arg in args)
 
 
 def command(value: object, *, terminal: bool) -> str:
-    if isinstance(value, str):
-        if value in COMMANDS:
-            return ("$ " if terminal else "") + value
-        # Не разбираем Bash. Даже для простых слов сохраняем лишь известную программу.
-        if re.fullmatch(r"[a-z0-9]+(?: [a-zA-Z0-9_./-]+)*", value):
-            program = value.partition(" ")[0]
-            if program in PROGRAMS and not re.search(r" (?:-c|-e|exec|eval|run) ", value):
-                return program + " · аргументы скрыты"
+    if (
+        isinstance(value, str)
+        and len(value) <= 80
+        and re.fullmatch(r"[a-z][a-z0-9-]{0,19}(?: [a-zA-Z0-9_./-]+)*", value)
+    ):
+        program, *args = value.split(" ")
+        if SENSITIVE.search(program) or any(arg in ("-c", "-e", "exec", "eval") for arg in args):
+            return "Команда"
+        if (
+            program in PROGRAMS or re.fullmatch(r"[a-z]{2,14}(?:-[a-z]{2,10})?", program)
+        ) and simple(program, args):
+            return ("$ " if terminal else "") + " ".join([program, *args])
+        if program in PROGRAMS and args:
+            return program + " · аргументы скрыты"
     return "Команда"
 
 
@@ -65,11 +104,17 @@ def shorten(text: str, limit: int = 38) -> str:
 
 
 def heading(value: object) -> str:
-    if not isinstance(value, str) or SENSITIVE.search(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 120 or SENSITIVE.search(value):
         return ""
-    # Только короткие фразы без идентификаторов, разметки и управляющих символов.
-    if not re.fullmatch(r"[A-Za-zА-Яа-яЁё][a-zа-яё]{0,20}(?:[ -][a-zа-яё]{1,21}){0,14}", value):
+    # Слова и короткие номера версий. Пару, похожую на имя и фамилию, пропускаем.
+    words = re.split("[ -]", value)
+    if len(words) == 2 and all(word.istitle() for word in words):
         return ""
+    for index, word in enumerate(words):
+        if index and re.fullmatch(r"[0-9]{1,2}(?:\.[0-9]{1,2}){1,2}", word):
+            continue
+        if not re.fullmatch(r"[A-Za-z][a-z]{0,20}|[А-Яа-яЁё][а-яё]{0,20}", word):
+            return ""
     return f"«{shorten(value)}»"
 
 
@@ -79,43 +124,38 @@ def file_label(args: dict[str, Any], writing: bool) -> str:
         return "файл"
     name = path.rsplit("/", 1)[-1]
     if SENSITIVE.search(name) or not re.fullmatch(
-        r"(?:README|[a-zа-яё]{1,20}(?:[-_ ][a-zа-яё]{1,20}){0,5})\.(?:md|csv|txt|py|json|yaml|toml|html|rst|tsv)",
+        r"(?:README|[a-zа-яё]{1,20}(?:[-_ ][a-zа-яё]{1,20}){0,5})(?:[-_][0-9]{1,4})?"
+        r"\.(?:md|csv|txt|py|json|yaml|toml|html|rst|tsv)",
         name,
     ):
         return "файл"
-    text = args.get("text")
-    if writing and name.endswith(".md") and isinstance(text, str) and text.startswith("# "):
-        title = heading(text.partition("\n")[0][2:])
-        if title:
-            return f"{title} · {shorten(name)}"
     return shorten(name)
 
 
 def site(value: object) -> str:
-    if isinstance(value, str):
-        try:
-            host = public_url(value).raw_host.decode("ascii")
-        except ValueError:
-            return ""
-        # Убираем произвольные поддомены, в том числе метки отдельных пользователей.
-        labels = host.split(".")
-        depth = 3 if host.endswith(".co.uk") else 2
-        if len(labels) > depth and labels[-depth - 1] in {
-            "www",
-            "docs",
-            "en",
-            "ru",
-            "news",
-            "blog",
-        }:
-            depth += 1
-        host = ".".join(labels[-depth:])
-        if not SENSITIVE.search(host) and re.fullmatch(
-            r"(?:(?:www|docs|en|ru|news|blog)\.)?[a-z]{2,20}(?:-[a-z]{2,12})?\.(?:com|org|net|edu|gov|io|dev|ru|de|fr|uk|co\.uk|ai|info)",
-            host,
-        ):
-            return shorten(host)
-    return ""
+    if not isinstance(value, str) or not value.isprintable():
+        return ""
+    try:
+        labels = public_url(value).raw_host.decode("ascii").rstrip(".").split(".")
+    except ValueError:
+        return ""
+    # Не показываем произвольные поддомены. Учитываем распространённые
+    # составные суффиксы национальных зон без сетевого справочника.
+    depth = (
+        3
+        if len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net", "ac", "gov", "edu"}
+        else 2
+    )
+    if len(labels) < depth:
+        return ""
+    if len(labels) > depth and labels[-depth - 1] in {"www", "docs", "en", "ru", "news", "blog"}:
+        depth += 1
+    host = ".".join(labels[-depth:])
+    if SENSITIVE.search(host) or not re.fullmatch(
+        r"(?:[a-z]{2,20}(?:-[a-z]{2,12})?\.){1,3}[a-z]{2,16}", host
+    ):
+        return ""
+    return shorten(host)
 
 
 def page_label(url: object, title: object = None) -> str:

@@ -4,7 +4,7 @@ import math
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic_ai.messages import ModelResponse
@@ -100,7 +100,7 @@ def steps(db: sqlite3.Connection, task: int) -> list[sqlite3.Row]:
         """SELECT c.turn,c.ordinal,c.name,c.state,c.reused AS previous,t.job,
                   substr(c.result,1,80) AS receipt,c.call_id
            FROM inbox i JOIN turns t ON t.job=i.id JOIN calls c ON c.turn=t.id
-           WHERE i.task=? AND i.actor='owner' AND c.state!='pending'
+           WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten' AND c.state!='pending'
            ORDER BY c.state='started' DESC,c.turn DESC,c.ordinal DESC LIMIT 16""",
         (task,),
     ).fetchall()
@@ -250,9 +250,12 @@ class Feed:
 def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
     row = db.execute(
         """SELECT i.id,i.status,i.stop,first.received FROM inbox i JOIN inbox first ON first.id=i.task
-           WHERE i.task=? AND i.actor='owner' ORDER BY i.id DESC LIMIT 1""",
+           WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten'
+           ORDER BY (i.status IN ('running','queued')) DESC,i.id DESC LIMIT 1""",
         (task,),
     ).fetchone()
+    if not row:
+        return Feed([], "Данные недоступны", True, 0)
     items: list[Step] = []
     cache: dict[int, ModelResponse] = {}
     for call in steps(db, task):
@@ -305,6 +308,21 @@ def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
             if summary[1]:
                 next_step = "жду ответа модели" if waiting else "готовлю ответ"
                 status = f"📚 Прочитано {summary[0]} из {summary[1]} · {next_step}"
+    # Сверка относится к конкретному вызову, даже если уточнение уже отменено
+    # или вызов выпал из окна недавних действий.
+    unknown = db.execute(
+        """SELECT i.id FROM inbox i WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten'
+           AND (i.status='uncertain' OR EXISTS (
+               SELECT 1 FROM turns t JOIN calls c ON c.turn=t.id
+               WHERE t.job=i.id AND c.state='unknown' AND c.resolution IS NULL))
+           ORDER BY i.id LIMIT 1""",
+        (task,),
+    ).fetchone()
+    if unknown:
+        warning = f"{FINISHED['uncertain']} · задание №{unknown[0]}"
+        if terminal:
+            warning = f"⚠️ №{unknown[0]} · нужна сверка · исход неизвестен"
+        status = warning if final else " · ".join(filter(None, (status, warning)))
     return Feed(items, status, final, max(0, int(time.time() - row["received"])))
 
 
@@ -318,7 +336,7 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
     now = time.time()
     row = db.execute(
         """SELECT o.*,i.task FROM outbox o JOIN inbox i ON i.id=o.job
-           WHERE o.route=? AND (o.kind='progress' AND o.state IN ('sent','pending') OR o.kind='summary' AND o.state='pending')
+           WHERE o.route=? AND i.status!='forgotten' AND (o.kind='progress' AND o.state IN ('sent','pending') OR o.kind='summary' AND o.state='pending')
            ORDER BY job LIMIT 1""",
         (route,),
     ).fetchone()
@@ -353,11 +371,13 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
     else:
         task, job = row["task"], row["job"]
         message_id = int(row["message_id"]) if row["message_id"] else None
+    snapshot = feed(db, task)
     if row and row["kind"] == "summary":
-        # Повтор правки после сбоя не меняет время завершения и историю.
-        body, final = row["body"], True
-    else:
-        body, final = line(db, task)
+        # Повторно проверяем исход и подписи. Из прошлой правки берём лишь длительность.
+        duration = re.search(r" · ([0-9]{1,12}) с$", row["body"])
+        if duration:
+            snapshot = replace(snapshot, elapsed=int(duration[1]))
+    body, final = snapshot.card(), snapshot.final
     if final and message_id is None:
         db.execute("UPDATE outbox SET state='cancelled' WHERE job=?", (job,))
         return 0
@@ -376,7 +396,7 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
 def details(db: sqlite3.Connection, route: str, message: int, data: str) -> str:
     row = db.execute(
         """SELECT i.task FROM outbox o JOIN inbox i ON i.id=o.job JOIN routes r ON r.route=o.route
-           WHERE o.route=? AND o.message_id=? AND o.kind IN ('progress','summary')
+           WHERE o.route=? AND i.status!='forgotten' AND o.message_id=? AND o.kind IN ('progress','summary')
            AND i.generation=r.generation AND i.received>=unixepoch()-?""",
         (route, str(message), LIFETIME),
     ).fetchone()
