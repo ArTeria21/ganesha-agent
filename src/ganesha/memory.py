@@ -73,7 +73,7 @@ def append(
 
 
 class WriteMemory(TransactionTool):
-    """Сохрани полную редакцию identity, world, scratchpad, knowledge/имя, rule/имя или project/имя (латиница). previous — номер текущей редакции, 0 для новой. refs — точные адреса источников, для rule дословная реплика владельца. Гипотезы помечай в тексте. cue подсказывает, когда открыть запись. local ограничивает заметку этой беседой. archive убирает из показа с сохранением истории."""
+    """Сохрани полную редакцию identity, world, scratchpad, knowledge/имя, rule/имя или project/имя (латиница). previous — текущая редакция, 0 для новой. refs — точные адреса, для rule дословная реплика владельца. source:N в refs общей записи открывает текст и в других беседах. Гипотезы помечай. cue — когда читать, local — только эта беседа. archive скрывает запись, сохраняя историю."""
 
     name = "write_memory"
     key: str = Field(pattern=BOOK)

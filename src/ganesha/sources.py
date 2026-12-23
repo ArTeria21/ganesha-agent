@@ -20,6 +20,7 @@ from .costs import Unavailable, reserve, settle_cost
 from .formatting import links
 from .media_codec import inspect_media
 from .parallel import MAX_TEXT, Data, ceiling
+from .recall import access, source_record
 from .tools import Context, Tool, ToolFailure
 from .work import active
 
@@ -276,26 +277,7 @@ async def snapshot(ctx: Context, visit: Visit, items: list[Data]) -> list[Data]:
 
 
 async def source(ctx: Context, number: int) -> tuple[Data, Path]:
-    from .recall import linked_source
-
-    rows = await ctx.store.rows(
-        """SELECT s.data,w.started,w.operation FROM sources s JOIN web w ON w.id=s.request
-        JOIN inbox i ON i.id=w.job JOIN inbox current ON current.id=? WHERE s.id=?
-        AND i.route=current.route AND i.session=current.session AND i.actor=current.actor
-        AND i.status!='forgotten' AND i.id<=current.id""",
-        ctx.job,
-        number,
-    )
-    if not rows and await ctx.store.run(lambda db: linked_source(db, ctx.job, number)):
-        rows = await ctx.store.rows(
-            """SELECT s.data,w.started,w.operation FROM sources s JOIN web w ON w.id=s.request
-            WHERE s.id=?""",
-            number,
-        )
-    if not rows:
-        raise ToolFailure("Материал недоступен в этой беседе.")
-    row = rows[0]
-    entry = json.loads(row["data"])
+    row, entry = await ctx.store.run(lambda db: source_record(db, number, access(db, ctx.job)))
     entry.update(
         operation=row["operation"], read_at=datetime.fromtimestamp(row["started"], UTC).isoformat()
     )
@@ -303,7 +285,7 @@ async def source(ctx: Context, number: int) -> tuple[Data, Path]:
 
 
 class OpenSource(Tool):
-    """Прочитать сохранённый источник по номеру source, без сети. offset в символах. Укажи visual для просмотра сохранённого снимка браузера."""
+    """Прочитать источник по номеру source без сети. offset в символах. Доступен и текст страниц из refs общих заметок, включая старые редакции. Для снимка браузера в исходной беседе укажи visual."""
 
     name = "open_source"
     effect: ClassVar[Literal["read", "write"]] = "read"

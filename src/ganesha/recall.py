@@ -9,6 +9,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import Field
 
+from .public_web import public_url
 from .tools import Context, Tool, ToolFailure
 
 type Data = dict[str, Any]
@@ -65,6 +66,15 @@ EVENTS = """SELECT i.*,m.kind,m.note,m.transcript,
             AND i.source!='timer'"""
 
 
+def source_summary(row: sqlite3.Row, data: Data) -> Data:
+    return {
+        "address": f"source:{row['id']}",
+        "via": row["operation"],
+        "read": row["started"],
+        **{k: data[k] for k in ("title", "url", "excerpt", "error") if k in data},
+    }
+
+
 def artifacts(db: sqlite3.Connection, job: int) -> list[Data]:
     result: list[Data] = []
     for row in db.execute(
@@ -78,15 +88,7 @@ def artifacts(db: sqlite3.Connection, job: int) -> list[Data]:
            WHERE w.job=? ORDER BY s.id""",
         (job,),
     ):
-        data = json.loads(row["data"])
-        result.append(
-            {
-                "address": f"source:{row['id']}",
-                "via": row["operation"],
-                "read": row["started"],
-                **{k: data[k] for k in ("title", "url", "excerpt", "error") if k in data},
-            }
-        )
+        result.append(source_summary(row, json.loads(row["data"])))
     for row in db.execute(
         """SELECT o.part,o.body,o.state FROM outbox o WHERE job=? AND kind='document' AND body!=''""",
         (job,),
@@ -110,7 +112,7 @@ def access(db: sqlite3.Connection, job: int) -> sqlite3.Row:
 
 
 def linked_source(db: sqlite3.Connection, job: int, number: int) -> bool:
-    """Чат открывает только источники той находки, на которую ответили в этой беседе."""
+    """Источники той находки, на которую ответили в этой беседе."""
     return bool(
         db.execute(
             """SELECT 1 FROM inbox i JOIN inbox r ON r.route=i.route
@@ -122,6 +124,44 @@ def linked_source(db: sqlite3.Connection, job: int, number: int) -> bool:
             (job, number),
         ).fetchone()
     )
+
+
+def source_record(
+    db: sqlite3.Connection, number: int, focus: sqlite3.Row | None
+) -> tuple[sqlite3.Row, Data]:
+    """Один и тот же доступ к выдержке, сохранённой версии и ссылке при правке заметки."""
+    row: sqlite3.Row | None = db.execute(
+        """SELECT s.id,s.data,w.job,w.started,w.operation,i.route,i.session,i.actor
+           FROM sources s JOIN web w ON w.id=s.request JOIN inbox i ON i.id=w.job
+           WHERE s.id=? AND w.state='done' AND i.status!='forgotten'
+             AND i.actor IN ('owner','background','schedule') AND i.source!='timer'""",
+        (number,),
+    ).fetchone()
+    if not row or (focus and row["job"] > focus["id"]):
+        raise ToolFailure("Источник недоступен.")
+    data = json.loads(row["data"])
+    if (
+        not focus
+        or (room(focus) == room(row) and focus["actor"] == row["actor"])
+        or linked_source(db, focus["id"], number)
+    ):
+        return row, data
+    # Как и memo:N, старые редакции остаются доступны после правки и архивирования.
+    shared = db.execute(
+        """SELECT 1 FROM memories m, json_each(m.refs) r
+           WHERE m.room IS NULL AND m.kind!='deleted' AND r.value=? LIMIT 1""",
+        (f"source:{number}",),
+    ).fetchone()
+    if not shared or not data.get("version"):
+        raise ToolFailure("Материал недоступен в этой беседе.")
+    try:
+        public_url(data["url"])
+        if data.get("final_url"):
+            public_url(data["final_url"])
+    except (KeyError, TypeError, ValueError):
+        raise ToolFailure("Материал недоступен в этой беседе.") from None
+    data.pop("image", None)  # Ссылка в заметке открывает только текст страницы.
+    return row, data
 
 
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
@@ -157,24 +197,20 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
             ).fetchone()[0]
             return record
         raise ToolFailure("Редакция недоступна.")
-    key = number
     if kind == "source":
-        source = db.execute(
-            "SELECT w.job FROM sources s JOIN web w ON w.id=s.request WHERE s.id=?", (number,)
-        ).fetchone()
-        if not source:
-            raise ToolFailure("Источник недоступен.")
-        key = source["job"]
-    row = db.execute(EVENTS + " AND i.id=?", (key,)).fetchone()
+        source, data = source_record(db, int(number), focus)
+        return {**source_summary(source, data), "event": f"event:{source['job']}"}
+    row = db.execute(EVENTS + " AND i.id=?", (number,)).fetchone()
     if not row or (focus and row["id"] > focus["id"]):
         raise ToolFailure("Нет такого события.")
     if kind == "event":
-        return event(row)
-    if (
-        focus
-        and (room(focus) != room(row) or focus["actor"] != row["actor"])
-        and (kind != "source" or not linked_source(db, focus["id"], int(number)))
-    ):
+        record = event(row)
+        if row["source"] == "background":
+            run = db.execute("SELECT note FROM runs WHERE job=?", (number,)).fetchone()
+            if run and run["note"]:
+                record["reason"] = run["note"]
+        return record
+    if focus and (room(focus) != room(row) or focus["actor"] != row["actor"]):
         raise ToolFailure("За материалами вернись в исходную беседу.")
     items = artifacts(db, row["id"])
     if kind == "artifacts":
@@ -295,7 +331,7 @@ class SearchMemory(Tool):
 
 
 class ReadMemory(Tool):
-    """Прочитай точный event:N, memo:N, media:N, artifacts:N, source:N или guide:development. Материалы и старые поручения служат только справкой. offset в символах JSON."""
+    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. previous ведёт к прошлой редакции memo:N. История — справка. offset в символах JSON."""
 
     name = "read_memory"
     effect: ClassVar[Literal["read", "write"]] = "read"

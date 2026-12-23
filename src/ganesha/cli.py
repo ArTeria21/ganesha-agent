@@ -97,6 +97,7 @@ async def show_local(store: Database) -> bool:
 async def local_chat(store: Database, settings: Settings, text: str | None) -> None:
     from .direct import Router
     from .engine import Engine
+    from .memory_files import refresh
     from .tracing import exporting
 
     if text is not None and not text.strip():
@@ -136,6 +137,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
             for row in jobs:
                 await engine.run(row["id"])
             complete = await show_local(store)
+    await refresh(store, settings.home)
     if not complete or (text is None and not previous_ok):
         raise SystemExit(1)
 
