@@ -172,6 +172,7 @@ def finish(
     code: int | None,
     changes: str | None,
     fingerprint: str | None,
+    notice: str | None = None,
 ) -> None:
     labels = {
         "cancelled": "остановлено",
@@ -202,9 +203,11 @@ def finish(
     db.execute(
         """UPDATE coding SET state=?,answer=?,changes=?,fingerprint=?,exit_code=?,
                  stamp=unixepoch(),baseline=NULL WHERE job=?""",
-        (state, body[:8000], changes, fingerprint, code, job),
+        (state, body if notice is not None else body[:8000], changes, fingerprint, code, job),
     )
-    coding.notice(db, job, "result", title + ("\n" + body[:1000] if body else ""))
+    if notice is None:
+        notice = body[:1000]
+    coding.notice(db, job, "result", title + ("\n" + notice if notice else ""))
 
 
 def prepare(
@@ -266,8 +269,8 @@ async def after(
         return
     if row["experiment"]:
         await asyncio.to_thread(evolution.discard, settings, row)
-        state, body = evolution.report(row, state, body)
-        await store.run(lambda db: finish(db, job, state, body, code, None, None))
+        state, body, notice = evolution.report(row, state, body)
+        await store.run(lambda db: finish(db, job, state, body, code, None, None, notice))
         return
     changes = stamp = None
     if row["baseline"] is not None:

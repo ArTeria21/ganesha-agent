@@ -267,7 +267,12 @@ async def test_two_rejections_then_tool(settings: Settings, store: Database) -> 
     sent: list[list[ModelMessage]] = []
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        from ganesha.progress import line
+
         sent.append(messages)
+        status, _ = await store.run(lambda c: line(c, job))
+        assert "Жду ответа модели" in status or "жду ответа модели" in status
+        assert ("Повтор с меньшим запросом" in status) == (len(sent) in (2, 3))
         if len(sent) < 3:
             raise ModelContextWindowExceededError("test", "context window exceeded")
         if len(sent) == 3:

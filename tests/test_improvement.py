@@ -574,5 +574,111 @@ async def test_old_experiment_is_not_resumed(
 
 def test_only_own_repository_is_reported() -> None:
     line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
-    state, text = evolution.report(line, "done", "https://github.com/other/ganesha-agent/pull/7")
+    state, text, note = evolution.report(
+        line, "done", "https://github.com/other/ganesha-agent/pull/7"
+    )
+    assert "github.com" not in note and "сверить" in note
     assert state == "done" and "не назвал ссылку" in text.splitlines()[0]
+
+
+async def test_long_improvement_digest(settings: Settings, store: Database, github: GitHub) -> None:
+    from test_telegram import ADDRESS, Wire
+
+    from ganesha.delivery import deliver
+    from ganesha.inbox import Input
+    from ganesha.tools import Context
+
+    job, _ = await ask(settings, store)
+    wire = Wire()
+    route = ADDRESS.route(7)
+    assert await deliver(wire.bot, store, ADDRESS, route) == 0
+    await store.execute("UPDATE coding SET state='running'")
+    answer = (
+        f"[PR]({LINK})\nВетка ganesha/123abc, коммит deadbeef\n"
+        "| Проверка | Статус |\n|---|---|\n"
+        + "| 🧪 Пример | успешно |\n" * 400
+        + f"\n**Итог:** Исправлен вывод месяца. CI прошёл.\n{LINK}"
+    )
+    assert len(answer) > 8000
+    await coding_worker.after(settings, store, job, "done", answer, 0)
+    wire.errors = [429]
+    assert await deliver(wire.bot, store, ADDRESS, route) == wire.retry_after
+    await coding_worker.reconcile(settings, store)
+    await store.execute("UPDATE outbox SET retry_at=0")
+    note = (await send_note(store, "result", wire))["text"]
+    assert note.count("Исправлен вывод месяца.") == note.count("CI прошёл.") == 1
+    assert len(note) < 500 and note.count(LINK) == 1
+    assert "со слов Codex" in note and "сверьте" in note.lower() and f"№{job}" in note
+    assert all(token not in note for token in ("|", "deadbeef", "ganesha/", "**", "[", "…"))
+    message = Input(actor="owner", route=route, external_id="3", text="Полный отчёт")
+    ctx = Context(settings, store, job, message)
+    status = await store.run(lambda db: coding.CodingStatus(run=job).apply(db, ctx))
+    assert answer in json.loads(status)["answer"]
+    assert await deliver(wire.bot, store, ADDRESS, route) is None
+    wire.sent.get_nowait()  # Ответ на исходный запрос.
+    assert wire.sent.get_nowait().text == wire.sent.get_nowait().text == note
+    assert wire.sent.empty()
+    assert len(await store.rows("SELECT 1 FROM coding_notes WHERE kind='result'")) == 1
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "check"])
+def test_interrupted_improvement_notice(state: str) -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    result, full, note = evolution.report(line, state, f"{LINK}\n{limits.KILLED}")
+    assert result == ("failed" if state == "check" else state)
+    for message in (full, note):
+        assert limits.KILLED in message and "могли уже появиться" in message
+        assert "Повтора не было" in message and "начнёт со сверки" in message
+    assert note.count(LINK) == 1 and "со слов Codex" in note
+
+
+def test_separate_check_after_digest() -> None:
+    answer = "## Отчёт\nИтог: Исправлен вывод месяца.\nCI прошёл.\nCI прошёл."
+    assert evolution.digest(answer) == "Исправлен вывод месяца. CI прошёл."
+
+
+def test_improvement_without_summary_or_link() -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    answer = "Исправлен вывод месяца.\n" + "🧪" * 1700 + "\nПроверки не прошли."
+    _, _, note = evolution.report(line, "done", answer)
+    assert "Исправлен вывод месяца. Проверки не прошли." in note
+    assert "не назвал ссылку" in note and "сверить" in note and "🧪" not in note
+    line["state"] = "preparing"
+    _, _, note = evolution.report(line, "failed", "Нет доступа.")
+    assert "Нет доступа." in note and "могли уже появиться" not in note
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        "CI упал.\nЛокальные тесты прошли.",
+        "Локальные тесты прошли.\nCI упал.",
+    ],
+)
+def test_mixed_checks_without_summary(checks: str) -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    answer = f"Исправлена доставка.\n{checks}"
+    _, _, note = evolution.report(line, "done", answer)
+    assert answer.replace("\n", " ") in note
+    assert "со слов Codex" in note and "успешно" not in note
+    assert note.count("CI упал.") == note.count("Локальные тесты прошли.") == 1
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "Итог: CI упал.\nИтог: CI прошёл.",
+        "CI упал.\n" + "Длинное описание. " * 15 + "Локальные тесты прошли.",
+        "| CI | ошибка |\nЛокальные тесты прошли.",
+        "Итог: CI прошёл.\nЛокальные тесты…",
+        "Итог: CI прошёл в ветке ganesha/123.",
+        "Итог: CI прошёл на deadbeef.",
+        "Итог: CI прошёл, но",
+    ],
+)
+def test_unclear_improvement_notice(report: str) -> None:
+    line: Any = {"experiment": '{"branch":"ganesha/1"}', "state": "running"}
+    _, full, note = evolution.report(line, "done", f"{LINK}\n{report}")
+    assert report in full and note.count(LINK) == 1
+    assert "Не удалось выделить" in note and "полный отчёт по номеру" in note
+    assert "CI прошёл" not in note and "CI упал" not in note and "Локальные" not in note

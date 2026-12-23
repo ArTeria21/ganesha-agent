@@ -1,14 +1,20 @@
-"""Одна строка на поручение. Показываем факты из журнала без аргументов и мыслей."""
+"""Лента последних действий из журнала вызовов."""
 
 import math
+import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pydantic_ai.messages import ModelResponse
 
+from .captions import command, file_label, page_label
 from .inbox import Input, insert
-from .work import finish
+from .recall import access, source_record
+from .tools import ToolFailure
+from .turns import arguments, decode
+from .work import TIMEOUT, finish
 
 SHOW_AFTER = 4
 EDIT_INTERVAL = 2
@@ -59,9 +65,11 @@ OUTCOMES = {
 }
 FINISHED = {
     "done": "Ответ готов",
-    "uncertain": "Нужна сверка",
+    "uncertain": "⚠️ Исход неизвестен · нужна сверка",
     "resolved": "Результат сверен",
-    "failed": "Работа остановлена",
+    "failed": "❌ Не удалось завершить",
+    "cancelled": "⏹ Работа остановлена",
+    "superseded": "Остановлено после уточнения",
 }
 
 
@@ -72,54 +80,255 @@ class Card:
     text: str
     message_id: int | None
 
-    def button(self) -> InlineKeyboardMarkup:
-        button = InlineKeyboardButton(text="Подробнее", callback_data=f"progress:{self.task}")
-        return InlineKeyboardMarkup(inline_keyboard=[[button]])
-
 
 def titles(name: str) -> tuple[str, str]:
     if name.startswith("mcp__"):
-        server = name.split("__")[1]
-        return f"Запрашиваю MCP {server}", f"MCP {server}"
+        return "Запрашиваю MCP", "Запрос MCP"
     return STEPS.get(name, ("Выполняю действие", "Действие"))
+
+
+@dataclass(frozen=True)
+class Step:
+    key: tuple[int, int, int]
+    text: str
+    active: bool = False
+    problem: bool = False
 
 
 def steps(db: sqlite3.Connection, task: int) -> list[sqlite3.Row]:
     return db.execute(
-        """SELECT c.name, c.state,
-             c.reused AS previous
+        """SELECT c.turn,c.ordinal,c.name,c.state,c.reused AS previous,t.job,
+                  substr(c.result,1,80) AS receipt,c.call_id
            FROM inbox i JOIN turns t ON t.job=i.id JOIN calls c ON c.turn=t.id
-           WHERE i.task=? AND c.state!='pending' ORDER BY c.turn DESC,c.ordinal DESC LIMIT 5""",
+           WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten' AND c.state!='pending'
+           ORDER BY c.state='started' DESC,c.turn DESC,c.ordinal DESC LIMIT 16""",
         (task,),
     ).fetchall()
 
 
-def line(db: sqlite3.Connection, task: int) -> tuple[str, bool]:
+def parameters(
+    db: sqlite3.Connection, row: sqlite3.Row, cache: dict[int, ModelResponse]
+) -> dict[str, Any]:
+    turn = row["turn"]
+    if turn not in cache:
+        cache[turn] = decode(
+            db.execute("SELECT response,digest FROM turns WHERE id=?", (turn,)).fetchone()
+        )
+    call = cache[turn].tool_calls[row["ordinal"]]
+    if call.tool_name != row["name"] or call.tool_call_id != row["call_id"]:
+        return {}
+    return arguments(call)
+
+
+def shell_status(state: str, receipt: str, label: str) -> str:
+    if state == "started":
+        return f"⏳ {label}"
+    if state in ("rejected", "denied", "cancelled") or (
+        state == "failed" and receipt.startswith("Проверьте параметры")
+    ):
+        return f"⏭ {label} · без запуска"
+    if state == "unknown" and receipt.startswith(TIMEOUT):
+        return f"⚠️ {label} · тайм-аут, исход неизвестен"
+    match = re.match(r"exit=(-?[0-9]{1,3})(?:\n|$)", receipt)
+    if state in ("done", "failed") and match:
+        code = int(match[1])
+        return f"{'❌' if code else '✅'} {label} · код {code}"
+    return f"⚠️ {label} · исход неизвестен"
+
+
+def pages(db: sqlite3.Connection, row: sqlite3.Row) -> list[Step]:
+    turn, index = row["turn"], row["ordinal"]
+    records = db.execute(
+        """SELECT s.id,json_extract(s.data,'$.url'),json_extract(s.data,'$.title'),
+                  json_type(s.data,'$.error') IS NOT NULL
+           FROM web w JOIN json_each(w.refs) r JOIN sources s ON s.id=json_extract(r.value,'$.source')
+           WHERE w.turn=? AND w.ordinal=? AND w.job=? AND w.operation!='search'
+             AND w.state='done' AND NOT json_extract(r.value,'$.duplicate') ORDER BY w.id DESC, r.key DESC LIMIT 5""",
+        (turn, index, row["job"]),
+    )
+    return [
+        Step(
+            (turn, index, number),
+            ("⚠️ Не открыл " if error else "✅ Прочитал ") + page_label(url, title),
+            problem=bool(error),
+        )
+        for number, url, title, error in records
+    ]
+
+
+def describe(
+    db: sqlite3.Connection, row: sqlite3.Row, cache: dict[int, ModelResponse], terminal: bool
+) -> list[Step]:
+    name, state = row["name"], row["state"]
+    key = (row["turn"], row["ordinal"], 0)
+    live, done = state == "started", state == "done"
+    current, noun = titles(name)
+    if row["previous"]:
+        return [Step(key, f"↪ {noun} · прежний результат, без повтора")]
+    receipt = row["receipt"] or ""
+    history: list[Step] = []
+    if name in ("extract", "read_page", "browse", "research_python"):
+        history = pages(db, row)
+        if done and history and name != "research_python":
+            return history
+    if name in (
+        "shell",
+        "read_file",
+        "write_file",
+        "open_source",
+        "read_page",
+        "browse",
+        "extract",
+    ):
+        args = parameters(db, row, cache)
+        if name == "shell":
+            label = command(args.get("command"), terminal=terminal)
+            return [Step(key, shell_status(state, receipt, label), live, not (live or done))]
+        writing = name == "write_file"
+        if name in ("read_file", "write_file"):
+            label = file_label(args, writing and live)
+        elif name == "open_source":
+            number = args.get("source")
+            label = "источник"
+            if type(number) is int and 0 < number < 2**63:
+                _, page = source_record(db, number, access(db, row["job"]))
+                label = page_label(page.get("url"), page.get("title"))
+        else:
+            urls = args.get("urls")
+            label = page_label(
+                urls[0] if isinstance(urls, list) and len(urls) == 1 else args.get("url")
+            )
+            if name == "extract" and label == "страницу":
+                label = "страницы"
+        if live:
+            return [Step(key, ("✍️ Пишу " if writing else "📖 Читаю ") + label, True)]
+        if done and not receipt.startswith("Файл больше 64 КиБ"):
+            return [Step(key, ("✅ Записал " if writing else "✅ Прочитал ") + label)]
+        if state == "failed" or done:
+            return [
+                Step(key, ("⚠️ Не записал " if writing else "⚠️ Не открыл ") + label, problem=True)
+            ]
+    if live:
+        text = f"⏳ {current}"
+    elif done:
+        text = f"✅ {noun} · готово"
+    else:
+        text = f"⚠️ {noun} · {OUTCOMES.get(state, 'исход неизвестен')}"
+    return [Step(key, text, live, not (live or done)), *history]
+
+
+@dataclass(frozen=True)
+class Feed:
+    items: list[Step]
+    status: str
+    final: bool
+    elapsed: int
+
+    def card(self) -> str:
+        # В начале списка текущие шаги, затем результаты от новых к старым.
+        recent: list[Step] = []
+        counts: dict[str, int] = {}
+        for step in self.items:
+            counts[step.text] = counts.get(step.text, 0) + 1
+            if counts[step.text] == 1:
+                recent.append(step)
+        problem = next((s for s in recent if s.problem), None)
+        visible = recent[:4]
+        if problem and problem not in visible:
+            visible[-1] = problem
+        lines = [
+            s.text + (f" ×{counts[s.text]}" if counts[s.text] > 1 else "")
+            for s in reversed(visible)
+        ]
+        if self.final:
+            lines.append(f"{self.status} · {self.elapsed} с")
+        elif self.status or not lines:
+            lines.append(self.status or "💭 Готовлю ответ")
+        return "\n".join(lines)
+
+
+def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
     row = db.execute(
-        """SELECT status,stop FROM inbox WHERE task=? AND actor='owner'
-           ORDER BY id DESC LIMIT 1""",
+        """SELECT i.id,i.status,i.stop,first.received FROM inbox i JOIN inbox first ON first.id=i.task
+           WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten'
+           ORDER BY (i.status IN ('running','queued')) DESC,i.id DESC LIMIT 1""",
         (task,),
     ).fetchone()
-    if row["stop"] or row["status"] not in ("queued", "running"):
-        return FINISHED.get(row["status"], "Работа остановлена"), True
-    calls = steps(db, task)
-    if not calls:
-        return "Обдумываю ответ…", False
-    last = calls[0]
-    if last["name"] in ("extract", "read_page", "research_python", "browse"):
-        summary = db.execute(
-            """SELECT count(*) FILTER (WHERE json_extract(s.data,'$.error') IS NULL),
-                    count(*) FROM sources s JOIN web w ON w.id=s.request
-                JOIN inbox i ON i.id=w.job WHERE i.task=? AND w.operation!='search' AND w.state='done'""",
-            (task,),
-        ).fetchone()
-        if summary[1]:
-            return f"Сверил {summary[0]} из {summary[1]} страниц…", False
-    if last["state"] == "started":
-        return titles(last["name"])[0] + "…", False
-    name = titles(last["name"])[1]
-    result = "прежний результат" if last["previous"] else OUTCOMES[last["state"]]
-    return f"{name} · {result} · Готовлю ответ…", False
+    if not row:
+        return Feed([], "Данные недоступны", True, 0)
+    items: list[Step] = []
+    cache: dict[int, ModelResponse] = {}
+    for call in steps(db, task):
+        try:
+            items.extend(describe(db, call, cache, terminal))
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError, ToolFailure):
+            # Старая или недоступная запись не должна мешать доставке ответа.
+            items.append(Step((call["turn"], call["ordinal"], 0), "ℹ️ Подробности недоступны"))
+    views = [
+        r[0]
+        for r in db.execute(
+            "SELECT state FROM context_views WHERE job=? ORDER BY id DESC LIMIT 2", (row["id"],)
+        )
+    ]
+    state = row["status"]
+    final = state not in ("queued", "running")
+    if final:
+        if views and views[0] in ("failed", "size", "unfit"):
+            items.insert(0, Step((0, row["id"], 0), "⚠️ Модель не вернула ответ", problem=True))
+        elif not items and views[:1] == ["done"]:
+            items.append(Step((0, row["id"], 0), "✅ Получил ответ модели"))
+        status = FINISHED.get(state, "Работа остановлена")
+        if state in ("uncertain", "failed"):
+            status += f" · задание №{row['id']}"
+    elif row["stop"]:
+        status = "⏸ Остановка запрошена · жду завершения шага"
+    elif state == "queued":
+        status = "⏳ В очереди"
+    elif views[:1] == ["size"]:
+        status = "📐 Модель отклонила размер запроса"
+    elif views == ["sending", "size"]:
+        status = "🔄 Повтор с меньшим запросом · жду ответа модели"
+    elif any(s.active for s in items):
+        status = ""
+    else:
+        waiting = views[:1] == ["sending"]
+        status = "💭 Готовлю ответ" if items else "⏳ Обрабатываю запрос"
+        if waiting:
+            status = "⏳ Жду ответа модели"
+        if items and items[0].key[2]:
+            turn, index, _ = items[0].key
+            summary = db.execute(
+                """SELECT sum(found),sum((SELECT count(*) FROM json_each(w.refs) r
+                       WHERE NOT json_extract(r.value,'$.duplicate')))
+                   FROM web w WHERE w.turn=? AND w.ordinal=?
+                     AND w.job=(SELECT job FROM turns WHERE id=w.turn)
+                     AND w.state='done' AND w.operation!='search'""",
+                (turn, index),
+            ).fetchone()
+            if summary[1]:
+                next_step = "жду ответа модели" if waiting else "готовлю ответ"
+                status = f"📚 Прочитано {summary[0]} из {summary[1]} · {next_step}"
+    # Сверка относится к конкретному вызову, даже если уточнение уже отменено
+    # или вызов выпал из окна недавних действий.
+    unknown = db.execute(
+        """SELECT i.id FROM inbox i WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten'
+           AND (i.status='uncertain' OR EXISTS (
+               SELECT 1 FROM turns t JOIN calls c ON c.turn=t.id
+               WHERE t.job=i.id AND c.state='unknown' AND c.resolution IS NULL))
+           ORDER BY i.id LIMIT 1""",
+        (task,),
+    ).fetchone()
+    if unknown:
+        warning = f"{FINISHED['uncertain']} · задание №{unknown[0]}"
+        if terminal:
+            warning = f"⚠️ №{unknown[0]} · нужна сверка · исход неизвестен"
+        status = warning if final else " · ".join(filter(None, (status, warning)))
+    return Feed(items, status, final, max(0, int(time.time() - row["received"])))
+
+
+def line(db: sqlite3.Connection, task: int) -> tuple[str, bool]:
+    snapshot = feed(db, task)
+    return snapshot.card(), snapshot.final
 
 
 def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
@@ -127,7 +336,7 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
     now = time.time()
     row = db.execute(
         """SELECT o.*,i.task FROM outbox o JOIN inbox i ON i.id=o.job
-           WHERE o.route=? AND (o.kind='progress' AND o.state IN ('sent','pending') OR o.kind='summary' AND o.state='pending')
+           WHERE o.route=? AND i.status!='forgotten' AND (o.kind='progress' AND o.state IN ('sent','pending') OR o.kind='summary' AND o.state='pending')
            ORDER BY job LIMIT 1""",
         (route,),
     ).fetchone()
@@ -162,11 +371,17 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
     else:
         task, job = row["task"], row["job"]
         message_id = int(row["message_id"]) if row["message_id"] else None
-    body, final = line(db, task)
+    snapshot = feed(db, task)
+    if row and row["kind"] == "summary":
+        # Повторно проверяем исход и подписи. Из прошлой правки берём лишь длительность.
+        duration = re.search(r" · ([0-9]{1,12}) с$", row["body"])
+        if duration:
+            snapshot = replace(snapshot, elapsed=int(duration[1]))
+    body, final = snapshot.card(), snapshot.final
+    if final and message_id is None:
+        db.execute("UPDATE outbox SET state='cancelled' WHERE job=?", (job,))
+        return 0
     if row:
-        if final and message_id is None:
-            db.execute("UPDATE outbox SET state='cancelled' WHERE job=?", (job,))
-            return 0
         if row["state"] == "sent" and row["body"] == body and not final:
             return None
         if row["retry_at"] > now:
@@ -181,17 +396,17 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
 def details(db: sqlite3.Connection, route: str, message: int, data: str) -> str:
     row = db.execute(
         """SELECT i.task FROM outbox o JOIN inbox i ON i.id=o.job JOIN routes r ON r.route=o.route
-           WHERE o.route=? AND o.message_id=? AND o.kind IN ('progress','summary')
+           WHERE o.route=? AND i.status!='forgotten' AND o.message_id=? AND o.kind IN ('progress','summary')
            AND i.generation=r.generation AND i.received>=unixepoch()-?""",
         (route, str(message), LIFETIME),
     ).fetchone()
     if not row or data != f"progress:{row['task']}":
         return "Кнопка устарела."
     task = row["task"]
-    calls = steps(db, task)
+    calls = steps(db, task)[:5]
     lines = [f"Задание {task}"]
     for call in reversed(calls):
-        result = "без повтора" if call["previous"] else OUTCOMES[call["state"]]
+        result = "без повтора" if call["previous"] else OUTCOMES.get(call["state"], "нужна сверка")
         lines.append(f"{titles(call['name'])[1]} · {result}")
     if not calls:
         lines.append("Вызовов инструментов пока нет.")

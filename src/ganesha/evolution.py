@@ -31,7 +31,7 @@ Codex возьмёт свежую main, подготовит и проверит
 coding_control может только остановить его. С уточнением дождись итога или остановки, затем передай
 previous и новую task, где уточнение пересказано без личных данных. Слияние PR и выпуск командой /update решает только владелец."""
 OWNER = "ArTeria21"
-PULL = re.compile(rf"https://github\.com/{OWNER}/ganesha-agent/pull/[1-9]\d*")
+PULL = re.compile(rf"https://github\.com/{OWNER}/ganesha-agent/pull/[1-9][0-9]{{0,9}}(?![\w-])")
 OBSOLETE = (
     "Этот опыт создан до перехода на PR и закрыт без продолжения. Попросите улучшение заново."
 )
@@ -43,7 +43,11 @@ TASK = """Подготовь одно улучшение Ganesha и открой
 3. Твоя ветка BRANCH={branch}. Она могла остаться от прерванной работы, начни со сверки.
 
 Задача
-{task}"""
+{task}
+
+Закончи отчёт строкой «Итог: ...» до 180 символов. Напиши простыми словами, что изменилось
+и как прошли проверки или что помешало. Укажи отдельно результаты CI и локальных проверок.
+В этой строке пиши законченными предложениями без разметки, ссылок, ветки и хэшей."""
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
@@ -141,25 +145,62 @@ def setup(settings: Settings, row: sqlite3.Row) -> Path:
     return lab
 
 
-def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str]:
+def digest(answer: str) -> str:
+    """Показываем итог с дополнениями или весь короткий текст без догадок."""
+    lines = [raw.strip().lstrip("-• ").replace("**", "") for raw in answer.splitlines()]
+    summaries = [i for i, line in enumerate(lines) if line.lower().startswith("итог:")]
+    if len(summaries) > 1:
+        return ""
+    if summaries:
+        lines = lines[summaries[0] :]
+        lines[0] = lines[0][5:].strip()
+        if not lines[0]:
+            return ""
+
+    brief = ""
+    for line in lines:
+        if not line or PULL.fullmatch(line) or not any(c.isalnum() for c in line):
+            continue
+        if (
+            not line.isprintable()
+            or not line.endswith((".", "!", "?"))
+            or line.endswith("...")
+            or re.search(r"[|\[\]<>*_#/~`]|\b[0-9a-f]{7,}\b|\bветк\w*|https?:", line, re.IGNORECASE)
+        ):
+            return ""
+        if line not in brief:
+            brief = f"{brief} {line}".strip()
+            if len(brief) > 180:
+                return ""
+    return brief
+
+
+def report(row: sqlite3.Row, state: str, answer: str) -> tuple[str, str, str]:
     """Хост видел только ход процесса. Всё о GitHub и проверках известно со слов Codex."""
     state = "failed" if state == "check" else state
-    branch = json.loads(row["experiment"]).get("branch")
-    if not branch:
-        return state, OBSOLETE
+    if not json.loads(row["experiment"]).get("branch"):
+        return state, OBSOLETE, OBSOLETE
+    brief = digest(answer)
+    more = "Запросите полный отчёт по номеру поручения."
     if row["state"] == "preparing":
-        return state, answer
+        return state, answer, f"{brief or 'Задание не передано.'} {more}"
     link = PULL.search(answer)
     head = f"PR со слов Codex · {link[0]}" if link else "Codex не назвал ссылку на PR."
+    if brief and not link:
+        brief = f"Итог со слов Codex · {brief}"
     if state != "done":
-        head += (
-            "\nРабота прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
+        action = (
+            "Работа прервана, ветка или PR могли уже появиться на GitHub. Повтора не было. "
             "Попросите продолжить это поручение, Codex начнёт со сверки."
         )
-    return state, (
-        f"{head}\nВетка {branch}\nGanesha не проверяла GitHub, сверьте правку и CI в PR. "
-        f"Слияние и выпуск за вами.\n\nОтчёт Codex\n{answer}"
-    )
+    elif link:
+        action = "Сверьте правку и CI в PR. Слияние и выпуск за вами."
+    else:
+        action = "Попросите Codex сверить результат в этом же поручении."
+    full = f"{head}\n{action}\n\nОтчёт Codex\n{answer}"
+    brief = brief or "Не удалось выделить краткий итог."
+    note = f"{head}\n{brief}\nGanesha не проверяла GitHub. {action}\n{more}"
+    return state, full, note
 
 
 def discard(settings: Settings, row: sqlite3.Row) -> None:

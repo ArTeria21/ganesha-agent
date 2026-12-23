@@ -253,6 +253,32 @@ def remaining_skills(db: sqlite3.Connection, record: Data) -> dict[str, int]:
     return result
 
 
+def clear_progress(db: sqlite3.Connection) -> None:
+    # Карточки и ответы старых кнопок — производные данные. Не расширяем
+    # граф удаления на чужие задания через служебные события и их ответы.
+    controls = db.execute(
+        """WITH erased AS (
+               SELECT DISTINCT task,route FROM inbox WHERE actor='owner' AND status='forgotten'
+           )
+           SELECT id FROM inbox i WHERE actor='control' AND status!='forgotten' AND (
+               (source='progress' AND (task,route) IN (SELECT task,route FROM erased))
+               OR (external_id GLOB 'callback:*' AND (json_extract(payload,'$.text'),route)
+                   IN (SELECT 'progress:'||task,route FROM erased)))"""
+    ).fetchall()
+    for (job,) in controls:
+        db.execute(
+            """UPDATE inbox SET payload=json_set(payload,'$.text',''),answer=NULL,
+               status='forgotten' WHERE id=?""",
+            (job,),
+        )
+        db.execute(
+            """UPDATE outbox SET body='',markup=NULL,file_id=NULL,error=NULL,retry_at=0,
+               state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown'
+                    ELSE state END WHERE job=?""",
+            (job,),
+        )
+
+
 def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
     from .schedule import remove
     from .scheduler import forget_run
@@ -325,6 +351,7 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
         )
         db.execute("UPDATE web SET usage=NULL,refs=NULL,error=NULL WHERE job=?", (job,))
     if record["jobs"]:
+        clear_progress(db)
         # Ранее показанные заголовки диалогов могли содержать фрагмент удалённого.
         db.execute("""UPDATE outbox SET body='',markup=NULL, state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job IN
                     (SELECT id FROM inbox WHERE actor='control' AND (answer LIKE 'Выберите номер разговора%' OR json_extract(payload,'$.text') LIKE '/jobs%'))""")
@@ -369,6 +396,9 @@ def restore(db: sqlite3.Connection, path: Path) -> None:
             raise RuntimeError("Журнал удалений относится к другой установке")
         if seq > applied:
             apply(db, path, record)
+    # Старые версии могли уже применить журнал, оставив кэш карточек.
+    if applied:
+        clear_progress(db)
 
 
 def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str | None) -> str:

@@ -19,6 +19,7 @@ from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     MessageEntity,
 )
 
@@ -229,6 +230,18 @@ def take(db: sqlite3.Connection, address: Address, route: str) -> Outgoing | Car
 
 
 async def show_card(bot: Bot, store: Database, address: Address, route: str, card: Card) -> int:
+    # После take могла измениться граница удаления. Поздняя квитанция
+    # также не возобновит повтор: mark принимает только активную отправку.
+    if not await store.rows(
+        """SELECT 1 FROM outbox o JOIN inbox i ON i.id=o.job
+           WHERE o.job=? AND i.task=? AND o.route=? AND o.state='sending'
+           AND i.status!='forgotten' AND o.body=?""",
+        card.job,
+        card.task,
+        route,
+        card.text,
+    ):
+        return 0
     topic = address.topic(route)
     message_id, error = None, None
     state, delay = "sent", EDIT_INTERVAL
@@ -238,7 +251,7 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
                 chat_id=address.owner,
                 message_id=card.message_id,
                 text=card.text,
-                reply_markup=card.button(),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
                 parse_mode=None,
                 request_timeout=5,
             )
@@ -247,8 +260,8 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
                 chat_id=address.owner,
                 message_thread_id=topic,
                 text=card.text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
                 disable_notification=True,
-                reply_markup=card.button(),
                 parse_mode=None,
                 request_timeout=5,
             )
