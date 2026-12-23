@@ -7,12 +7,16 @@ import re
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from . import limits
 from .config import Settings
 from .db import Database
+from .files import atomic_write
+from .installation import private_bytes
 from .json_data import json_object
 from .tools import Rejected, stop_process
 
@@ -40,10 +44,48 @@ class Refused(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class EvolutionLogin:
+    """Одноразовая копия входа. Есть только у процесса внутри isolation.improvement."""
+
+    saved: Path
+    copy: Path
+    digest: str
+
+    @classmethod
+    def issue(cls, saved: Path, copy: Path) -> "EvolutionLogin":
+        data = private_bytes(saved)
+        copy.parent.mkdir(mode=0o700)
+        atomic_write(copy, data)
+        return cls(saved, copy, sha256(data).hexdigest())
+
+    def save(self) -> None:
+        try:
+            current = private_bytes(self.saved)
+            if sha256(current).hexdigest() != self.digest:
+                raise ValueError
+            data = private_bytes(self.copy)
+            if data != current:
+                json_object(data.decode())
+                atomic_write(self.saved, data, previous=self.digest)
+        except (OSError, TypeError, ValueError):
+            raise Rejected(
+                "Вход Codex для самосовершенствования сменился или не сохранён, запуск отменён. "
+                "Повторите поручение, при новом отказе войдите заново по docs/operations.md."
+            ) from None
+
+
 class AppServer:
-    def __init__(self, process: asyncio.subprocess.Process, *, pi: bool = False):
+    def __init__(
+        self,
+        process: asyncio.subprocess.Process,
+        *,
+        pi: bool = False,
+        login: EvolutionLogin | None = None,
+    ):
         self.process = process
         self.pi = pi
+        self.login = login
         self.sequence = 0
         self.events: deque[dict[str, Any]] = deque()
         self.warnings = 0
@@ -99,6 +141,16 @@ class AppServer:
                 if not isinstance(data, dict):
                     raise TypeError("Неверный формат ответа CLI")
                 return dict(data)
+
+    async def account(self) -> dict[str, Any]:
+        """Вызывать до передачи задания. Потом копию входа могут изменить команды Codex."""
+        if not self.login:
+            return await self.call("account/read", {"refreshToken": False})
+        try:
+            return await self.call("account/read", {"refreshToken": True})
+        finally:
+            # Codex мог обновить вход и до ошибки. Прежний после этого может не действовать.
+            await asyncio.to_thread(self.login.save)
 
     async def drain_errors(self) -> None:
         channel = self.process.stderr
@@ -160,10 +212,16 @@ async def channel(
     env = await asyncio.to_thread(environment, settings, runner)
     program = settings.pi_cli if runner == "pi" else settings.codex_cli
     prefix = []
-    if cwd and runner == "evolution":
+    login = None
+    if runner == "evolution":
+        if cwd is None:
+            raise Rejected("Нужна отдельная папка самосовершенствования.")
         prefix = await asyncio.to_thread(improvement, settings.home, cwd, program)
         # Предел общий для Codex и всего, что он запустит, включая тесты.
         prefix = limits.limited(prefix)
+        saved, copy = Path(env["CODEX_HOME"], "auth.json"), cwd / "home/.codex/auth.json"
+        login = await asyncio.to_thread(EvolutionLogin.issue, saved, copy)
+        env["CODEX_HOME"] = str(copy.parent)
     elif cwd and (settings._managed or settings._build):
         prefix = await asyncio.to_thread(
             workspace, settings.home, cwd, runner=runner, executable=program
@@ -187,7 +245,7 @@ async def channel(
     except asyncio.CancelledError:
         await stop_process(await spawn)
         raise
-    client = AppServer(process, pi=runner == "pi")
+    client = AppServer(process, pi=runner == "pi", login=login)
     drain = asyncio.create_task(client.drain_errors())
     try:
         if runner == "evolution":

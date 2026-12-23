@@ -87,7 +87,10 @@ CODEX = (
 import json,os,re,subprocess,sys
 from pathlib import Path
 # До изоляции и из обычного профиля Codex не запускается даже ради версии.
-assert '--version' not in sys.argv and os.environ['CODEX_HOME'].endswith('/evolution-cli/codex')
+assert '--version' not in sys.argv
+profile=Path(os.environ['CODEX_HOME'])
+assert profile==Path.cwd()/'home'/'.codex'
+auth=profile/'auth.json'
 mode=Path(__file__).with_name('mode').read_text()
 os.dup2(os.open(Path(__file__).with_name('trace'),os.O_WRONLY|os.O_CREAT|os.O_APPEND),2)
 def emit(**p): print(json.dumps(p),flush=True)
@@ -135,16 +138,37 @@ for raw in sys.stdin:
     method,params=obj['method'],obj.get('params')
     if method=='initialized': continue
     result={}
-    if method=='account/read': result={'account':{'type':'chatgpt'}}
+    if method=='account/read':
+        assert params=={'refreshToken':True}
+        assert list(profile.iterdir())==[auth] and not profile.stat().st_mode & 0o077
+        assert not auth.stat().st_mode & 0o077
+        if mode in ('rotate','account-error','relogin','truncated'):
+            assert auth.read_text()=='{}'
+            new=profile/'new'
+            new.write_text('{"login":' if mode=='truncated' else '{"login":"renewed"}')
+            new.chmod(0o600)
+            new.replace(auth)
+            if mode=='relogin':
+                Path(__file__).with_name('owner').write_text('{"login":"owner"}')
+            if mode in ('account-error','truncated'):
+                emit(id=obj['id'],error={'code':-32603,'message':'account unavailable'})
+                continue
+        result={'account':{'type':'chatgpt'}}
     if method=='thread/start':
+        assert params['sandbox']=='workspace-write' and params['approvalPolicy']=='never'
         assert params['config']=={'sandbox_workspace_write.network_access':True}
         assert 'почтой' in params['developerInstructions'] and 'Слияние' in params['developerInstructions']
         result=dict(thread={'id':'thread'},cwd=params['cwd'],approvalPolicy=params['approvalPolicy'],
             approvalsReviewer='user',sandbox={'type':'workspaceWrite','networkAccess':mode!='offline','writableRoots':[]})
-    if method=='turn/start': result={'turn':{'id':'turn'}}
+    if method=='turn/start':
+        assert params['sandboxPolicy']=={'type':'externalSandbox','networkAccess':'enabled'}
+        result={'turn':{'id':'turn'}}
     emit(id=obj['id'],result=result)
     if method=='turn/interrupt':
         emit(method='turn/completed',params=dict(threadId='thread',turn={'id':'turn','status':'interrupted'}))
+    elif method=='turn/start' and mode=='rotate':
+        auth.write_text('{"login":"changed by command"}')
+        emit(method='turn/completed',params=dict(threadId='thread',turn={'id':'turn','status':'completed'}))
     elif method=='turn/start' and mode=='question':
         turn=dict(threadId='thread',turnId='turn')
         emit(method='item/completed',params=turn|dict(item=dict(type='agentMessage',id='a',delivery='async',
@@ -272,7 +296,7 @@ async def test_improvement_opens_pull_request(
 
     view = json.loads((github.bin / "view.json").read_text())
     home, profile = settings.home.resolve(), settings.home.resolve() / "evolution-cli"
-    assert view["rw"] == [done["folder"], str(profile / "codex")]
+    assert view["rw"] == [done["folder"]]
     seen = [path for path in view["ro"] if Path(path).is_relative_to(home)]
     assert seen == [str(profile / "gh")]
     assert not [p for p in view["rw"] + view["ro"] if home.is_relative_to(p)]
@@ -280,7 +304,8 @@ async def test_improvement_opens_pull_request(
     assert len((server_limits / "scopes").read_text().splitlines()) == 1
     assert limits.SESSION not in view["env"] and str(server_limits) not in str(view)
     assert not list(ordinary.iterdir()) and ordinary.stat().st_mode & 0o777 == 0o755
-    assert MARK not in str(view["env"]) and view["env"]["CODEX_HOME"] == str(profile / "codex")
+    assert MARK not in str(view["env"])
+    assert view["env"]["CODEX_HOME"] == str(Path(done["folder"]) / "home/.codex")
 
     notes = [r[0] for r in await store.rows("SELECT body FROM outbox WHERE kind='coding'")]
     assert f"PR со слов Codex · {LINK}" in notes[-1] and "не проверяла" in notes[-1]
@@ -288,6 +313,30 @@ async def test_improvement_opens_pull_request(
     assert summary["branch"] == branch and "folder" not in summary
     assert not list((settings.home / "lab").iterdir())
     assert releases.current(settings.releases) == base and not done["candidate"]
+
+
+@pytest.mark.parametrize("mode", ["rotate", "account-error", "relogin", "truncated"])
+async def test_only_login_can_update_codex_credentials(
+    settings: Settings, store: Database, github: GitHub, mode: str
+) -> None:
+    """CLI может успеть обновить вход даже при последующей ошибке account/read."""
+    auth = settings.home / "evolution-cli/codex/auth.json"
+    (auth.parent / "config.toml").write_text(MARK)
+    if mode == "relogin":
+        # Подмена одновременного входа владельца в постоянный профиль.
+        (github.bin / "owner").symlink_to(auth)
+    github.mode(mode)
+    job, _ = await ask(settings, store)
+    await launch(settings, store)
+    done = await row(store, job)
+    assert done["state"] == ("done" if mode == "rotate" else "failed")
+    expected = {"relogin": {"login": "owner"}, "truncated": {}}
+    assert json.loads(auth.read_text()) == expected.get(mode, {"login": "renewed"})
+    assert not auth.stat().st_mode & 0o077
+    assert not list((settings.home / "lab").iterdir())
+    requests = (github.bin / "received").read_text()
+    assert ("turn/start" in requests) == (mode == "rotate")
+    assert "renewed" not in requests + done["answer"]
 
 
 @with_skill
@@ -501,6 +550,7 @@ async def test_unconfirmed_network_and_second_task(
     failed = await row(store)
     assert failed["state"] == "failed" and "не подтвердил" in failed["answer"]
     assert "могли уже появиться" not in failed["answer"] and not failed["turn"]
+    assert "turn/start" not in (github.bin / "received").read_text()
 
 
 @pytest.mark.parametrize("state", ["queued", "preparing", "running", "verifying"])

@@ -47,7 +47,8 @@ def bind(args: list[str], path: Path, *, writable: bool = False) -> None:
     args.extend(["--bind" if writable else "--ro-bind", str(path), str(path)])
 
 
-def programs(args: list[str], *names: str) -> None:
+def programs(args: list[str], *names: str, helper: str = "") -> None:
+    """helper — исполняемый файл рядом с настоящим файлом программы. Остальной каталог закрыт."""
     for binary in names:
         if path := shutil.which(binary):
             resolved = Path(path).resolve()
@@ -56,6 +57,9 @@ def programs(args: list[str], *names: str) -> None:
                     bind(args, resolved.parents[1])
                 else:
                     bind(args, resolved)
+                    near = resolved.parent / helper
+                    if helper and near.is_file() and os.access(near, os.X_OK):
+                        bind(args, near)
                 if Path(path) != resolved:
                     args.extend(["--symlink", str(resolved), path])
 
@@ -77,18 +81,20 @@ def workspace(home: Path, cwd: Path, *, runner: str = "", executable: str = "") 
 
 
 def improvement(home: Path, cwd: Path, executable: str) -> list[str]:
-    """Самосовершенствование. Из данных Ganesha видны временная папка и два отдельных входа."""
+    """Самосовершенствование. Из данных Ganesha видны временная папка и отдельный вход gh.
+
+    Другой песочницы у Codex здесь нет, см. sandboxPolicy в coding_protocol."""
     root = home.resolve()
     folder = cwd.resolve(strict=True)
     require(folder.parent == root / "lab", "Нужна отдельная папка самосовершенствования")
     args = foundation(network=True)
     bind(args, folder, writable=True)
-    bind(args, root / "evolution-cli/codex", writable=True)
     bind(args, root / "evolution-cli/gh")
     python = Path(sys.executable).resolve()
     if not python.is_relative_to("/usr"):
         bind(args, python.parents[1])
-    programs(args, executable, "node", "git", "gh", "uv")
+    programs(args, executable, helper="codex-code-mode-host")
+    programs(args, "node", "git", "gh", "uv")
     values = {
         "HOME": folder / "home",
         "GH_CONFIG_DIR": root / "evolution-cli/gh",
