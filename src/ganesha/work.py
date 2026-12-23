@@ -5,7 +5,8 @@ import sqlite3
 
 CONFIRMED = ("apply_mail", "apply_event")
 PREPARED = ("install_skill", "connect_mcp")
-UNCERTAIN = "Результат действия неизвестен. Сверьте его перед повтором."
+UNCERTAIN = "Результат действия неизвестен. Сверьте его. Автоматического повтора не будет."
+TIMEOUT = "Истёк лимит времени команды."
 
 
 def active(db: sqlite3.Connection, job: int) -> bool:
@@ -66,13 +67,18 @@ def _close(db: sqlite3.Connection, job: int, state: str, answer: str | None = No
         (UNCERTAIN, job),
     )
     unknown = db.execute(
-        """SELECT name FROM calls JOIN turns ON turns.id=calls.turn
+        """SELECT name,result FROM calls JOIN turns ON turns.id=calls.turn
             WHERE job=? AND state='unknown' AND resolution IS NULL""",
         (job,),
     ).fetchone()
     if unknown:
         state = "uncertain"
-        answer = f"Задание {job}, инструмент {unknown['name']}. {UNCERTAIN} Подробности в ganesha inspect {job}."
+        reason = (
+            TIMEOUT + " "
+            if unknown["name"] == "shell" and (unknown["result"] or "").startswith(TIMEOUT)
+            else ""
+        )
+        answer = f"Задание {job}. {reason}{UNCERTAIN} Подробности в ganesha inspect {job}."
     if answer and db.execute("SELECT 1 FROM decisions WHERE job=?", (job,)).fetchone():
         from .consent import with_receipts
 

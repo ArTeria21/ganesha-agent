@@ -38,7 +38,7 @@ from .tools import (
     folded,
 )
 from .turns import arguments, decode, problem
-from .work import CONFIRMED, PREPARED, UNCERTAIN, active, claim, finish, settle
+from .work import CONFIRMED, PREPARED, TIMEOUT, UNCERTAIN, active, claim, finish, settle
 
 # Их журнал уже различает поручения и поправки по входу владельца.
 JOURNALED = (
@@ -336,6 +336,8 @@ async def invoke(
             except Exception as exc:  # noqa: BLE001 — граница исполнения стороннего инструмента
                 if action:
                     state, result = "unknown", UNCERTAIN
+                    if call.tool_name == "shell" and isinstance(exc, TimeoutError):
+                        result = TIMEOUT + " " + UNCERTAIN
                 else:
                     result = f"Ошибка чтения ({type(exc).__name__})"
 

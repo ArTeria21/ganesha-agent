@@ -44,10 +44,16 @@ def status(db: sqlite3.Connection) -> str:
                  GROUP BY task ORDER BY max(id) DESC LIMIT 10"""
         )
     ]
+    delivery_status = {
+        "sending": "жду подтверждения",
+        "unknown": "исход неизвестен, нужна сверка",
+        "failed": "доставка отклонена",
+        "pending": "ожидается повтор доставки",
+    }
     delivery = [
-        f"{r['job']}/{r['part'] + 1} {r['state']}"
+        f"{r['job']}/{r['part'] + 1} {r['state']} · {delivery_status[r['state']]}"
         for r in db.execute(
-            """SELECT job,part,state FROM outbox WHERE state IN ('sending','unknown')
+            """SELECT job,part,state FROM outbox WHERE state IN ('sending','unknown') OR (state='pending' AND retry_at>0)
                UNION ALL SELECT * FROM (SELECT job,part,state FROM outbox WHERE state='failed'
                                          ORDER BY job DESC,part LIMIT 10)"""
         )
@@ -94,7 +100,9 @@ async def show_local(store: Database) -> bool:
     return all(r["status"] == "done" for r in rows)
 
 
-async def local_chat(store: Database, settings: Settings, text: str | None) -> None:
+async def local_chat(
+    store: Database, settings: Settings, text: str | None, *, quiet: bool = False
+) -> None:
     from .direct import Router
     from .engine import Engine
     from .memory_files import refresh
@@ -108,7 +116,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
         await accept(store, "terminal", [item], settings=settings)
     previous_ok = await show_local(store)
     jobs = await store.rows(
-        "SELECT id FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
+        "SELECT id,task FROM inbox WHERE route='local' AND status='queued' ORDER BY id"
     )
     complete = True
     if jobs:
@@ -117,6 +125,7 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
             from .mcp_tools import MCP_TOOLS
             from .memory import MEMORY_TOOLS
             from .skills import SKILL_TOOLS
+            from .terminal_progress import progress
             from .tools import LOCAL_TOOLS
 
             engine = Engine(
@@ -135,7 +144,8 @@ async def local_chat(store: Database, settings: Settings, text: str | None) -> N
                 ),
             )
             for row in jobs:
-                await engine.run(row["id"])
+                async with progress(store, row["task"], quiet=quiet):
+                    await engine.run(row["id"])
             complete = await show_local(store)
     await refresh(store, settings.home)
     if not complete or (text is None and not previous_ok):
@@ -226,7 +236,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
             await telegram(store, settings, pair=command == "pair")
         elif command in {"chat", "continue"}:
-            await local_chat(store, settings, getattr(args, "text", None))
+            await local_chat(store, settings, getattr(args, "text", None), quiet=args.quiet)
         elif command in {"inspect", "resolve", "retry-delivery"}:
             from .turns import arguments, decode
 
@@ -413,9 +423,14 @@ def main() -> None:
     restore.add_argument("destination", type=Path)
     restore.add_argument("--journal", type=Path, help="актуальный каталог удалений при утрате базы")
     commands.add_parser("serve").add_argument("--build", help=argparse.SUPPRESS)
-    for command in ("init", "status", "login", "continue", "pair"):
+    for command in ("init", "status", "login", "pair"):
         commands.add_parser(command)
-    commands.add_parser("chat").add_argument("text")
+    chat = commands.add_parser("chat")
+    chat.add_argument("text")
+    for conversation in (chat, commands.add_parser("continue")):
+        conversation.add_argument(
+            "-q", "--quiet", action="store_true", help="Без прогресса в терминале"
+        )
     google = commands.add_parser("google").add_subparsers(dest="action", required=True)
     google.add_parser("list")
     google.add_parser("disconnect").add_argument("profile")

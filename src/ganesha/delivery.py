@@ -19,6 +19,7 @@ from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     MessageEntity,
 )
 
@@ -238,7 +239,7 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
                 chat_id=address.owner,
                 message_id=card.message_id,
                 text=card.text,
-                reply_markup=card.button(),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
                 parse_mode=None,
                 request_timeout=5,
             )
@@ -247,8 +248,8 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
                 chat_id=address.owner,
                 message_thread_id=topic,
                 text=card.text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
                 disable_notification=True,
-                reply_markup=card.button(),
                 parse_mode=None,
                 request_timeout=5,
             )
