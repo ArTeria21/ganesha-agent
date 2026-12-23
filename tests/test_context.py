@@ -1,5 +1,6 @@
 import json
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -97,6 +98,52 @@ def test_two_original_pressure_steps() -> None:
 
 def call(name: str, ident: str, **args: Any) -> ModelResponse:
     return ModelResponse([ToolCallPart(name, args, ident)], finish_reason="tool_call")
+
+
+async def test_shell_context_and_local_cli_conversation(
+    settings: Settings, store: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings._managed = True
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    cli = tmp_path / ".local/bin/hermes"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        """#!/bin/bash
+set -eu
+[[ "$*" == "--cli chat -Q --query-file -" && ! -f dialogue ]] ||
+    [[ "$*" == "--cli chat -Q --query-file - --resume ours" && -f dialogue ]] || exit 2
+cat >> dialogue
+echo "session_id: ours" >&2
+cat dialogue
+"""
+    )
+    cli.chmod(0o700)
+    request = "Обсуди с Hermes два варианта."
+    isolated = Script(final())
+    await Engine(settings, store, isolated.direct).run(await enqueue(store, text=request))
+    first = repr(isolated.requests[0][0])
+    assert "/tmp/user" in first and "--query-file" not in first
+
+    settings.local_shell = True
+    command = "hermes --cli chat -Q --query-file -"
+    script = Script(
+        call("shell", "one", command=command + " <<'END'\nЯ Ganesha. $(touch unsafe)\nEND"),
+        call("shell", "two", command=command + " --resume ours <<'END'\nА второй?\nEND"),
+        final(),
+    )
+    engine = Engine(settings, store, script.direct)
+    job = await enqueue(store, "again", text=request)
+    await engine.run(job)
+    await engine.run(job)
+    prompt = repr(script.requests[0][0])
+    assert str(settings.workspace) in prompt and command in prompt and "--resume" in prompt
+    assert "session_id: ours" in repr(script.requests[1][-1])
+    expected = "Я Ganesha. $(touch unsafe)\nА второй?\n"
+    assert (settings.workspace / "dialogue").read_text() == expected
+    assert "Я Ganesha" in repr(script.requests[2][-1]) and "А второй?" in repr(
+        script.requests[2][-1]
+    )
+    assert not (settings.workspace / "unsafe").exists()
 
 
 def read_both() -> ModelResponse:

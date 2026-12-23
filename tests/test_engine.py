@@ -1,5 +1,8 @@
 import asyncio
+import errno
+import sys
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import ClassVar, Literal
 
 import pytest
@@ -24,6 +27,13 @@ from ganesha.inbox import Input, accept
 from ganesha.tools import Context, Tool
 from ganesha.turns import history
 from ganesha.work import claim, finish, recover
+
+# Вместо bubblewrap команда после «--» запускается напрямую.
+PASS_THROUGH = [
+    sys.executable,
+    "-c",
+    "import os,sys; a=sys.argv; a=a[a.index('--')+1:]; os.execv(a[0],a)",
+]
 
 
 class Script:
@@ -1062,6 +1072,132 @@ async def test_missing_cwd_never_started(settings: Settings, store: Database) ->
     await Engine(settings, store, script.direct).run(await enqueue(store))
     assert (await store.rows("SELECT state FROM calls"))[0][0] == "rejected"
     assert len(script.requests) == 2
+
+
+async def test_managed_shell_recovers_from_missing_cwd(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ganesha import isolation
+
+    monkeypatch.setattr(isolation, "foundation", lambda *, network: PASS_THROUGH)
+    settings._managed = True
+
+    def call(key: str, **params: str) -> ModelResponse:
+        return ModelResponse([ToolCallPart("shell", params, key)], finish_reason="tool_call")
+
+    again = {"command": "echo hit >> count", "cwd": "missing"}
+    script = Script(
+        call("a", **again), call("b", command="mkdir missing"), call("c", **again), final()
+    )
+    job = await enqueue(store)
+    await Engine(settings, store, script.direct).run(job)
+    assert [r[0] for r in await store.rows("SELECT state FROM calls ORDER BY turn")] == [
+        "rejected",
+        "done",
+        "done",
+    ]
+    assert (await store.rows("SELECT status FROM inbox WHERE id=?", job))[0][0] == "done"
+    assert (settings.workspace / "missing/count").read_text() == "hit\n"
+    assert "missing" in repr(script.requests[1][-1])
+
+
+@pytest.mark.parametrize(
+    ("saved", "now", "kept"),
+    [
+        ("isolated", "direct", False),
+        ("unknown", "direct", False),
+        ("isolated", "local", False),
+        ("unknown", "local", False),
+        ("direct", "local", False),
+        # Обычный перезапуск и переход к меньшим правам.
+        ("isolated", "isolated", True),
+        ("unknown", "isolated", True),
+        ("direct", "direct", True),
+        ("local", "local", True),
+        ("local", "direct", True),
+        ("direct", "isolated", True),
+    ],
+)
+async def test_pending_command_never_gains_rights(
+    settings: Settings, saved: str, now: str, kept: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ganesha import isolation
+    from ganesha.tools import Shell, WriteFile
+
+    monkeypatch.setattr(isolation, "foundation", lambda *, network: PASS_THROUGH)
+
+    def switch(mode: str) -> None:
+        settings._managed = mode in ("isolated", "unknown")
+        settings.local_shell = mode == "local"
+
+    stopped = asyncio.Event()
+
+    class Pause(Tool):
+        name = "pause"
+        effect: ClassVar[Literal["write", "read"]] = "read"
+
+        async def execute(self, ctx: Context) -> str:
+            if not stopped.is_set():
+                stopped.set()
+                await asyncio.Event().wait()
+            return "прочитано"
+
+    tools = (WriteFile, Pause, Shell)
+    note, run = write(), shell("echo hit >> count").tool_calls[0]
+    script = Script(
+        ModelResponse([note, ToolCallPart("pause", {}, "p"), run], finish_reason="tool_call"),
+        # Новое решение модели повторяет всю группу с другими ID.
+        ModelResponse(
+            [replace(note, tool_call_id="new1"), replace(run, tool_call_id="new2")],
+            finish_reason="tool_call",
+        ),
+        final(),
+    )
+    switch(saved)
+    async with Database(settings.database, create=True) as store:
+        job = await enqueue(store)
+        task = asyncio.create_task(Engine(settings, store, script.direct, tools).run(job))
+        await asyncio.wait_for(stopped.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if saved == "unknown":
+            # Так выглядит запрос прежней версии.
+            await store.execute("UPDATE context_views SET tools=json_remove(tools,'$.shell')")
+    switch(now)
+    async with Database(settings.database) as store:
+        await store.run(recover)
+        await Engine(settings, store, script.direct, tools).run(job)
+        rows = await store.rows(
+            "SELECT name,state,reused,result FROM calls WHERE name!='pause' ORDER BY turn,ordinal"
+        )
+    assert [(r["name"], r["state"], r["reused"]) for r in rows] == [
+        ("write_file", "done", 0),
+        ("shell", "done" if kept else "rejected", 0),
+        ("write_file", "done", 1),
+        ("shell", "done", int(kept)),
+    ]
+    assert kept or "не запускалась" in rows[1]["result"]
+    assert (settings.workspace / "count").read_text() == "hit\n"
+
+
+async def test_shell_failure_after_start_stays_unknown(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Так выглядит нехватка дескрипторов при подключении asyncio к уже созданному процессу.
+    async def no_files(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    script = Script(shell("echo hit"), final())
+    job = await enqueue(store)
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_exec", no_files)
+        await Engine(settings, store, script.direct).run(job)
+    assert (await store.rows("SELECT state FROM calls"))[0][0] == "unknown"
+    assert (await store.rows("SELECT status FROM inbox WHERE id=?", job))[0][0] == "uncertain"
+    later = await enqueue(store, "2")
+    await Engine(settings, store, Script(shell("echo hit", "b", "resp_2")).direct).run(later)
+    assert "сверьте" in (await store.rows("SELECT answer FROM inbox WHERE id=?", later))[0][0]
 
 
 @pytest.mark.parametrize("outcome", ["absent", "applied"])

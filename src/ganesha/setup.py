@@ -43,6 +43,7 @@ LABELS = KEYS | {
     "pi_model": "Своя модель Pi",
     "coding_seconds": "Лимит CLI, секунд",
     "evolution": "Самосовершенствование",
+    "local_shell": "Команды с правами пользователя",
     "timezone": "Часовой пояс",
     "google_client_id": "ID клиента Google Web",
     "google_redirect_uri": "HTTPS callback Google",
@@ -275,6 +276,7 @@ class Wizard:
             "parallel_rates",
             "tariffs",
             "timezone",
+            "local_shell",
             "coder",
             "pi_model",
             "coding_seconds",
@@ -309,6 +311,15 @@ class Wizard:
                 self.choose_model(name)
             elif name == "voice_mode":
                 self.voice()
+            elif name == "local_shell":
+                trusted = self.screen.menu(
+                    "Команды Bash в беседе и собственном времени",
+                    ["Изоляция в управляемой установке", "Ваши права · домашняя папка и CLI"],
+                    "Ganesha получит всё, что доступно вашему пользователю, включая ключи, входы в CLI и файлы службы.",
+                    "Поручения Codex и Pi, самосовершенствование и проверки сборок останутся в изоляции.",
+                )
+                if trusted is not None:
+                    self.change(local_shell=bool(trusted))
             elif name == "evolution":
                 mode = self.screen.menu(
                     "Самосовершенствование",
@@ -466,6 +477,12 @@ class Wizard:
                 f"Parallel {s.parallel_region.upper()}"
                 if s.parallel_api_key
                 else "без ключа Parallel"
+            ),
+            "Команды · "
+            + (
+                "с правами пользователя, без изоляции"
+                if s.local_shell
+                else "изоляция в управляемой установке"
             ),
             f"Исполнитель · {s.coder} · {s.coding_seconds} с · Pi {s.pi_model or 'выкл.'}",
             "Изменения · " + (", ".join(names) or "только проверка и инициализация"),

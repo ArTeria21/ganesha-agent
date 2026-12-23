@@ -152,6 +152,7 @@ class Settings(BaseSettings):
     parallel_rates: dict[str, Decimal] = Field(default_factory=dict)
     source_days: int = Field(default=30, ge=1)
     chromium: Path | None = None
+    local_shell: bool = False
     sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     mcp_tokens: dict[str, SecretStr] = Field(default_factory=dict)
     a2a_peers: dict[AgentName, Peer] = Field(default_factory=dict)
@@ -262,6 +263,27 @@ class Settings(BaseSettings):
 
         self._workspace_id = self.workspace.lstat()
         self._managed = (self.releases / "current").exists()
+
+    @property
+    def shell_mode(self) -> Literal["isolated", "direct", "local"]:
+        """Права команды по возрастанию. Прямой запуск без изоляции бывает только при разработке."""
+        if self.local_shell:
+            return "local"
+        return "isolated" if self._managed or self._build else "direct"
+
+    @property
+    def shell_isolated(self) -> bool:
+        return self.shell_mode == "isolated"
+
+    def shell_environment(self) -> dict[str, str]:
+        """Всё окружение команды. Ключи, профили и другие переменные процесса не наследуются."""
+        path, home = os.environ.get("PATH", os.defpath), str(self.workspace)
+        if self.local_shell:
+            home = str(Path.home())
+            path = f"{home}/.local/bin:{path}"
+        elif self.shell_isolated:
+            home = "/tmp/user"
+        return {"PATH": path, "HOME": home, "LANG": "C.UTF-8"}
 
     def project_root(self) -> Path:
         root = self.home.resolve(strict=True) / "workspace"

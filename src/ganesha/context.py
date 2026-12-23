@@ -1,7 +1,9 @@
 """Один срез общей биографии и каждой беседы. Локальное продолжение хранит turns."""
 
 import json
+import shutil
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -10,6 +12,7 @@ from zoneinfo import ZoneInfo
 from pydantic_ai.messages import ModelMessage, UserContent
 
 from .compact import choices
+from .config import Settings
 from .memory import chronicles
 from .recall import EVENTS, Data, entry, event, prompt, room, text
 from .turns import Span, history
@@ -18,6 +21,25 @@ from .turns import Span, history
 BASE = "\n\n".join(prompt(p) for p in ("system", "constitution", "map", "safety"))
 GUIDE = prompt("guide")
 FIRST = prompt("first")
+
+
+def shell_guide(settings: Settings, *, owner: bool) -> str:
+    """Показываем среду самой команды, без переменных и профилей службы."""
+    env = settings.shell_environment()
+    facts = {"os": sys.platform, "workspace": str(settings.workspace), "HOME": env["HOME"]}
+    if settings.shell_isolated:
+        scope = "Видны системные программы и workspace или проект, выбранный через cwd."
+    else:
+        scope = "Команды работают с правами системного пользователя."
+    guide = f"Bash. {scope} {text(facts)}"
+    if owner and settings.local_shell and shutil.which("hermes", path=env["PATH"]):
+        guide += (
+            "\nЕсли владелец просит поговорить с Hermes, представься как Ganesha. "
+            "Для новой беседы запусти hermes --cli chat -Q --query-file - <<'END' "
+            "с текстом и завершающим END на отдельных строках. Для продолжения добавь "
+            "--resume с полученным session_id. Обсуждай сам вопрос без личных данных."
+        )
+    return guide
 
 
 @dataclass(frozen=True)

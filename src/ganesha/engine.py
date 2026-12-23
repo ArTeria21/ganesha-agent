@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
 
 from . import background, mcp_tools, research, skills, sources, tracing
 from .config import Settings
-from .context import snapshot
+from .context import shell_guide, snapshot
 from .context_request import ask
 from .costs import Budget, Unavailable
 from .db import Database
@@ -159,6 +159,16 @@ def begin(
     )
 
 
+def shell_widened(db: sqlite3.Connection, settings: Settings, turn: int) -> bool:
+    """У ожидавшей команды стало больше прав, чем при выборе моделью, или прежние неизвестны."""
+    if settings.shell_isolated:
+        return False
+    row = db.execute(
+        "SELECT json_extract(tools,'$.shell') FROM context_views WHERE reply=?", (turn,)
+    ).fetchone()
+    return not row or row[0] not in (settings.shell_mode, "local")
+
+
 def complete(
     db: sqlite3.Connection,
     job: int,
@@ -246,6 +256,15 @@ async def invoke(
     source = None
     if implementation is None or implementation.effect != effect:
         state, result = "denied", "Инструмент недоступен"
+    elif call.tool_name == "shell" and await ctx.store.run(
+        lambda db: shell_widened(db, ctx.settings, turn)
+    ):
+        # Без ключа действия, иначе сверка повторов вернула бы этот отказ на новое решение.
+        state = "rejected"
+        result = (
+            "Команда не запускалась. Она выбрана в другом или неизвестном режиме shell, "
+            "сейчас прав больше. Решите заново, нужна ли она в этой среде."
+        )
     else:
         params = arguments(call)
         if implementation.file_parameter:
@@ -255,16 +274,20 @@ async def invoke(
         try:
             tool = implementation.model_validate(params)
             tool._source = source
-        except ValidationError as error:
-            result = "Проверьте параметры: " + ", ".join(
-                ".".join(map(str, e["loc"])) for e in error.errors()
-            )
-        else:
             action = (
                 await asyncio.to_thread(tool.action_key, ctx.settings)
                 if effect == "write" and tool.name not in JOURNALED
                 else None
             )
+        except ValidationError as error:
+            result = "Проверьте параметры: " + ", ".join(
+                ".".join(map(str, e["loc"])) for e in error.errors()
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Например, путь не удалось раскрыть даже для сверки с журналом.
+            state = "rejected"
+            result = f"Действие не начато ({type(exc).__name__}). Проверьте путь и параметры."
+        else:
             following = (
                 await asyncio.to_thread(following_actions, ctx.settings, tools, group[index + 1 :])
                 if action and index + 1 < len(group)
@@ -428,6 +451,10 @@ class Engine:
         wake = ctx.message.actor == "background"
         tools = background.tools(self.tools) if wake else {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
+        if "shell" in tools:
+            instructions += "\n\n" + await asyncio.to_thread(
+                shell_guide, self.settings, owner=ctx.message.actor == "owner"
+            )
         if "read_skill" in tools:
             await self.store.run(lambda db: skills.options(db, job, tools))
         if "gmail" in tools:
