@@ -168,7 +168,7 @@ async def test_reading_job_keeps_words_and_names_rollback(settings: Settings) ->
         assert "исчезнет следующих редакций: 1." in shown
         await erase(db, "event:1")
         assert await statuses(db) == ["forgotten", "resolved"]
-        assert await latest(db, "identity") >= identity
+        assert await latest(db, "identity") == identity
         # Цитату в своей реплике владелец забывает отдельно.
         await erase(db, "event:2")
         assert await statuses(db) == ["forgotten", "forgotten"]
@@ -245,3 +245,38 @@ async def test_restore_counts_as_reading(settings: Settings) -> None:
         assert await statuses(db) == ["forgotten", "resolved"]
         assert not await latest(db, "knowledge/seen")
     assert MARK.encode() not in settings.database.read_bytes()
+
+
+async def test_overview_of_conversations_then_identity_edit(settings: Settings) -> None:
+    async with Database(settings.database, create=True) as db:
+        await db.run(lambda c: memory_files.start_files(c, settings.home))
+        for number in range(1, 11):
+            await say(db, f"Тема {number}", "local", session=number)
+        identity = await latest(db, "identity")
+        script = await work(
+            db,
+            settings,
+            "Что обсуждали?",
+            tool("search_memory", "s", limit=10),
+            tool(
+                "write_memory",
+                "w",
+                key="identity",
+                previous=identity,
+                body="Личность после обзора",
+                refs=[],
+            ),
+            final("Обзор"),
+        )
+        assert len(script.requests) == 3
+        (found,) = [r[0] for r in await db.rows("SELECT result FROM calls WHERE call_id='s'")]
+        assert '"event:3"' in found
+        shown = await preview(db, "event:3")
+        assert f"ВНИМАНИЕ: identity — станет текущей memo:{identity}" in shown
+        assert "Что обсуждали?" in shown.split("Реплики, которые останутся")[1]
+        await erase(db, "event:3")
+        assert await latest(db, "identity") == identity
+        assert not await db.rows("SELECT 1 FROM memories WHERE body='Личность после обзора'")
+        states = await statuses(db)
+        assert states[2] == "forgotten" and states[-1] == "resolved"
+        assert states.count("done") == 9
