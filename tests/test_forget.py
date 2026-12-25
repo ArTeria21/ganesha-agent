@@ -280,3 +280,36 @@ async def test_overview_of_conversations_then_identity_edit(settings: Settings) 
         states = await statuses(db)
         assert states[2] == "forgotten" and states[-1] == "resolved"
         assert states.count("done") == 9
+
+
+async def test_real_around_window(settings: Settings) -> None:
+    async with Database(settings.database, create=True) as db:
+        for words in ("Начало", f"Секрет {MARK}", "Конец"):
+            await say(db, words, "local", session=1)
+        await work(
+            db,
+            settings,
+            "Что было вокруг?",
+            tool("read_memory", "r", address="event:1", around=2),
+            tool(
+                "write_memory",
+                "w",
+                key="knowledge/around",
+                previous=0,
+                body=f"Увидено: {MARK}",
+                refs=["event:4"],
+            ),
+            final(MARK),
+        )
+        (found,) = [r[0] for r in await db.rows("SELECT result FROM calls WHERE call_id='r'")]
+        assert MARK in found and '"address":"event:2"' in found
+        assert await latest(db, "knowledge/around")
+        # Читали вокруг event:1, а забывают соседа: связь есть только в результате окна.
+        shown = await preview(db, "event:2")
+        assert "Что было вокруг?" in shown.split("Реплики, которые останутся")[1]
+        await erase(db, "event:2")
+        assert await statuses(db) == ["done", "forgotten", "done", "resolved"]
+        assert not await latest(db, "knowledge/around")
+        script = await work(db, settings, "Продолжим", final("Продолжаю"))
+        assert MARK not in repr(script.requests[0])
+    assert MARK.encode() not in settings.database.read_bytes()
