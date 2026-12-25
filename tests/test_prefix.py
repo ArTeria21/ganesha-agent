@@ -11,7 +11,13 @@ from typing import Any
 
 import httpx2
 import pytest
-from pydantic_ai.messages import ModelResponse, SystemPromptPart, ToolCallPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
 from test_direct import CODEX, stream
 from test_engine import Script, enqueue, final
@@ -29,6 +35,8 @@ from ganesha.memory_forms import Level
 from ganesha.projection import POINTERS, Projection
 from ganesha.recall import prompt
 from ganesha.routing import model_menu
+from ganesha.tools import ReadFile
+from ganesha.turns import decode
 
 ROOM = "telegram:100200300:5"
 FOREIGN = "Только прошлые события"
@@ -210,6 +218,7 @@ async def test_requests_of_one_answer_keep_prefix(settings: Settings, store: Dat
         await turn(router, store, "Прочитай файл")
     first, second = sent
     assert second.input[: len(first.input)] == first.input
+    assert second.headers["session-id"] == first.headers["session-id"]
 
 
 async def test_first_meeting_is_outside_data(settings: Settings, store: Database) -> None:
@@ -316,3 +325,37 @@ async def test_wake_agenda_is_fixed_in_its_header(settings: Settings, store: Dat
     agenda = first.header("Свободное время")["agenda"]
     assert agenda["kind"] == "wake" and agenda["now"]
     assert prompt("background") in first.stable and agenda["now"] not in first.stable
+
+
+async def test_cache_key_follows_conversation(settings: Settings, store: Database) -> None:
+    settings.background_model = settings.model
+    sent: list[Sent] = []
+    async with codex(settings, store, sent) as router:
+        await turn(router, store, "Раз")
+        await turn(router, store, "Новый разговор", session=9)
+        await turn(router, store, "Вернулись через /resume")
+        await turn(router, store, "Другая тема", route="telegram:100200300:6")
+    async with codex(settings, store, sent) as router:
+        job = await turn(router, store, "После перезапуска")
+        # Два запуска одного плана: у каждого своя session, ключ общий.
+        runs = [await enqueue(store, f"run{n}", "plan:1", "Повестка") for n in range(2)]
+        await store.execute("UPDATE inbox SET session=id,actor='background' WHERE id>?", job)
+        for number, tools in [(n, [ReadFile.definition()]) for n in runs] + [(job, [])]:
+            profile = "background" if number in runs else "chat"
+            model = await router.select(number, profile, settings.model)
+            await model.request([ModelRequest([UserPromptPart("Проверка")])], tools)
+    keys = [s.body.get("prompt_cache_key") for s in sent]
+    first, new, resumed, other, restarted, run, again, helper = keys
+    assert first and first == resumed == restarted
+    assert len({first, new, other, run}) == 4 and run == again
+    assert helper is None
+    # В сохранённый ответ ключ не попадает, digest считается по прежним байтам.
+    for row in await store.rows("SELECT * FROM turns"):
+        assert decode(row).conversation_id is None and b'conversation_id":"' not in row["response"]
+    installation = (await store.rows("SELECT installation FROM memory_state"))[0][0]
+    assert installation not in first and "100200300" not in first
+    for request, key in zip(sent[:-1], keys[:-1], strict=True):
+        assert request.body["store"] is False and "previous_response_id" not in request.body
+        assert {request.headers[h] for h in ("session-id", "thread-id", "x-client-request-id")} == {
+            key
+        }
