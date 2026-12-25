@@ -174,6 +174,8 @@ async def test_background_ranges_skip_mail_and_pages(settings: Settings, store: 
         """INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
            SELECT max(id),0,'m','gmail','read','done','' FROM turns"""
     )
+    # Правило «прочитать перед страницей» (D9) здесь не проверяется.
+    settings.shorten_answers = False
     ctx = await context(settings, store, "Перескажи", "writer")
     page = await tell(ctx, "page", body="Эпизод", refs=["event:5"])
     await tell(ctx, "accept", revision=page)
