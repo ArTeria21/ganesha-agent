@@ -1074,3 +1074,73 @@ async def test_unbound_failure_cannot_shadow_known_source(
     assert [
         d.document.data for d in wire.documents if isinstance(d.document, BufferedInputFile)
     ] == [b"other document"]
+
+
+@pytest.mark.parametrize("styled", [False, True])
+async def test_map_link_payload(settings: Settings, styled: bool) -> None:
+    url = "https://example.org/map"
+    link = f"[Открыть карту]({url})"
+    raw = f"### 🧭 Обзор\n**{link}**" if styled else link
+    wire = Wire()
+    async with Database(settings.database, create=True) as db:
+        await queue_answer(db, raw, 12)
+        await deliver(wire.bot, db, ADDRESS, ROUTE)
+    sent = wire.sent.get_nowait()
+    expected = "🧭 Обзор\nОткрыть карту" if styled else "Открыть карту"
+    spans: list[tuple[str, int, int, str | None]] = []
+    if styled:
+        spans.extend([("bold", 0, 8, None), ("bold", 9, 13, None)])
+    spans.append(("text_link", 9 if styled else 0, 13, url))
+    assert sent.parse_mode is None
+    assert (sent.text, sent.entities) == render(raw)
+    assert sent.text == expected
+    assert [(e.type, e.offset, e.length, e.url) for e in sent.entities or []] == spans
+
+
+def test_literal_headings_and_links() -> None:
+    raw = "### 🧭 Обзор\n**[Карта](https://example.org/map)**"
+    block = f"```md\n{raw}\n```"
+    assert render(block) == (block, [])
+    literal = r"\### Текст #метка \[карта](https://example.org)"
+    assert render(literal) == (literal, [])
+    for url in ("javascript:alert(1)", "https://user@example.org", "https://[bad"):
+        link = f"[карта]({url})"
+        text, entities = render(f"**{link}**")
+        assert text == link
+        assert [e.type for e in entities] == ["bold"]
+
+
+async def test_split_links_survive_retry_and_restart(settings: Settings) -> None:
+    wire = Wire()
+    wire.errors = [200, 429]
+    first_url = "https://example.org/A_(B)?x=1&y=2"
+    second_url = "https://example.org/B"
+    prefix = "я" * 4080 + "\n"
+    raw = prefix + f"🧭 **[Путь]({first_url}) и 🐾 [Цель]({second_url})**"
+    async with Database(settings.database, create=True) as db:
+        await queue_answer(db, raw, 12)
+        await deliver(wire.bot, db, ADDRESS, ROUTE)
+        assert await deliver(wire.bot, db, ADDRESS, ROUTE) == wire.retry_after
+        await db.execute("UPDATE outbox SET retry_at=0")
+    async with Database(settings.database) as db:
+        await db.run(recover)
+        await deliver(wire.bot, db, ADDRESS, ROUTE)
+    first, previous, second = [wire.sent.get_nowait() for _ in range(3)]
+    assert first.text == prefix and second.text == "🧭 Путь и 🐾 Цель"
+    assert previous.text == second.text and previous.entities == second.entities
+    assert [(e.type, e.extract_from(second.text), e.url) for e in second.entities or []] == [
+        ("bold", "Путь и 🐾 Цель", None),
+        ("text_link", "Путь", first_url),
+        ("text_link", "Цель", second_url),
+    ]
+
+
+def test_heading_keeps_code_literal_and_links_clickable() -> None:
+    link = "[Карта](https://example.org)"
+    text, spans = render(f"## `{link}` и **{link}**")
+    assert text == f"{link} и Карта"
+    assert [(e.type, e.extract_from(text)) for e in spans] == [
+        ("code", link),
+        ("bold", " и Карта"),
+        ("text_link", "Карта"),
+    ]
