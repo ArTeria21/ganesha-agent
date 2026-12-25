@@ -527,7 +527,9 @@ async def test_erasure_includes_explicit_restoration(settings: Settings, store: 
         ).direct,
     ).run(second)
     await erase(store, "event:1")
-    assert [r["status"] for r in await store.rows("SELECT status FROM inbox")] == ["forgotten"] * 2
+    # Явное восстановление — чтение: реплика владельца остаётся, ответ стирается.
+    statuses = [r["status"] for r in await store.rows("SELECT status FROM inbox ORDER BY id")]
+    assert statuses == ["forgotten", "resolved"]
     assert not await store.rows("SELECT * FROM context_views")
 
 
@@ -561,7 +563,7 @@ async def test_rejected_note_cannot_survive_source_erasure(
     await erase(store, "event:1")
     assert [r["status"] for r in await store.rows("SELECT status FROM inbox ORDER BY id")] == [
         "forgotten",
-        "forgotten",
+        "resolved",
         "done",
     ]
 

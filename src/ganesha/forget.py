@@ -15,14 +15,24 @@ from .recall import Data, index, read, text
 from .snapshots import file_refs
 from .tools import ToolFailure
 
+# Сила связи. HARD стирает задание целиком. READ (чтение прошлого) и SOFT (свёртка
+# и страница) оставляют реплику владельца, SOFT ещё и не трогает прочие заметки.
+HARD, READ, SOFT = 3, 2, 1
+STRENGTH = {"read_memory": READ, "search_memory": READ, "chronicle": SOFT}
+# Служебный ответ: сохранённая реплика не должна выглядеть невыполненным поручением.
+KEPT = "Ответ на это сообщение удалён по просьбе владельца. Выполнять заново не нужно."
 
-def links(db: sqlite3.Connection) -> dict[str, set[str]]:
+
+def links(db: sqlite3.Connection) -> dict[str, dict[str, int]]:
     """Замыкание лишь по явным связям. Подбор слов из пересказов здесь недопустим."""
-    graph: dict[str, set[str]] = defaultdict(set)
+    graph: dict[str, dict[str, int]] = defaultdict(dict)
+
+    def edge(a: str, b: str, strength: int = HARD) -> None:
+        graph[a][b] = max(graph[a].get(b, 0), strength)
 
     def join(a: str, b: str) -> None:
-        graph[a].add(b)
-        graph[b].add(a)
+        edge(a, b)
+        edge(b, a)
 
     for job, task, reply, media in db.execute(
         """SELECT id,task,json_extract(payload,'$.reply_to'),json_extract(payload,'$.reply_media')
@@ -31,12 +41,12 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
     ):
         for parent in (reply, media):
             if parent:
-                graph[f"event:{parent}"].add(f"event:{job}")
+                edge(f"event:{parent}", f"event:{job}")
         join(f"event:{task}", f"event:{job}")
         join(f"media:{job}", f"event:{job}")
         join(f"artifacts:{job}", f"event:{job}")
     for job, shown in db.execute("SELECT job,shown FROM decisions"):
-        graph[f"event:{shown}"].add(f"event:{job}")
+        edge(f"event:{shown}", f"event:{job}")
     for parent, job in db.execute(
         """SELECT a.job,b.job FROM skill_versions a JOIN skill_versions b ON b.parent=a.id
            UNION SELECT v.job,p.job FROM skill_versions v JOIN skill_bindings p
@@ -55,7 +65,7 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
            UNION SELECT run,reply FROM coding_notes WHERE reply IS NOT NULL
            UNION SELECT reply,run FROM coding_notes WHERE reply IS NOT NULL"""
     ):
-        graph[f"event:{parent}"].add(f"event:{job}")
+        edge(f"event:{parent}", f"event:{job}")
     for parent, job in db.execute(
         """SELECT j.value,t.job FROM calls c JOIN turns t ON t.id=c.turn,
            json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
@@ -66,26 +76,26 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
              OR (c.name='scheduled_jobs' AND j.key='run_job')
              OR (c.name IN ('coding_status','coding_control') AND j.key='coding_job'))"""
     ):
-        graph[f"event:{parent}"].add(f"event:{job}")
+        edge(f"event:{parent}", f"event:{job}")
     for source, job in db.execute("SELECT s.id,w.job FROM sources s JOIN web w ON w.id=s.request"):
         join(f"source:{source}", f"event:{job}")
     for rev, prior, job, refs in db.execute(
         "SELECT id,previous,job,refs FROM memories WHERE kind!='deleted'"
     ):
         if prior:
-            graph[f"memo:{prior}"].add(f"memo:{rev}")
+            edge(f"memo:{prior}", f"memo:{rev}")
         if job:
-            graph[f"event:{job}"].add(f"memo:{rev}")
+            edge(f"event:{job}", f"memo:{rev}")
         for ref in json.loads(refs):
-            graph[ref].add(f"memo:{rev}")
+            edge(ref, f"memo:{rev}")
     # Результат чтения мог остаться в нативном продолжении или в следующем ответе.
-    for ref, job in db.execute(
-        """SELECT j.value,t.job FROM calls c JOIN turns t ON t.id=c.turn,
+    for ref, job, name in db.execute(
+        """SELECT j.value,t.job,c.name FROM calls c JOIN turns t ON t.id=c.turn,
         json_tree(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END) j
         WHERE c.state='done' AND j.key='address' AND j.type='text'
         AND c.name IN ('read_memory','write_memory','search_memory','chronicle')"""
     ):
-        graph[ref].add(f"event:{job}")
+        edge(ref, f"event:{job}", STRENGTH.get(name, HARD))
     # Явные ссылки остаются и в аргументах отклонённого вызова.
     for turn, job, body in db.execute(
         """SELECT t.id,t.job,t.response FROM turns t WHERE length(t.response)>0 AND EXISTS (
@@ -111,7 +121,9 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                     continue
             if not isinstance(args, dict):
                 continue
+            strength = STRENGTH.get(name, HARD)
             if name == "compact_context":
+                strength = READ if args.get("action") == "restore" else SOFT
                 # Номер revision здесь относится к показу, не к заметке памяти.
                 groups = args.get("groups")
                 if isinstance(groups, list):
@@ -122,15 +134,15 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                              AND EXISTS (SELECT 1 FROM calls c WHERE c.turn=t.id)""",
                         (turn, json.dumps(groups), job),
                     ):
-                        graph[f"event:{origin}"].add(f"event:{job}")
+                        edge(f"event:{origin}", f"event:{job}", strength)
                 continue
             refs = args.get("refs")
             if isinstance(refs, list):
                 for ref in refs:
                     if isinstance(ref, str):
-                        graph[ref].add(f"event:{job}")
+                        edge(ref, f"event:{job}", strength)
             if isinstance(args.get("address"), str):
-                graph[args["address"]].add(f"event:{job}")
+                edge(args["address"], f"event:{job}", strength)
             for key, prefix in (
                 ("source", "source"),
                 ("number", "media"),
@@ -138,8 +150,52 @@ def links(db: sqlite3.Connection) -> dict[str, set[str]]:
                 ("previous", "memo"),
             ):
                 if isinstance(args.get(key), int):
-                    graph[f"{prefix}:{args[key]}"].add(f"event:{job}")
+                    edge(f"{prefix}:{args[key]}", f"event:{job}", strength)
     return graph
+
+
+def whole(db: sqlite3.Connection) -> set[str]:
+    """Задания с планами, файлами, поручениями и расширениями не стираются наполовину."""
+    return {
+        f"event:{job}"
+        for (job,) in db.execute(
+            """SELECT id FROM inbox WHERE actor!='owner'
+            UNION SELECT job FROM plan_inputs
+            UNION SELECT job FROM media
+            UNION SELECT t.job FROM calls c JOIN turns t ON t.id=c.turn
+                  WHERE c.name IN ('generate_image','attach_file')
+            UNION SELECT job FROM outbox WHERE kind='document'
+            UNION SELECT job FROM coding
+            UNION SELECT job FROM coding_notes
+            UNION SELECT reply FROM coding_notes WHERE reply IS NOT NULL
+            UNION SELECT job FROM delegations
+            UNION SELECT root FROM delegations
+            UNION SELECT job FROM skill_versions
+            UNION SELECT job FROM skill_bindings WHERE opened=1
+            UNION SELECT source FROM mcp_servers
+            UNION SELECT source FROM mcp_bindings
+            UNION SELECT job FROM mcp_bindings WHERE opened=1"""
+        )
+    }
+
+
+def reach(graph: dict[str, dict[str, int]], start: str, heavy: set[str]) -> dict[str, int]:
+    """Сила пути равна слабейшей связи на нём, сила узла — сильнейшему из путей."""
+    found: dict[str, int] = {}
+    todo: dict[int, list[str]] = {HARD: [start], READ: [], SOFT: []}
+    for level in (HARD, READ, SOFT):
+        while todo[level]:
+            key = todo[level].pop()
+            if key in found:
+                continue
+            found[key] = level
+            # Иначе задание с файлом потянуло бы свои заметки и цепочку identity.
+            if level == SOFT and key in heavy:
+                continue
+            for other, strength in graph.get(key, {}).items():
+                if level != SOFT or not other.startswith("memo:"):
+                    todo[min(level, strength)].append(other)
+    return found
 
 
 def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
@@ -158,14 +214,8 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
             read(db, address, None)
         except ToolFailure as e:
             raise RuntimeError(str(e)) from None
-    graph = links(db)
-    stack = [address]
-    seen = set()
-    while stack:
-        key = stack.pop()
-        if key not in seen:
-            seen.add(key)
-            stack.extend(graph[key] - seen)
+    heavy = whole(db)
+    seen = reach(links(db), address, heavy)
     jobs = sorted(int(k[6:]) for k in seen if k.startswith("event:"))
     revisions = sorted(int(k[5:]) for k in seen if k.startswith("memo:"))
     if db.execute(
@@ -212,6 +262,8 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
         "installation": installation,
         "sequence": seq + 1,
         "jobs": inputs,
+        # Старый код не знает этого списка и удалит больше, а не меньше.
+        "keep": [j for j in jobs if seen[f"event:{j}"] < HARD and f"event:{j}" not in heavy],
         "revisions": revisions,
         "source_end": max((int(k[7:]) for k in seen if k.startswith("source:")), default=0),
         "objects": files,
@@ -253,17 +305,19 @@ def remaining_skills(db: sqlite3.Connection, record: Data) -> dict[str, int]:
     return result
 
 
-def clear_progress(db: sqlite3.Connection) -> None:
+def clear_progress(db: sqlite3.Connection, keep: list[int] | None = None) -> None:
     # Карточки и ответы старых кнопок — производные данные. Не расширяем
     # граф удаления на чужие задания через служебные события и их ответы.
     controls = db.execute(
         """WITH erased AS (
-               SELECT DISTINCT task,route FROM inbox WHERE actor='owner' AND status='forgotten'
+               SELECT DISTINCT task,route FROM inbox WHERE actor='owner'
+                 AND (status='forgotten' OR id IN (SELECT value FROM json_each(?)))
            )
            SELECT id FROM inbox i WHERE actor='control' AND status!='forgotten' AND (
                (source='progress' AND (task,route) IN (SELECT task,route FROM erased))
                OR (external_id GLOB 'callback:*' AND (json_extract(payload,'$.text'),route)
-                   IN (SELECT 'progress:'||task,route FROM erased)))"""
+                   IN (SELECT 'progress:'||task,route FROM erased)))""",
+        (text(keep or []),),
     ).fetchall()
     for (job,) in controls:
         db.execute(
@@ -285,6 +339,7 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
 
     for name, version in remaining_skills(db, record).items():
         db.execute("UPDATE skills SET version=? WHERE skill=?", (version, name))
+    keep = set(record.get("keep", []))
     # Не удаляем ID входа, квитанции, состояния вызовов и хэши эффектов.
     for job, source, external, route, actor in record["jobs"]:
         # Резервная копия может быть старше самого входа. Защита от повтора нужна и тогда.
@@ -305,11 +360,17 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
             )
         elif tuple(prior) != (source, external):
             raise RuntimeError("Журнал удалений расходится с копией входов")
-        db.execute(
-            """UPDATE inbox SET payload=json_set(payload,'$.text',''),
-                    answer=NULL,status='forgotten' WHERE id=?""",
-            (job,),
-        )
+        if job in keep:
+            db.execute(
+                "UPDATE inbox SET status='resolved',answer=? WHERE id=? AND status!='forgotten'",
+                (KEPT, job),
+            )
+        else:
+            db.execute(
+                """UPDATE inbox SET payload=json_set(payload,'$.text',''),
+                        answer=NULL,status='forgotten' WHERE id=?""",
+                (job,),
+            )
         db.execute("UPDATE actions SET receipt=NULL WHERE job=?", (job,))
         db.execute(
             """UPDATE calls SET result='',target=NULL,requested=NULL
@@ -351,7 +412,7 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
         )
         db.execute("UPDATE web SET usage=NULL,refs=NULL,error=NULL WHERE job=?", (job,))
     if record["jobs"]:
-        clear_progress(db)
+        clear_progress(db, sorted(keep))
         # Ранее показанные заголовки диалогов могли содержать фрагмент удалённого.
         db.execute("""UPDATE outbox SET body='',markup=NULL, state=CASE state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE state END WHERE job IN
                     (SELECT id FROM inbox WHERE actor='control' AND (answer LIKE 'Выберите номер разговора%' OR json_extract(payload,'$.text') LIKE '/jobs%'))""")
@@ -401,17 +462,70 @@ def restore(db: sqlite3.Connection, path: Path) -> None:
         clear_progress(db)
 
 
+def title(db: sqlite3.Connection, job: int) -> str:
+    stamp, words = db.execute(
+        """SELECT datetime(coalesce(json_extract(i.payload,'$.sent_at'),i.received),'unixepoch'),
+             coalesce(nullif(trim(json_extract(i.payload,'$.text')),''),m.transcript,m.note,m.name,m.kind,'')
+             FROM inbox i LEFT JOIN media m ON m.job=i.id WHERE i.id=?""",
+        (job,),
+    ).fetchone()
+    return f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}"
+
+
+def rollback(db: sqlite3.Connection, revisions: list[int]) -> list[str]:
+    """Какая редакция постоянной памяти станет текущей после удаления."""
+    lines = []
+    gone = text(revisions)
+    for (name,) in db.execute(
+        """SELECT DISTINCT name FROM memories WHERE id IN (SELECT value FROM json_each(?))
+           AND kind IN ('identity','world','scratchpad','rule') ORDER BY name""",
+        (gone,),
+    ).fetchall():
+        left, first = db.execute(
+            """SELECT max(id) FILTER (WHERE id NOT IN (SELECT value FROM json_each(?2))),
+                      min(id) FILTER (WHERE id IN (SELECT value FROM json_each(?2)))
+               FROM memories WHERE name=?1""",
+            (name, gone),
+        ).fetchone()
+        (later,) = db.execute(
+            "SELECT count(*) FROM memories WHERE name=? AND id IN (SELECT value FROM json_each(?)) AND id>?",
+            (name, gone, left or 0),
+        ).fetchone()
+        now = f"станет текущей memo:{left}" if left else f"редакций не останется (с memo:{first})"
+        lines.append(f"ВНИМАНИЕ: {name} — {now}, исчезнет следующих редакций: {later}.")
+    return lines
+
+
+def unchecked(db: sqlite3.Connection, record: Data) -> list[str]:
+    """Заметки, которые остаются, хотя связаны с удаляемым: владелец проверяет их сам."""
+    jobs = text([j[0] for j in record["jobs"]])
+    rows = db.execute(
+        """SELECT id,name,body FROM memories m WHERE kind!='deleted'
+             AND id NOT IN (SELECT value FROM json_each(?1))
+             AND (job IN (SELECT value FROM json_each(?2))
+               OR EXISTS (SELECT 1 FROM json_each(m.refs) r JOIN sources s ON r.value='source:'||s.id
+                    JOIN web w ON w.id=s.request WHERE w.job IN (SELECT value FROM json_each(?2))))
+           ORDER BY id""",
+        (text(record["revisions"]), jobs),
+    )
+    return [f"memo:{i} · {name} · {body.partition(chr(10))[0][:60]!r}" for i, name, body in rows]
+
+
 def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str | None) -> str:
     record = plan(db, path, address)
-    lines = [f"К удалению заданий — {len(record['jobs'])}, редакций — {len(record['revisions'])}."]
-    for job, *_ in record["jobs"]:
-        stamp, words = db.execute(
-            """SELECT datetime(coalesce(json_extract(i.payload,'$.sent_at'),i.received),'unixepoch'),
-                 coalesce(nullif(trim(json_extract(i.payload,'$.text')),''),m.transcript,m.note,m.name,m.kind,'')
-                 FROM inbox i LEFT JOIN media m ON m.job=i.id WHERE i.id=?""",
-            (job,),
-        ).fetchone()
-        lines.append(f"event:{job} · {stamp} UTC · {' '.join(words.split())[:60]!r}")
+    keep = record["keep"]
+    lines = [
+        f"К удалению заданий — {len(record['jobs']) - len(keep)}, без ответа останется — {len(keep)}, "
+        f"редакций — {len(record['revisions'])}."
+    ]
+    lines.append("Реплики, которые исчезнут:")
+    lines += [title(db, job) for job, *_ in record["jobs"] if job not in keep]
+    if keep:
+        lines.append(
+            "Реплики, которые останутся без ответа. Проверьте, нет ли в них забываемого, "
+            "и при необходимости забудьте отдельно:"
+        )
+        lines += [title(db, job) for job in keep]
     for job, *_ in record["jobs"]:
         for (number,) in db.execute(
             "SELECT plan FROM plan_inputs JOIN plans ON id=plan WHERE job=? AND state!='deleted'",
@@ -432,6 +546,10 @@ def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str |
         lines.append(
             f"memo:{revision} · {key} · {kind} · {stamp} UTC · {body.partition(chr(10))[0][:60]!r}"
         )
+    lines += rollback(db, record["revisions"])
+    if left := unchecked(db, record):
+        lines.append("Не удалены, проверьте:")
+        lines += left
     if record["files"]:
         lines.append("Удаляются и рабочие Markdown-файлы этих заметок, включая правки без импорта.")
     token = sha256(text([record, lines]).encode()).hexdigest()[:16]

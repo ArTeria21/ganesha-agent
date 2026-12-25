@@ -318,7 +318,8 @@ async def test_removal_reaches_derivatives_files_restore_and_index(
     async with Database(settings.database) as db:
         await erase(db, "media:1")
         assert not file.exists() and not (await asyncio.to_thread(md.exists))
-        assert (await db.rows("SELECT status FROM inbox WHERE id=?", job))[0][0] == "forgotten"
+        # Читавшее задание сохраняет реплику владельца без ответа.
+        assert (await db.rows("SELECT status FROM inbox WHERE id=?", job))[0][0] == "resolved"
     for restore in (False, True):
         if restore:
             shutil.copyfile(backup, settings.database)
