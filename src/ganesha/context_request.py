@@ -4,12 +4,14 @@ import asyncio
 import json
 import math
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 
+from pydantic_ai.messages import ModelRequest, SystemPromptPart
 from pydantic_ai.tools import ToolDefinition
 
-from . import tracing
+from . import fold, tracing
 from .config import ModelLimits, Settings
 from .context import Snapshot
 from .costs import Unavailable
@@ -110,7 +112,13 @@ class Round:
         tools: dict[str, type[Tool]],
         view: Projection,
         measure: Meter,
+        *,
+        runs: Sequence[fold.Run] = (),
+        background: bool = False,
     ):
+        self.runs = list(runs)
+        self.background = background
+        self.tell = not model.startswith(fold.HIDDEN)
         self.snap = view.snap
         self.window = limits(settings, model, self.snap)
         self.active = bool(self.snap.previous)
@@ -118,6 +126,9 @@ class Round:
         self.working = settings.windows.get(model, ModelLimits()).working
         self.measure = measure
         self.view = view
+        # Старые результаты уступают и без нехватки места, формой F2.
+        old = {("F2", f"group:{turn}") for turn in fold.batched(self.snap)}
+        view.kept = replace(view.kept, selected=view.kept.selected | (old & view.changes.keys()))
         self.definitions = {n: t.definition() for n, t in tools.items()}
         self.pending = iter(PASSES)
         self.apply_notes = True
@@ -194,6 +205,26 @@ class Round:
                 self.apply_notes = False
                 size, content = before, original
         return Candidate(frame, outline, level, reply, tools, content, size, reason, rescue=rescue)
+
+    async def noted(self, chosen: Candidate) -> Candidate:
+        """Строка о цене добавляется к уже выбранному запросу и сама ничего не меняет.
+
+        Если с ней запрос не помещается, а без неё помещается, она не отправляется.
+        """
+        line = self.tell and fold.note(
+            self.snap,
+            chosen.content.groups,
+            chosen.estimated,
+            self.runs,
+            background=self.background,
+        )
+        if not line:
+            return chosen
+        said = ModelRequest([SystemPromptPart(line)])
+        content = replace(chosen.content, messages=[*chosen.content.messages, said])
+        size = await self.measure.size(content.messages, chosen.tools, chosen.reply)
+        sent = replace(chosen, content=content, size=size)
+        return chosen if sent.excess(self.active) and not chosen.excess(self.active) else sent
 
     async def compose(self, mode: str, outline: bool, reason: str) -> Candidate:
         frame = self.frame(mode)
@@ -319,6 +350,7 @@ class Round:
 
     async def retry(self, old: Candidate, error: Refusal) -> Candidate | None:
         """Один отказ разрешает одну отправку. Бесполезные проходы остаются локальными."""
+        self.tell = False
         if error.limit:
             if error.kind == "total":
                 self.window = replace(
@@ -451,10 +483,20 @@ async def ask(
     heard: tuple[int, ...],
 ) -> None:
     projection = await asyncio.to_thread(Projection, snap)
+    runs = await ctx.store.run(partial(fold.ranges, job=ctx.job))
     async with meter(model) as measure:
-        round_ = Round(ctx.settings, model.name, tools, projection, measure)
-        candidate = await round_.start()
+        round_ = Round(
+            ctx.settings,
+            model.name,
+            tools,
+            projection,
+            measure,
+            runs=runs,
+            background=ctx.message.actor == "background",
+        )
+        chosen = await round_.start()
         while True:
+            candidate = await round_.noted(chosen)
             excess = candidate.excess(round_.active)
             state = "unfit" if excess else "sending"
             view = await ctx.store.run(
@@ -520,10 +562,10 @@ async def ask(
                         )
                     )
                     return
-            retry = await round_.retry(candidate, error)
+            retry = await round_.retry(chosen, error)
             if not retry:
                 raise Unavailable(
                     "Модель отклонила размер. Сократить запрос дальше без потери "
                     "обязательных данных нельзя. Выберите большее окно или новую беседу."
                 ) from None
-            candidate = retry
+            chosen = retry
