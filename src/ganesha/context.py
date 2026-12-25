@@ -211,11 +211,13 @@ def capture(
                 latest = row["id"]
             local.append(f"event:{row['id']}")
             continue
-        if f"event:{row['id']}" not in covered:
+        told = f"event:{row['id']}" in covered
+        # Страница пересказывает ответы Ganesha, но слова владельца не заменяет.
+        if not told or row["actor"] == "owner":
             info = event(row)
             answer = info.pop("answer", None)
             others.append(info)
-            if answer:
+            if answer and not told:
                 others.append(
                     {
                         "address": "answer:" + info["address"],

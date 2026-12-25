@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
 from test_direct import CODEX, stream
 from test_engine import Script, enqueue, final
-from test_memory import context, remember, say
+from test_memory import context, remember, say, tell
 from test_schedule import START, advance, issue
 from test_telegram import bind
 
@@ -359,3 +359,23 @@ async def test_cache_key_follows_conversation(settings: Settings, store: Databas
         assert {request.headers[h] for h in ("session-id", "thread-id", "x-client-request-id")} == {
             key
         }
+
+
+async def test_page_keeps_owner_words_and_voice(settings: Settings, store: Database) -> None:
+    ticket = await say(store, "Купить билет на среду", "elsewhere", answer="Принято, среда")
+    voice = await say(store, "", "elsewhere", answer="Принято, пятница")
+    await store.execute(
+        "INSERT INTO media(job,kind,file_id,transcript) VALUES(?,'voice','f',?)",
+        voice,
+        "Поправка: не в среду, а в пятницу",
+    )
+    writer = await context(settings, store, "Запиши эпизод", "elsewhere")
+    refs = [f"event:{ticket}", f"event:{voice}"]
+    page = await tell(writer, "page", body="Страница о билете", refs=refs)
+    await tell(writer, "accept", revision=page)
+    sent: list[Sent] = []
+    async with codex(settings, store, sent) as router:
+        await turn(router, store, "Когда идём?")
+    for words in ("Купить билет на среду", "не в среду, а в пятницу", "Страница о билете"):
+        assert words in sent[0].stable
+    assert "Принято, пятница" not in sent[0].stable
