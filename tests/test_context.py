@@ -713,7 +713,7 @@ async def test_voice_notes_restored_if_they_fit_sdk_body(
     latest = await enqueue(store, "end", text="Теперь составь план.")
     settings.model = f"{provider}:new-model"
     settings.max_tokens = 1024
-    limit = room_for(6867)  # Описания хроники и памяти длиннее на ~100 токенов.
+    limit = room_for(6959)  # Описания хроники, памяти и поиска выросли.
     settings.windows = {settings.model: ModelLimits(total=limit)}
     setattr(settings, provider + "_api_key", SecretStr("offline-test"))
     snap = await store.run(
