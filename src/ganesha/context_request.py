@@ -204,19 +204,27 @@ class Round:
             if size.wire >= before.wire or size.raw > before.raw:
                 self.apply_notes = False
                 size, content = before, original
-        if self.tell and (
-            line := fold.note(
-                self.snap,
-                content.groups,
-                math.ceil(size.raw * frame.window.ratio),
-                self.runs,
-                background=self.background,
-            )
-        ):
-            said = ModelRequest([SystemPromptPart(line)])
-            content = replace(content, messages=[*content.messages, said])
-            size = await self.measure.size(content.messages, tools, reply)
         return Candidate(frame, outline, level, reply, tools, content, size, reason, rescue=rescue)
+
+    async def noted(self, chosen: Candidate) -> Candidate:
+        """Строка о цене добавляется к уже выбранному запросу и сама ничего не меняет.
+
+        Если с ней запрос не помещается, а без неё помещается, она не отправляется.
+        """
+        line = self.tell and fold.note(
+            self.snap,
+            chosen.content.groups,
+            chosen.estimated,
+            self.runs,
+            background=self.background,
+        )
+        if not line:
+            return chosen
+        said = ModelRequest([SystemPromptPart(line)])
+        content = replace(chosen.content, messages=[*chosen.content.messages, said])
+        size = await self.measure.size(content.messages, chosen.tools, chosen.reply)
+        sent = replace(chosen, content=content, size=size)
+        return chosen if sent.excess(self.active) and not chosen.excess(self.active) else sent
 
     async def compose(self, mode: str, outline: bool, reason: str) -> Candidate:
         frame = self.frame(mode)
@@ -486,8 +494,9 @@ async def ask(
             runs=runs,
             background=ctx.message.actor == "background",
         )
-        candidate = await round_.start()
+        chosen = await round_.start()
         while True:
+            candidate = await round_.noted(chosen)
             excess = candidate.excess(round_.active)
             state = "unfit" if excess else "sending"
             view = await ctx.store.run(
@@ -553,10 +562,10 @@ async def ask(
                         )
                     )
                     return
-            retry = await round_.retry(candidate, error)
+            retry = await round_.retry(chosen, error)
             if not retry:
                 raise Unavailable(
                     "Модель отклонила размер. Сократить запрос дальше без потери "
                     "обязательных данных нельзя. Выберите большее окно или новую беседу."
                 ) from None
-            candidate = retry
+            chosen = retry

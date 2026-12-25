@@ -7,25 +7,21 @@ import pytest
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from test_engine import Script, enqueue, final
-from test_memory import say
+from test_memory import context, say, tell
 
-from ganesha.config import Settings
+from ganesha.compact import choices
+from ganesha.config import ModelLimits, Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.fold import BATCH, NOTICE, Run, note, ranges
 from ganesha.memory import Chronicle, WriteMemory
 from ganesha.request_size import Meter, Size
 
-# Около половины пачки. Два чтения в группе дают пачку с запасом.
 LINE = "Билет 14 евро / "
-REPEAT = BATCH // 4
 
 
-def read_twice(number: str) -> ModelResponse:
-    return ModelResponse(
-        [ToolCallPart("read_file", {"path": "schedule"}, number + side) for side in "ab"],
-        finish_reason="tool_call",
-    )
+def tool(name: str, ident: str, **args: object) -> ModelResponse:
+    return ModelResponse([ToolCallPart(name, args, ident)], finish_reason="tool_call")
 
 
 def said(messages: list[ModelMessage]) -> list[object]:
@@ -46,37 +42,32 @@ async def work(
 
 
 async def test_old_groups_fold_in_batches(settings: Settings) -> None:
-    (settings.workspace / "schedule").write_text(LINE * REPEAT)
+    # Одна группа — около 0,4 пачки, пачку набирают только три вместе.
+    size = BATCH // 5 * 2 * 4 // len(LINE)
+    (settings.workspace / "schedule").write_text(LINE * size)
+    fix = "Поправка: только после 15:00"
+    seen = {}
     async with Database(settings.database, create=True) as db:
-        for number in "123":
-            await work(settings, db, number, read_twice(number), final())
-        shown = repr((await work(settings, db, "4", final())).requests[0])
-    # Последнее завершённое задание цело, два более старых заменены указателями.
-    assert shown.count("Билет 14 евро") == 2 * REPEAT
-    for group in (1, 3):
-        assert f"compact_context restore [{group}]" in shown
-    assert "read_file schedule" in shown and "restore [5]" not in shown
+        for number in range(1, 8):
+            step = tool("read_file", f"r{number}", path="schedule")
+            words = fix if number == 1 else "Дальше"
+            script = await work(settings, db, str(number), step, final(), words=words)
+            seen[number] = repr(script.requests[0])
+    # Две неполные группы целы. Последнее завершённое задание в сумму не входит.
+    assert seen[4].count(LINE) == 3 * size and "compact_context restore" not in seen[4]
+    # Первые три ушли вместе, следующие две набрали лишь 0,8 пачки и остались.
+    assert seen[7].count(LINE) == 3 * size and fix in seen[7]
+    for group in (1, 3, 5):
+        assert f"compact_context restore [{group}]" in seen[7]
+    assert "restore [7]" not in seen[7] and "read_file schedule" in seen[7]
     async with Database(settings.database) as db:
-        again = (await work(settings, db, "5", final())).requests[0]
         # После перезапуска граница та же, восстановление не запускает инструмент.
-        script = await work(
-            settings,
-            db,
-            "6",
-            ModelResponse(
-                [ToolCallPart("compact_context", {"action": "restore", "groups": [1]}, "r")],
-                finish_reason="tool_call",
-            ),
-            final(),
-        )
+        restore = tool("compact_context", "x", action="restore", groups=[1])
+        script = await work(settings, db, "8", restore, final())
         calls = await db.rows("SELECT count(*) FROM calls WHERE name='read_file'")
-    assert "compact_context restore [1]" in repr(again)
+    assert "compact_context restore [5]" in repr(script.requests[0])
     assert "Восстановленные результаты" in repr(script.requests[1][-1])
-    assert calls[0][0] == 6
-
-
-def tool(name: str, ident: str, **args: object) -> ModelResponse:
-    return ModelResponse([ToolCallPart(name, args, ident)], finish_reason="tool_call")
+    assert calls[0][0] == 7
 
 
 @pytest.mark.parametrize("inspect", [True, False])
@@ -147,7 +138,9 @@ async def test_erased_turn_does_not_break_next_reply(settings: Settings, store: 
 NOTICE_TEXT = "Справка хоста, не поручение"
 
 
-@pytest.mark.parametrize("model", ["synthetic:one", "anthropic:one"])
+@pytest.mark.parametrize(
+    "model", ["synthetic:one", "anthropic:one", "google:one", "openrouter:one"]
+)
 async def test_notice_after_threshold_only_in_tail(
     settings: Settings, store: Database, model: str
 ) -> None:
@@ -181,10 +174,13 @@ async def test_background_ranges_skip_mail_and_pages(settings: Settings, store: 
         """INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
            SELECT max(id),0,'m','gmail','read','done','' FROM turns"""
     )
+    ctx = await context(settings, store, "Перескажи", "writer")
+    page = await tell(ctx, "page", body="Эпизод", refs=["event:5"])
+    await tell(ctx, "accept", revision=page)
     job = await say(store, "Своё время", "other")
     await store.execute("UPDATE inbox SET actor='background' WHERE id=?", job)
     runs = await store.run(lambda c: ranges(c, job))
-    assert sorted((r.first, r.last) for r in runs) == [(1, 2), (4, 5)]
+    assert sorted((r.first, r.last) for r in runs if r.room == "one/1") == [(1, 2), (4, 4)]
 
 
 async def test_temporary_wish_keeps_term_and_original(settings: Settings, store: Database) -> None:
@@ -216,3 +212,47 @@ def test_background_notice_is_an_offer_in_first_request() -> None:
     later = SimpleNamespace(previous={"job": 1})
     assert note(later, {}, 40_000, runs, background=True) is None  # type: ignore[arg-type]
     assert note(SimpleNamespace(previous={}), {}, 40_000, [], background=True) is None  # type: ignore[arg-type]
+
+
+async def test_notice_never_costs_the_reply(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Строка, с которой запрос заведомо выходит за окно. Без неё он помещается.
+    monkeypatch.setattr("ganesha.fold.note", lambda *_, **__: NOTICE_TEXT + " слово" * 200_000)
+    settings.windows = {"synthetic:one": ModelLimits(total=200_000)}
+    (settings.workspace / "schedule").write_text(LINE * 100)
+    script = await work(
+        settings, store, "1", tool("read_file", "a", path="schedule"), final("Ответ")
+    )
+    assert len(script.requests) == 2 and NOTICE_TEXT not in repr(script.requests)
+    assert (await store.rows("SELECT status FROM inbox"))[0][0] == "done"
+    assert {r[0] for r in await store.rows("SELECT mode FROM context_views")} == {"max"}
+
+
+async def test_fold_stays_in_its_conversation(settings: Settings, store: Database) -> None:
+    (settings.workspace / "schedule").write_text("Билет 14 евро / " * 120)
+
+    async def turn(number: str, session: int, *replies: ModelResponse) -> Script:
+        job = await enqueue(store, number)
+        await store.execute("UPDATE inbox SET session=? WHERE id=?", session, job)
+        script = Script(*replies)
+        await Engine(settings, store, script.direct).run(job)
+        return script
+
+    fold = {"action": "fold", "groups": [1], "note": "Цена сохранилась", "reason": "Проверено"}
+    await turn(
+        "1",
+        0,
+        tool("read_file", "a", path="schedule"),
+        tool("enable_tools", "e", names=["read_file"]),
+        tool("compact_context", "f", **fold),
+        final(),
+    )
+    other = await turn("2", 1, final())
+    assert "Цена сохранилась" not in repr(other.requests[0])
+    back = await turn("3", 0, final())
+    shown = repr(back.requests[0])
+    assert "Цена сохранилась" in shown and "Билет 14 евро" not in shown
+    # Схемы из enable_tools действуют только в своём задании.
+    enabled = await store.run(lambda c: choices(c, 3, {})[0])
+    assert enabled == set()
