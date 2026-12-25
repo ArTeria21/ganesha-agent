@@ -514,12 +514,11 @@ def unchecked(db: sqlite3.Connection, record: Data) -> list[str]:
 def forget(db: sqlite3.Connection, path: Path, address: str, confirmation: str | None) -> str:
     record = plan(db, path, address)
     keep = record["keep"]
-    lines = [
-        f"К удалению заданий — {len(record['jobs']) - len(keep)}, без ответа останется — {len(keep)}, "
-        f"редакций — {len(record['revisions'])}."
-    ]
+    gone = [job for job, *_ in record["jobs"] if job not in keep]
+    head = f"К удалению заданий — {len(gone)}, без ответа останется — {len(keep)}"
+    lines = [f"{head}, редакций — {len(record['revisions'])}."]
     lines.append("Реплики, которые исчезнут:")
-    lines += [title(db, job) for job, *_ in record["jobs"] if job not in keep]
+    lines += [title(db, job) for job in gone]
     if keep:
         lines.append(
             "Реплики, которые останутся без ответа. Проверьте, нет ли в них забываемого, "
