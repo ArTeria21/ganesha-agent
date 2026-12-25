@@ -67,7 +67,7 @@ def inventory(view: sqlite3.Row) -> dict[str, Data]:
 
 
 class CompactContext(TransactionTool):
-    """inspect показывает группы и revision. Для fold укажи выбираемые groups, revision, краткую note с фактами и reason. Остальные сохранятся. restore и groups вернут оригиналы как данные без запуска инструментов."""
+    """inspect показывает группы. fold: groups, note с фактами и reason, можно без inspect. Действует всю беседу. restore вернёт оригиналы как данные без запуска инструментов."""
 
     name = "compact_context"
     effect: ClassVar[Literal["read", "write"]] = "read"
@@ -97,6 +97,7 @@ class CompactContext(TransactionTool):
             return text({"restore": self.groups})
         if not self.note.strip() or not self.reason.strip():
             raise ToolFailure("Сохрани существенные факты и основание замены.")
+        # Без осмотра сверяемся с тем видом, в ответ на который пришёл вызов.
         old = db.execute(
             """SELECT groups_json FROM context_views
                WHERE id=?1 AND job IN
@@ -104,7 +105,7 @@ class CompactContext(TransactionTool):
                   AND model=?3 AND state='done' """,
             (self.revision, ctx.job, view["model"]),
         ).fetchone()
-        previous = inventory(old) if old else {}
+        previous = inventory(old) if old else entries if self.revision is None else {}
         if any(
             previous.get(k) != entries[k] or entries[k]["form"] != "full" or entries[k]["protected"]
             for k in keys
@@ -131,22 +132,40 @@ class CompactContext(TransactionTool):
 def choices(
     db: sqlite3.Connection, task: int, previous: Data
 ) -> tuple[set[str], dict[int, str], set[int], set[int]]:
+    """Схемы действуют в задании, свёртка — во всей беседе, restore — в следующем запросе."""
     enabled: set[str] = set()
     notes: dict[int, str] = {}
     restore: set[int] = set()
     proposed: set[int] = set()
-    shown = json.loads(previous.get("groups_json", "{}"))
-    for name, value, latest in db.execute(
-        """SELECT c.name,c.result,t.id=(SELECT max(t2.id) FROM turns t2
-                JOIN inbox i2 ON i2.id=t2.job WHERE i2.task=i.task AND t2.problem IS NULL)
+    room = db.execute(
+        "SELECT route,session,actor,id FROM inbox WHERE task=? ORDER BY id DESC LIMIT 1", (task,)
+    ).fetchone()
+    if not room:
+        return enabled, notes, restore, proposed
+    # Принятая свёртка есть в последнем подтверждённом виде беседы. Заметка,
+    # отвергнутая сравнением размера, там осталась полной и не оживает.
+    last = db.execute(
+        """SELECT v.groups_json FROM context_views v JOIN inbox i ON i.id=v.job
+           WHERE i.route=? AND i.session=? AND i.actor=? AND i.id<=? AND v.state='done'
+           ORDER BY v.id DESC LIMIT 1""",
+        tuple(room),
+    ).fetchone()
+    shown = json.loads(last[0]) if last else {}
+    for name, value, own, latest in db.execute(
+        # У стёртых ответов problem заполнен, а result пуст.
+        """SELECT c.name,c.result,i.task=?5,t.id=(SELECT max(t2.id) FROM turns t2
+                JOIN inbox i2 ON i2.id=t2.job WHERE i2.task=?5 AND t2.problem IS NULL)
             FROM calls c JOIN turns t ON t.id=c.turn JOIN inbox i ON t.job=i.id
-            WHERE i.task=? AND c.name IN ('compact_context','enable_tools') AND c.state='done'
+            WHERE i.route=?1 AND i.session=?2 AND i.actor=?3 AND i.id<=?4
+              AND i.status!='forgotten' AND t.problem IS NULL
+              AND c.name IN ('compact_context','enable_tools') AND c.state='done'
             ORDER BY t.id,c.ordinal""",
-        (task,),
+        (*room, task),
     ):
         data = json.loads(value)
         if name == "enable_tools":
-            enabled.update(data["enabled"])
+            if own:
+                enabled.update(data["enabled"])
         else:
             for k, v in data.get("fold", {}).items():
                 if latest or shown.get(k, {}).get("form") == "note":
