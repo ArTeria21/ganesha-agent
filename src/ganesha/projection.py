@@ -159,7 +159,7 @@ class Projection:
             return
         k = key(span)
         self.prices[k] = price(data)
-        self._offer("F2", k, "room_emergency", {k: pointer(span.turn)})
+        self._offer("F2", k, "room_emergency", {k: pointer(span.turn, calls=response.tool_calls)})
 
     def _local(self) -> None:
         m = self.snap.memory

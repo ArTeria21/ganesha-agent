@@ -9,7 +9,7 @@ from functools import partial
 
 from pydantic_ai.tools import ToolDefinition
 
-from . import tracing
+from . import fold, tracing
 from .config import ModelLimits, Settings
 from .context import Snapshot
 from .costs import Unavailable
@@ -118,6 +118,9 @@ class Round:
         self.working = settings.windows.get(model, ModelLimits()).working
         self.measure = measure
         self.view = view
+        # Старые результаты уступают и без нехватки места, формой F2.
+        old = {("F2", f"group:{turn}") for turn in fold.batched(self.snap)}
+        view.kept = replace(view.kept, selected=view.kept.selected | (old & view.changes.keys()))
         self.definitions = {n: t.definition() for n, t in tools.items()}
         self.pending = iter(PASSES)
         self.apply_notes = True

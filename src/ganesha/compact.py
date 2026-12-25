@@ -2,12 +2,15 @@
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from typing import ClassVar, Literal
 
 from pydantic import Field
+from pydantic_ai.messages import ToolCallPart
 
 from .recall import Data, text
 from .tools import Context, ToolFailure, TransactionTool
+from .turns import arguments
 
 
 def current(db: sqlite3.Connection, ctx: Context) -> sqlite3.Row:
@@ -35,8 +38,21 @@ class EnableTools(TransactionTool):
         return text({"enabled": self.names})
 
 
-def pointer(group: int, note: str = "") -> str:
-    link = f"Группа {group} · compact_context restore [{group}]"
+# Что вызывали, чтобы модель могла решить, открывать ли оригинал.
+SHOWN = ("skill", "name", "path", "address", "url", "query", "command", "source", "number")
+
+
+def brief(call: ToolCallPart) -> str:
+    args = arguments(call)
+    keys = [k for k in SHOWN if k in args] or list(args)
+    # Без имён параметров: указатель стоит в тесном окне тоже.
+    values = " ".join(" ".join(str(args[k]).split())[:80] for k in keys[:2])
+    return f"{call.tool_name} {values}".strip()
+
+
+def pointer(group: int, note: str = "", calls: Sequence[ToolCallPart] = ()) -> str:
+    done = "; ".join(map(brief, calls))[:300]
+    link = f"Группа {group}{' · ' + done if done else ''} · compact_context restore [{group}]"
     return f"{link}\nМоя заметка о результатах (данные)\n{note}" if note else link
 
 
