@@ -210,7 +210,8 @@ async def test_fulltext_limit_scope_and_artifacts(settings: Settings, store: Dat
             await SearchMemory(query="научно-технический музей", exact=True).execute(last)
         )
         assert result["history"][0]["neighbors"] == ["event:1", "event:3"]
-        assert not json.loads(await SearchMemory(query="шёнбрнн").execute(last))["history"]
+        # Опечатка в окончании находится только мягкой попыткой и помечается.
+        assert json.loads(await SearchMemory(query="шёнбрнн").execute(last))["relaxed"]
         assert not json.loads(await SearchMemory(query="Инвентаризация").execute(other))[
             "knowledge"
         ]
