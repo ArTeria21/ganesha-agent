@@ -348,13 +348,14 @@ def current(db: sqlite3.Connection, job: int) -> list[int]:
     ]
 
 
-def options(db: sqlite3.Connection, job: int, tools: dict[str, type[Tool]]) -> str:
+def options(db: sqlite3.Connection, job: int, tools: dict[str, type[Tool]]) -> tuple[str, str]:
+    """Постоянная инструкция и отдельно текущие работы, они меняются между ответами."""
     if not order(request(db, job)):
         tools.pop("start_coding", None)
     active = current(db, job)
     if not active:
         tools.pop("coding_control", None)
-    return GUIDE + (f"\nСейчас в работе {active}." if active else "")
+    return GUIDE, f"Сейчас в работе {active}." if active else ""
 
 
 def notice(

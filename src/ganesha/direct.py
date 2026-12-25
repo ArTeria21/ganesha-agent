@@ -1,12 +1,16 @@
 """Адаптер одного запроса. Инструменты выполняет хост."""
 
 import asyncio
+import hmac
+import json
 import re
+import sqlite3
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx2
 from openai import AsyncOpenAI
@@ -286,6 +290,20 @@ def explain(exc: Exception) -> str:
     return f"Ошибка модели ({type(exc).__name__})."
 
 
+def cache_key(db: sqlite3.Connection, job: int) -> str | None:
+    """Ключ беседы, у фона ключ плана. Адресат и тема из него не восстанавливаются."""
+    row = db.execute(
+        "SELECT installation,route,session,actor FROM memory_state,inbox WHERE id=?", (job,)
+    ).fetchone()
+    if not row:
+        return None
+    installation, route, session, actor = row
+    # У каждого фонового запуска своя session, общий у них только план.
+    scope = [route, actor] if actor == "background" else [route, session, actor]
+    digest = hmac.digest(bytes.fromhex(installation), json.dumps(scope).encode(), "sha256")
+    return str(UUID(bytes=digest[:16]))
+
+
 @dataclass(frozen=True)
 class Request:
     name: str
@@ -294,6 +312,7 @@ class Request:
     settings: Settings
     job: int | None
     profile: str
+    key: str | None = None
 
     async def request(
         self, messages: list[ModelMessage], tools: list[ToolDefinition]
@@ -302,6 +321,9 @@ class Request:
             lambda db: reserve(db, self.settings, self.job, self.profile, self.name)
         )
         tracing.bill(self.store, number)
+        if self.key and tools:
+            # Только ход агента. SDK берёт из копии сообщения заголовки и prompt_cache_key.
+            messages = [*messages[:-1], replace(messages[-1], conversation_id=self.key)]
         try:
             response = await self.direct.request(messages, tools)
         except asyncio.CancelledError:
@@ -367,7 +389,11 @@ class Router(AsyncExitStack):
         async with self.lock:
             if route not in self.models:
                 self.models[route] = await self._open(provider, name, route)
-            return Request(route, self.models[route], self.store, self.settings, job, profile)
+            model = self.models[route]
+        key = None
+        if provider == "openai-codex" and job is not None:
+            key = await self.store.run(lambda db: cache_key(db, job))
+        return Request(route, model, self.store, self.settings, job, profile, key)
 
     async def _open(self, provider: str, name: str, route: str) -> Direct:
         if provider == "openai-codex":

@@ -91,7 +91,8 @@ def calendar(zone: str) -> Data:
     }
 
 
-def guide(db: sqlite3.Connection, job: int) -> str:
+def agenda(db: sqlite3.Connection, job: int) -> str:
+    """Часы и повестка действующего запуска. Постоянные правила отдельно в GUIDE."""
     from .scheduler import RUN
 
     run = db.execute(RUN + " WHERE r.job=? AND r.ended IS NULL", (job,)).fetchone()
@@ -138,7 +139,7 @@ def guide(db: sqlite3.Connection, job: int) -> str:
                 (run["cursor"], run["frontier"]),
             )
         ]
-    return GUIDE + "\n\n" + text(data)
+    return text(data)
 
 
 def normalize(value: str) -> str:

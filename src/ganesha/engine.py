@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
 
 from . import background, mcp_tools, research, skills, sources, tracing
 from .config import Settings
-from .context import shell_guide, snapshot
+from .context import appends, shell_guide, snapshot
 from .context_request import ask
 from .costs import Budget, Unavailable
 from .db import Database
@@ -453,6 +453,7 @@ class Engine:
         wake = ctx.message.actor == "background"
         tools = background.tools(self.tools) if wake else {t.name: t for t in self.tools}
         instructions = await research.guide(self.settings) if "open_source" in tools else ""
+        work = ""
         if "shell" in tools:
             # Без переменной HOME домашняя папка читается из базы пользователей системы.
             instructions += "\n\n" + await asyncio.to_thread(shell_guide, self.settings)
@@ -483,8 +484,8 @@ class Engine:
         if "coding_status" in tools:
             from .coding import options
 
-            coding_guide = await self.store.run(lambda db: options(db, job, tools))
-            instructions += "\n\n" + coding_guide
+            coding_guide, work = await self.store.run(lambda db: options(db, job, tools))
+            instructions += "\n\n" + coding_guide + (f"\n{work}" if work else "")
         if "improve_ganesha" in tools:
             from .evolution import GUIDE as evolution_guide
 
@@ -493,6 +494,7 @@ class Engine:
             await self.store.run(lambda db: mcp_tools.options(db, job, tools))
             instructions += "\n\n" + mcp_tools.GUIDE
         base = tools
+        agenda = ""
         attached: list[tuple[str, int]] = []
         now = datetime.now(ZoneInfo(self.settings.timezone))
         worker = asyncio.current_task()
@@ -540,8 +542,18 @@ class Engine:
                 if "read_skill" in tools
                 else ""
             )
+            rules = instructions
+            ordered = appends(model.name)
+            if ordered and work:
+                rules = rules.replace(f"\n{work}", "", 1)
             if wake:
-                guide += "\n\n" + await self.store.run(lambda db: background.guide(db, job))
+                # Проверяет действующий запуск перед каждым запросом.
+                pulse = await self.store.run(lambda db: background.agenda(db, job))
+                guide += "\n\n" + background.GUIDE
+                if ordered:
+                    agenda = agenda or pulse
+                else:
+                    guide += "\n\n" + pulse
             snap = await self.store.run(
                 partial(
                     snapshot,
@@ -549,7 +561,9 @@ class Engine:
                     model=model.name,
                     zone=self.settings.timezone,
                     now=now,
-                    instructions=(instructions + "\n\n" + guide).strip(),
+                    instructions=(rules + "\n\n" + guide).strip(),
+                    agenda=agenda,
+                    work=work,
                     media=media,
                     role="wake" if wake else "direct",
                 )
