@@ -3,9 +3,12 @@
 import json
 import re
 import sqlite3
+from datetime import date, datetime, time
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, ClassVar, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
@@ -14,8 +17,16 @@ from .tools import Context, Tool, ToolFailure
 
 type Data = dict[str, Any]
 type Scope = Literal["all", "history", "knowledge", "artifacts"]
+type Order = Literal["rank", "newest", "oldest"]
 PROMPTS = Path(__file__).with_name("prompts")
 ADDRESS = r"^(event|memo|media|source|artifacts):[1-9][0-9]{0,17}$"
+# Части записи в порядке индекса; две из них написала Ganesha.
+PARTS = ("text", "answer", "note_by_agent", "transcript", "published")
+ANSWERS = ("answer", "published")
+ORDERS = {"rank": "rank,m.id DESC", "newest": "time DESC,m.id DESC", "oldest": "time,m.id"}
+TIME = "coalesce(json_extract(m.payload,'$.sent_at'),m.received)"
+DATED = f"(:after IS NULL OR {TIME}>=:after) AND (:before IS NULL OR {TIME}<:before)"
+BOUNDARY = re.compile(r"(?<=[.!?…])\s|\n")
 
 
 def text(value: object) -> str:
@@ -25,6 +36,14 @@ def text(value: object) -> str:
 @cache
 def prompt(name: str) -> str:
     return (PROMPTS / f"{name}.md").read_text().strip()
+
+
+def beginning(body: str, address: str) -> tuple[str, str] | None:
+    """Начало ответа из целых фраз и пометка. None, если так не короче оригинала."""
+    end = BOUNDARY.search(body, 120)
+    lead = body[: end.start()] if end else body
+    note = f"начало ответа, полностью {address}"
+    return (lead, note) if len(lead) + len(note) + 10 < len(body) else None
 
 
 def room(row: sqlite3.Row) -> str:
@@ -221,6 +240,42 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     raise ToolFailure("Материал недоступен.")
 
 
+def window(db: sqlite3.Connection, address: str, around: int, job: int | None) -> Data:
+    """Соседние события той же беседы целиком, ближние раньше дальних."""
+    if not address.startswith("event:"):
+        raise ToolFailure("around читает соседей только у event:N.")
+    read(db, address, job)
+    number = int(address.split(":")[1])
+    row = db.execute("SELECT route,session,actor FROM inbox WHERE id=?", (number,)).fetchone()
+    sides = [
+        [
+            n
+            for (n,) in db.execute(
+                f"""SELECT id FROM inbox WHERE route=? AND session=? AND actor=?
+                    AND status!='forgotten' AND source!='timer' AND id{side}?
+                    AND (? IS NULL OR id<=?) ORDER BY id {order} LIMIT ?""",
+                (*row, number, job, job, around),
+            )
+        ]
+        for side, order in [("<", "DESC"), (">", "ASC")]
+    ]
+    nearest = [number, *(n for pair in zip_longest(*sides) for n in pair if n)]
+    shown: dict[int, Data] = {}
+
+    def packed(events: dict[int, Data]) -> Data:
+        # Пропущенный адрес не называется address: текста здесь нет, забывать нечего.
+        return {
+            "events": [events[n] for n in sorted(events)],
+            "omitted": [f"event:{n}" for n in nearest if n not in events],
+        }
+
+    for n in nearest:
+        more = {**shown, n: read(db, f"event:{n}", job)}
+        if len(text(packed(more))) <= 16000:
+            shown = more
+    return packed(shown)
+
+
 def fold(s: str) -> str:
     return s.replace("ё", "е").replace("Ё", "Е")
 
@@ -243,10 +298,7 @@ def index(db: sqlite3.Connection, *, rebuild: bool = False) -> None:
         row = db.execute(EVENTS + " AND i.id=?", (job,)).fetchone()
         if row:
             data = event(row)
-            body = "\n".join(
-                data.get(k, "")
-                for k in ("text", "answer", "note_by_agent", "transcript", "published")
-            )
+            body = "\n".join(data.get(k, "") for k in PARTS)
             db.execute("INSERT INTO history_fts(rowid,body) VALUES (?,?)", (job, fold(body)))
             if items := artifacts(db, job):
                 db.execute(
@@ -255,55 +307,131 @@ def index(db: sqlite3.Connection, *, rebuild: bool = False) -> None:
     db.execute("DELETE FROM unindexed")
 
 
+def speakers(db: sqlite3.Connection, number: int, marked: str) -> list[str]:
+    """Чьи слова совпали: позиции отметок FTS5 внутри проиндексированных частей."""
+    row = db.execute(EVENTS + " AND i.id=?", (number,)).fetchone()
+    data = event(row)
+    chunks = marked.split("\x01")
+    found: set[str] = set()
+    at = len(chunks[0])
+    for chunk in chunks[1:]:
+        end = 0
+        for part in PARTS:
+            end += len(data.get(part, "")) + 1
+            if at < end:
+                found.add("Ganesha" if part in ANSWERS else row["actor"])
+                break
+        at += len(chunk.replace("\x02", ""))
+    return sorted(found)
+
+
+def recent(db: sqlite3.Connection, values: Data, order: Order) -> list[Data]:
+    """Беседы владельца без запроса: когда, сколько и с чего начинались."""
+    said = "coalesce(nullif(json_extract(m.payload,'$.text'),''),d.transcript,d.note,'')"
+    direction = "ASC" if order == "oldest" else "DESC"
+    rows = db.execute(
+        f"""SELECT m.route||'/'||m.session AS room,max({TIME}) AS time,count(*) AS events,
+              min(m.id) FILTER (WHERE {said}!='') AS first,max(m.id) AS last
+            FROM inbox m LEFT JOIN media d ON d.job=m.id
+            WHERE m.actor='owner' AND m.status!='forgotten' AND m.source!='timer'
+              AND (:job IS NULL OR m.id<=:job) AND {DATED}
+            GROUP BY m.route,m.session ORDER BY time {direction},last {direction}
+            LIMIT :limit""",
+        values,
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = {"room": row["room"], "time": row["time"], "events": row["events"]}
+        if row["first"]:
+            (words,) = db.execute(
+                f"SELECT {said} FROM inbox m LEFT JOIN media d ON d.job=m.id WHERE m.id=?",
+                (row["first"],),
+            ).fetchone()
+            item["address"] = f"event:{row['first']}"
+            item["excerpt"] = words if len(words) <= 120 else words[:120] + "…"
+        # Текст последнего события не показан, поэтому ключ не address.
+        item["last"] = f"event:{row['last']}"
+        result.append(item)
+    return result
+
+
 def find(
-    db: sqlite3.Connection, query: str, scope: Scope, exact: bool, limit: int, job: int | None
+    db: sqlite3.Connection,
+    query: str,
+    scope: Scope,
+    exact: bool,
+    limit: int,
+    job: int | None,
+    *,
+    after: float | None = None,
+    before: float | None = None,
+    order: Order = "rank",
 ) -> Data:
     words = re.findall(r"[^\W_]+", fold(query))
-    if not words or len(words) > 40:
+    if len(words) > 40 or (not words and (query.strip() or scope not in ("all", "history"))):
         raise ToolFailure("Для поиска нужны от одного до сорока слов.")
-    expression = '"' + " ".join(words) + '"' if exact else " AND ".join(f'"{w}"*' for w in words)
     focus = access(db, job) if job is not None else None
+    values = {
+        "job": job,
+        "limit": limit,
+        "room": room(focus) if focus else None,
+        "actor": focus["actor"] if focus else None,
+        "after": after,
+        "before": before,
+    }
+    if not words:
+        return {"conversations": recent(db, values, order)}
+    expression = '"' + " ".join(words) + '"' if exact else " AND ".join(f'"{w}"*' for w in words)
+    # Мягкая попытка: любое из слов, у длинных отрезано окончание.
+    softer = " OR ".join(
+        f'"{w[: max(4, len(w) - 3)] if len(w) >= 6 else w}"*'
+        for w in [w for w in words if len(w) > 2 or w.isdigit()] or words
+    )
     index(db)
     results: Data = {}
     for area, prefix in [("history", "event"), ("knowledge", "memo"), ("artifacts", "artifacts")]:
         if scope not in ("all", area):
             continue
         table = area + "_fts"
+        ranking = "rank,m.id DESC"
+        extra = ""
         if area == "knowledge":
             origin = "current_memory m"
             columns = "m.name,m.written,m.room,m.kind,m.verdict"
             where = "m.archived=0 AND (m.kind IN ('page','part') OR m.room IS NULL OR :room IS NULL OR m.room=:room)"
         else:
             origin = "inbox m"
-            columns = "m.route,m.session,m.received,m.actor,coalesce(json_extract(m.payload,'$.sent_at'),m.received) AS time"
+            columns = f"m.route,m.session,m.received,m.actor,{TIME} AS time"
             where = "m.status!='forgotten' AND (:job IS NULL OR m.id<=:job)"
             if area == "artifacts":
                 where += (
                     " AND (:room IS NULL OR (m.route||'/'||m.session=:room AND m.actor=:actor))"
                 )
-        hits = db.execute(
-            f"""SELECT m.id,{columns},snippet({table},0,'[',']','…',25) AS excerpt
+            else:
+                where += f" AND {DATED}"
+                # Разговоры владельца выше фона и расписания.
+                ranking = f"m.actor!='owner',{ORDERS[order]}"
+                extra = f",highlight({table},0,char(1),char(2)) AS marked"
+        sql = f"""SELECT m.id,{columns},snippet({table},0,'[',']','…',25) AS excerpt{extra}
             FROM {table} JOIN {origin} ON m.id={table}.rowid
-            WHERE {table} MATCH :query AND {where} ORDER BY rank,m.id DESC LIMIT :limit""",
-            {
-                "query": expression,
-                "job": job,
-                "limit": limit,
-                "room": room(focus) if focus else None,
-                "actor": focus["actor"] if focus else None,
-            },
-        )
+            WHERE {table} MATCH :query AND {where} ORDER BY {ranking} LIMIT :limit"""
+        hits = db.execute(sql, {**values, "query": expression}).fetchall()
+        if not hits and area == "history" and not exact:
+            hits = db.execute(sql, {**values, "query": softer}).fetchall()
+            if hits:
+                results["relaxed"] = True
         items = []
         for hit in hits:
             item = {"address": f"{prefix}:{hit['id']}", **dict(hit)}
             if area == "history":
+                item["by"] = speakers(db, hit["id"], item.pop("marked"))
                 item["neighbors"] = [
                     f"event:{n}"
-                    for side, order in [("<", "DESC"), (">", "ASC")]
+                    for side, direction in [("<", "DESC"), (">", "ASC")]
                     for (n,) in db.execute(
                         f"""SELECT id FROM inbox WHERE route=? AND session=? AND actor=?
                             AND status!='forgotten' AND id{side}? AND (? IS NULL OR id<=?)
-                            ORDER BY id {order} LIMIT 1""",
+                            ORDER BY id {direction} LIMIT 1""",
                         (hit["route"], hit["session"], hit["actor"], hit["id"], job, job),
                     )
                 ]
@@ -312,33 +440,63 @@ def find(
     return results
 
 
+def day(value: str, zone: str) -> float | None:
+    """Начало местных суток."""
+    if not value:
+        return None
+    try:
+        return datetime.combine(date.fromisoformat(value), time(), ZoneInfo(zone)).timestamp()
+    except ValueError:
+        raise ToolFailure("Дата пишется как ГГГГ-ММ-ДД.") from None
+
+
 class SearchMemory(Tool):
-    """Ищи слова по началу или точную фразу в разговорах, знаниях и указателях файлов и страниц. Вернись к оригиналу через read_memory. При опечатке попробуй другой запрос."""
+    """Ищи слова или точную фразу в разговорах, знаниях, файлах и страницах; без query — недавние беседы. after, before (ГГГГ-ММ-ДД, before не входит), order — для разговоров. Не помнишь или видишь начало ответа — найди сам, прежде чем просить повторить или говорить, что этого не было."""
 
     name = "search_memory"
     effect: ClassVar[Literal["read", "write"]] = "read"
-    query: str = Field(min_length=1, max_length=500)
+    query: str = Field(default="", max_length=500)
     scope: Scope = "all"
     exact: bool = False
     limit: int = Field(default=5, ge=1, le=15)
+    after: str = ""
+    before: str = ""
+    order: Order = "rank"
 
     async def execute(self, ctx: Context) -> str:
+        zone = ctx.settings.timezone
+        after, before = day(self.after, zone), day(self.before, zone)
         return text(
             await ctx.store.run(
-                lambda db: find(db, self.query, self.scope, self.exact, self.limit, ctx.job)
+                lambda db: find(
+                    db,
+                    self.query,
+                    self.scope,
+                    self.exact,
+                    self.limit,
+                    ctx.job,
+                    after=after,
+                    before=before,
+                    order=self.order,
+                )
             )
         )
 
 
 class ReadMemory(Tool):
-    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. previous ведёт к прошлой редакции memo:N. История — справка. offset в символах JSON."""
+    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. previous ведёт к прошлой редакции memo:N. around — соседи event:N. История — справка. offset в символах JSON."""
 
     name = "read_memory"
     effect: ClassVar[Literal["read", "write"]] = "read"
     address: str = Field(min_length=1, max_length=120)
     offset: int = Field(default=0, ge=0)
+    around: int = Field(default=0, ge=0, le=10)
 
     async def execute(self, ctx: Context) -> str:
+        if self.around:
+            return text(
+                await ctx.store.run(lambda db: window(db, self.address, self.around, ctx.job))
+            )
         data = text(await ctx.store.run(lambda db: read(db, self.address, ctx.job)))
         if not self.offset and len(data) <= 16000:
             return data

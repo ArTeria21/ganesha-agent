@@ -13,7 +13,7 @@ from pydantic_ai.messages import ModelMessage, UserContent
 from .compact import choices
 from .config import Settings
 from .memory import chronicles
-from .recall import EVENTS, Data, entry, event, prompt, room, text
+from .recall import EVENTS, Data, beginning, entry, event, prompt, room, text
 from .turns import Span, history
 
 # Адаптация Ouroboros 7.13.3, см. prompts/LICENSE-Ouroboros и ADR 002.
@@ -24,6 +24,10 @@ OTHERS = "Другие беседы и работы. Только прошлые
 CATALOG = "Указатель знаний и проекты"
 # Дольше этого ждали в очереди или после перезапуска: заголовок называет и время начала.
 LATE = 300
+# Старые ответы из других бесед: столько токенов самых свежих остаётся целиком.
+FRESH = 8192
+# Ответ перед такой короткой репликой владельца тоже целый: иначе «да» теряет предмет.
+SHORT = 60
 
 
 def appends(model: str) -> bool:
@@ -40,6 +44,32 @@ def shell_guide(settings: Settings) -> str:
     else:
         scope = "Команды работают с правами системного пользователя."
     return f"Bash. {scope} {text(facts)}"
+
+
+def price(body: str) -> int:
+    return (len(text(body)) + 3) // 4 if body else 0
+
+
+def shorten(answers: list[Data], wanted: set[str]) -> None:
+    """Старые ответы оставить началом. Самый свежий целый всегда."""
+    total = 0
+    for number, reply in enumerate(reversed(answers)):
+        total += price(reply["text"])
+        if not number or total <= FRESH or reply["event"] in wanted:
+            continue
+        if cut := beginning(reply["text"], reply["event"]):
+            reply["text"], reply["cut"] = cut
+
+
+def shown(item: Data) -> str:
+    """Строка чужого события без точных повторов. Сама запись не меняется."""
+    repeated = set()
+    if item.get("received") == item.get("time"):
+        repeated.add("received")
+    # Комната и событие ответа уже названы в его адресе и в строке события прямо перед ним.
+    if item["address"].startswith("answer:"):
+        repeated |= {"room", "event"}
+    return text({k: v for k, v in item.items() if k not in repeated})
 
 
 @dataclass(frozen=True)
@@ -93,7 +123,7 @@ class Memory:
     def render(self, replacements: dict[str, str], *, outline: bool = False) -> Blocks:
         def line(item: Data) -> str:
             key = item["address"]
-            return replacements[key] if key in replacements else text(item)
+            return replacements[key] if key in replacements else shown(item)
 
         b = "\n".join(filter(None, [self.identity, *map(line, self.stories)]))
         c = "\n".join(
@@ -120,7 +150,7 @@ class Memory:
         """Ведущие элементы от редко меняющегося к частому. Время и адреса идут в заголовках."""
 
         def section(title: str, items: list[Data]) -> str:
-            lines = [replacements.get(i["address"], text(i)) for i in items]
+            lines = [replacements.get(i["address"], shown(i)) for i in items]
             body = "\n".join(filter(None, lines))
             return f"{title}\n{body}" if body else ""
 
@@ -151,6 +181,7 @@ def capture(
     ordered: bool = False,
     agenda: str = "",
     work: str = "",
+    shortened: bool = False,
 ) -> Memory:
     focus = db.execute("SELECT * FROM inbox WHERE id=?", (job,)).fetchone()
     if not focus or focus["actor"] not in ("owner", "background", "schedule"):
@@ -198,6 +229,10 @@ def capture(
     first = True
     latest = None
     current_inputs: set[int] = set()
+    # Чужие ответы по порядку, последний ответ каждой комнаты и ответы перед коротким «да».
+    answers: list[Data] = []
+    said: dict[str, str] = {}
+    wanted: set[str] = set()
     for row in db.execute(
         EVENTS + " AND i.id<=? AND (i.source!='background' OR i.id=?) ORDER BY i.id", (job, job)
     ):
@@ -212,21 +247,29 @@ def capture(
             local.append(f"event:{row['id']}")
             continue
         told = f"event:{row['id']}" in covered
+        info = event(row)
+        answer = info.pop("answer", None)
+        words = " ".join(info.get(k, "") for k in ("text", "note_by_agent", "transcript"))
+        if row["actor"] == "owner" and len(words.strip()) <= SHORT:
+            wanted.add(said.get(info["room"], ""))
+        said[info["room"]] = info["address"] if answer else ""
+        reply = {
+            "address": "answer:" + info["address"],
+            "room": info["room"],
+            "from": "Ganesha",
+            "event": info["address"],
+            "text": answer,
+        }
+        # Закрытые страницей тоже считаются: её принятие не разворачивает старые.
+        if answer:
+            answers.append(reply)
         # Страница пересказывает ответы Ganesha, но слова владельца не заменяет.
         if not told or row["actor"] == "owner":
-            info = event(row)
-            answer = info.pop("answer", None)
             others.append(info)
             if answer and not told:
-                others.append(
-                    {
-                        "address": "answer:" + info["address"],
-                        "room": info["room"],
-                        "from": "Ganesha",
-                        "event": info["address"],
-                        "text": answer,
-                    }
-                )
+                others.append(reply)
+    if shortened:
+        shorten(answers, wanted)
     if focus["actor"] == "owner" and not json.loads(focus["payload"]).get("reply_to"):
         for note in reversed(
             db.execute(
@@ -344,6 +387,7 @@ def snapshot(
     role: Literal["direct", "wake"] = "direct",
     agenda: str = "",
     work: str = "",
+    shortened: bool = False,
 ) -> Snapshot:
     memory = capture(
         db,
@@ -355,6 +399,7 @@ def snapshot(
         ordered=appends(model),
         agenda=agenda,
         work=work,
+        shortened=shortened,
     )
     spans: list[Span] = []
     messages, _ = history(db, job, model, media, spans=spans)

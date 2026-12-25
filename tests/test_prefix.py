@@ -212,7 +212,8 @@ async def test_new_foreign_event_stays_data_in_s(settings: Settings, store: Data
     )
     # Всё до изменившегося элемента чужих событий то же самое.
     assert changed > 0 and "Свежая чужая новость" in str(second.input[changed]["content"])
-    # Каталог стоит после чужих событий: он меняется реже, чем они дописываются.
+    # Каталог стоит после чужих событий: они крупные и только дописываются, а правка каталога
+    # перед ними заставила бы перечитать их целиком.
     (catalog,) = [
         i
         for i, m in enumerate(second.input)

@@ -169,6 +169,8 @@ class Settings(BaseSettings):
     album_wait: float = Field(default=0.8, ge=0, le=10)
     image_model: str | None = None
     timezone: str = "Europe/Vienna"
+    # False возвращает старые ответы из других бесед целиком.
+    shorten_answers: bool = True
     telegram_bot_token: SecretStr | None = None
     telegram_owner_id: int | None = Field(default=None, gt=0)
 
