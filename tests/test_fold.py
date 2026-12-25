@@ -7,7 +7,7 @@ import pytest
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from test_engine import Script, enqueue, final
-from test_memory import context, say, tell
+from test_memory import say
 
 from ganesha.compact import choices
 from ganesha.config import ModelLimits, Settings
@@ -174,11 +174,17 @@ async def test_background_ranges_skip_mail_and_pages(settings: Settings, store: 
         """INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
            SELECT max(id),0,'m','gmail','read','done','' FROM turns"""
     )
-    # Правило «прочитать перед страницей» (D9) здесь не проверяется.
-    settings.shorten_answers = False
-    ctx = await context(settings, store, "Перескажи", "writer")
-    page = await tell(ctx, "page", body="Эпизод", refs=["event:5"])
-    await tell(ctx, "accept", revision=page)
+    page = (await store.rows("SELECT coalesce(max(id),0)+1 FROM memories"))[0][0]
+    # Чужой ответ читается отдельным ходом до страницы.
+    await work(
+        settings,
+        store,
+        "w",
+        tool("read_memory", "r", address="event:5"),
+        tool("chronicle", "p", action="page", body="Эпизод", refs=["event:5"]),
+        tool("chronicle", "a", action="accept", revision=page),
+        final(),
+    )
     job = await say(store, "Своё время", "other")
     await store.execute("UPDATE inbox SET actor='background' WHERE id=?", job)
     runs = await store.run(lambda c: ranges(c, job))
