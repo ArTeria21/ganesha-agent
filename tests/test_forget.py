@@ -3,11 +3,13 @@
 import shutil
 import sqlite3
 
+import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from test_engine import Script, enqueue, final
 from test_memory import context, erase, say
 
 from ganesha import memory_files
+from ganesha.artifacts import prepare
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
@@ -21,11 +23,16 @@ def tool(name: str, ident: str, **args: object) -> ModelResponse:
     return ModelResponse([ToolCallPart(name, args, ident)], finish_reason="tool_call")
 
 
+async def cached(file_id: str, size: int | None) -> bytes:
+    raise AssertionError("Файл уже в хранилище")
+
+
 async def work(db: Database, settings: Settings, words: str, *replies: ModelResponse) -> Script:
     script = Script(*replies)
     number = str((await db.rows("SELECT count(*)+1 FROM inbox"))[0][0])
     job = await enqueue(db, number, text=words)
-    await Engine(settings, db, script.direct).run(job)
+    # С загрузчиком движок кладёт в запрос и вложения беседы.
+    await Engine(settings, db, script.direct, download=cached).run(job)
     return script
 
 
@@ -313,3 +320,54 @@ async def test_real_around_window(settings: Settings) -> None:
         script = await work(db, settings, "Продолжим", final("Продолжаю"))
         assert MARK not in repr(script.requests[0])
     assert MARK.encode() not in settings.database.read_bytes()
+
+
+@pytest.mark.parametrize(("mode", "column"), [("stt", "transcript"), ("native", "note")])
+async def test_voice_replica_is_owner_words_not_a_file(
+    settings: Settings, mode: str, column: str
+) -> None:
+    said = "Только после пятнадцати"
+    state = settings.database.parent
+    voice = prepare(state, "voice.ogg", b"private")
+    file = state / "objects" / voice.digest
+    backup = settings.database.with_suffix(".old")
+
+    async def check(db: Database) -> None:
+        assert await statuses(db) == ["forgotten", "resolved"] + ["done"] * (
+            len(await statuses(db)) - 2
+        )
+        (row,) = await db.rows(f"SELECT {column} FROM media WHERE job=2")
+        assert row[0] == said and file.exists()
+        ctx = await context(settings, db, "Найди", "local")
+        assert "event:2" in await SearchMemory(query="пятнадцати").execute(ctx)
+        script = await work(db, settings, "Продолжим", final("Продолжаю"))
+        request = repr(script.requests[0])
+        assert said in request and MARK not in request
+
+    async with Database(settings.database, create=True) as db:
+        await say(db, f"Секрет {MARK}", "local", session=0)
+        await work(db, settings, "", tool("read_memory", "r", address="event:1"), final(MARK))
+        await db.execute(
+            f"""INSERT INTO media(job,kind,file_id,artifact,mode,mime,seconds,{column})
+                VALUES (2,'voice','x',?,?,'audio/ogg',3,?)""",
+            voice.model_dump_json(),
+            mode,
+            said,
+        )
+    shutil.copyfile(settings.database, backup)
+    async with Database(settings.database) as db:
+        assert said in (await preview(db, "event:1")).split("Реплики, которые останутся")[1]
+        await erase(db, "event:1")
+    for restored in (False, True):
+        if restored:
+            shutil.copyfile(backup, settings.database)
+        async with Database(settings.database, create=True) as db:
+            await check(db)
+        assert MARK.encode() not in settings.database.read_bytes()
+    # Прямое забывание самой голосовой реплики стирает всё.
+    async with Database(settings.database) as db:
+        await erase(db, "event:2")
+        assert (await statuses(db))[:2] == ["forgotten", "forgotten"]
+        assert not await db.rows("SELECT 1 FROM media WHERE job=2")
+        assert not file.exists()
+    assert said.encode() not in settings.database.read_bytes()

@@ -161,7 +161,7 @@ def whole(db: sqlite3.Connection) -> set[str]:
         for (job,) in db.execute(
             """SELECT id FROM inbox WHERE actor!='owner'
             UNION SELECT job FROM plan_inputs
-            UNION SELECT job FROM media
+            UNION SELECT job FROM media WHERE kind!='voice'
             UNION SELECT t.job FROM calls c JOIN turns t ON t.id=c.turn
                   WHERE c.name IN ('generate_image','attach_file')
             UNION SELECT job FROM outbox WHERE kind='document'
@@ -405,7 +405,9 @@ def apply(db: sqlite3.Connection, path: Path, record: Data) -> None:
                    OR reply IN (SELECT id FROM turns WHERE job=?1)""",
             (job,),
         )
-        db.execute("DELETE FROM media WHERE job=?", (job,))
+        # Голос сохранённой реплики — слова владельца, а не файл задания.
+        if job not in keep:
+            db.execute("DELETE FROM media WHERE job=?", (job,))
         db.execute("DELETE FROM research WHERE task=?", (job,))
         db.execute(
             "UPDATE sources SET data='{}' WHERE request IN (SELECT id FROM web WHERE job=?)", (job,)
