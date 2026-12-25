@@ -1,7 +1,7 @@
 """Синтетический замер входа и кеша. Сети и живой модели нет, pytest файл не собирает.
 
 python tests/context_bench.py aeb13ee [SHA или папка с src …]     без аргументов HEAD
-PYTHONPATH=<ревизия>/src python tests/context_bench.py --worker raw|pages     один прогон, JSON
+PYTHONPATH=<ревизия>/src python tests/context_bench.py --worker raw|pages|triple     один прогон, JSON
 
 Настоящий Engine и SDK собирают HTTP-тело, подменены ответ модели и часы. Форма истории взята
 из трейсов (R-TRACE, раздел 6), тексты случайные. Токены — ОЦЕНКА по знакам, а не счёт провайдера.
@@ -10,7 +10,8 @@ PYTHONPATH=<ревизия>/src python tests/context_bench.py --worker raw|pages
 подписке не подтверждена. Цена последняя, в обычных входных токенах публичного API (чтение 0,05,
 запись 1,25). Это не списание лимита подписки.
 
-Если в ревизии есть настройка shorten_answers (D8), она измеряется вторым вариантом «+D8».
+Если в ревизии есть настройка shorten_answers (D8), измеряются оба значения, True с пометкой «+D8».
+Режим pages добавляет принятые страницы хроники, triple — втрое больше чужих бесед для /new.
 """
 
 import asyncio
@@ -77,6 +78,16 @@ FACTS = {
     "«да»": (ASKED, AGREED),
     "«да» тут": (ASKED_HERE, AGREED_HERE),
     "приманка": (BAIT,),
+}
+# Запросы своими словами, с другой формой или лишним словом.
+QUERIES = {
+    "начало": "мосты набережная",
+    "поправка": "время встречи с Верой",
+    "желание": "острая лапша",
+    "обещание": "обещал список мостов",
+    "обещание тут": "проверка парома в субботу",
+    "«да»": "столик на имя Орлова",
+    "«да» тут": "билет на утренний поезд 07:12",
 }
 STATES = ("дословно", "адрес", "ПОТЕРЯН")
 
@@ -262,7 +273,7 @@ def stream(body: Data, number: int, reply: str | list[Call], used: int) -> str:
 
 
 class Agent:
-    """Отвечает по сценарию. Если нужный старый результат не виден, сначала открывает группу."""
+    """Отвечает по сценарию. Если нужный факт не виден, сначала открывает группу или событие."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -275,6 +286,8 @@ class Agent:
         self.number = 0
         self.rows: list[Data] = []
         self.body: Data = {}
+        self.starts: dict[str, Data] = {}
+        self.events: dict[str, int] = {}
 
     def expect(self, plan: list[Step], need: str = "") -> None:
         self.plan, self.need, self.tried, self.first = plan, need, False, True
@@ -283,6 +296,7 @@ class Agent:
         clock.now += 8
         self.number += 1
         self.body = body
+        self.starts.setdefault(self.scenario, body)
         model = "chat" if body["model"] in CHAT else "wake"
         row = self.cache.measure(model, body)
         row |= {"scenario": self.scenario, "role": model, "first": self.first, "restore": False}
@@ -294,12 +308,16 @@ class Agent:
             if not seen and not self.tried:
                 self.tried = True
                 found = db.execute(
-                    """SELECT turn FROM calls WHERE result LIKE '%'||?||'%'
-                       AND name!='compact_context' ORDER BY turn LIMIT 1""",
+                    """SELECT c.turn FROM calls c JOIN turns t ON t.id=c.turn
+                       JOIN inbox i ON i.id=t.job JOIN routes r USING(route,session)
+                       WHERE i.route='local' AND c.result LIKE '%'||?||'%'
+                       AND c.name!='compact_context' ORDER BY c.turn LIMIT 1""",
                     (self.need,),
                 ).fetchone()
-                assert found, "Синтетический факт не записан"
-                reply = [("compact_context", {"action": "restore", "groups": [found["turn"]]})]
+                if found:
+                    reply = [("compact_context", {"action": "restore", "groups": [found["turn"]]})]
+                else:
+                    reply = [("read_memory", {"address": f"event:{self.events[self.need]}"})]
                 row["restore"] = True
             else:
                 reply = []
@@ -372,7 +390,7 @@ def toolset(settings: Any) -> tuple[Any, ...]:
 
 
 class Bench:
-    def __init__(self, home: Path, pages: bool):
+    def __init__(self, home: Path, mode: str):
         from ganesha.config import Settings
 
         self.settings = Settings(
@@ -383,11 +401,13 @@ class Bench:
             parallel_api_key="synthetic",  # type: ignore[arg-type]
         )
         self.settings.prepare()
-        self.pages = pages
+        self.pages = mode == "pages"
+        self.size = 3 if mode == "triple" else 1
         self.words = Words(SEED)
         self.agent = Agent(self.settings.database)
         self.facts: dict[str, dict[str, str]] = {}
-        self.events: dict[str, int] = {}
+        self.events = self.agent.events
+        self.sessions: Data = {}
         self.engine: Any = None
         self.store: Any = None
 
@@ -403,7 +423,7 @@ class Bench:
         words = self.words
         records: list[tuple[int, str, str, str]] = []
         for topic, size in enumerate(TOPICS):
-            for _ in range(max(1, round(size * 138 / 259))):
+            for _ in range(self.size * max(1, round(size * 138 / 259))):
                 note = words.text(words.size(NOTE)) if words.random.random() < 76 / 138 else ""
                 said = "" if note else words.text(max(20, words.size(SPEECH)))
                 answer = words.text(words.size(ANSWER)) if words.random.random() < 121 / 138 else ""
@@ -580,13 +600,65 @@ class Bench:
             result = {name: STATES[max(map(state, facts))] for name, facts in FACTS.items()}
         db.close()
         for name, facts in FACTS.items():
-            # Согласие вдали от вопроса относится неизвестно к чему.
+            # Вопрос вдали от согласия связан с ним только адресом события.
             whole = len(facts) == 2 and result[name] == STATES[0]
             if whole and not 0 < view.index(facts[1]) - view.index(facts[0]) < 1500:
-                result[name] = "ОТОРВАН ОТ ВОПРОСА"
+                result[name] = STATES[1]
         if any(BAIT in v for kind, v in items if kind == "user"):
             result["приманка"] = "КАК ВВОД ВЛАДЕЛЬЦА"
         self.facts[self.agent.scenario] = result
+
+    async def opening(self) -> None:
+        """Состав первого запроса новой беседы и поиск того, что в ней не видно."""
+        items = elements(self.agent.starts["/new"])
+        view = "\n".join(v for _, v in items)
+        rows = await self.store.rows(
+            """SELECT i.payload,i.answer,m.note FROM inbox i LEFT JOIN media m ON m.job=i.id
+               WHERE i.actor='owner' AND i.status='done'
+                 AND i.session!=(SELECT session FROM routes WHERE route='local')"""
+        )
+        parts = {"вход": sum(tokens(*item) for item in items), "схемы": tokens(*items[0])}
+        for name, texts in (
+            ("слова владельца", [t for r in rows for t in (json.loads(r[0])["text"], r[2])]),
+            ("ответы целиком", [r[1] for r in rows]),
+        ):
+            shown = [t for t in texts if t and json.dumps(t, ensure_ascii=False)[1:-1] in view]
+            parts[name] = sum(tokens("system", t) for t in shown)
+        parts["прочее"] = 2 * parts["вход"] - sum(parts.values())
+        self.sessions = {"parts": parts, "search": await self.search()}
+
+    async def search(self) -> str:
+        from ganesha.inbox import Input
+        from ganesha.recall import SearchMemory, read
+        from ganesha.tools import Context, ToolFailure
+
+        if "after" not in SearchMemory.model_fields:
+            return "не проверялось, в ревизии нет поиска по беседам (D9)"
+        job, payload = (
+            await self.store.rows(
+                "SELECT id,payload FROM inbox WHERE actor='owner' ORDER BY id DESC LIMIT 1"
+            )
+        )[0]
+        ctx = Context(self.settings, self.store, job, Input.model_validate_json(payload))
+        result = []
+        for name, query in QUERIES.items():
+            fact = FACTS[name][0]
+            outcome = "НЕ НАЙДЕН"
+            try:
+                found = await SearchMemory.model_validate({"query": query}).execute(ctx)
+            except ToolFailure:
+                found = ""
+            if fact in found:
+                outcome = "1 вызов"
+            else:
+                hits = dict.fromkeys(re.findall(r'"address":\s*"(event:\d+)"', found))
+                for place, address in enumerate(hits, 1):
+                    record = await self.store.run(lambda db, a=address: read(db, a, job))
+                    if fact in json.dumps(record, ensure_ascii=False):
+                        outcome = f"2 вызова, место {place}"
+                        break
+            result.append(f"{name} — {outcome}")
+        return "; ".join(result)
 
 
 # ---------------------------------------------------------------- сценарии
@@ -760,6 +832,12 @@ async def looked_up(bench: Bench) -> None:
         await bench.turn(bench.words.text(90), [bench.words.text(1800)], need=f"Метка {4800 + i}.")
 
 
+async def answers(bench: Bench) -> None:
+    """Нужны слова из старых ответов другой беседы. Последний вопрос повторяет первый."""
+    for need in (PROMISE, ASKED, PROMISE):
+        await bench.turn(bench.words.text(90), [bench.words.text(1800)], need=need)
+
+
 SCENARIOS: dict[str, Callable[[Bench], Any]] = {
     "пауза 10 мин": lambda b: paused(b, 10),
     "пауза 45 мин": lambda b: paused(b, 45),
@@ -769,10 +847,11 @@ SCENARIOS: dict[str, Callable[[Bench], Any]] = {
     "24 группы подряд": long_task,
     "письмо": letter,
     "старые результаты": looked_up,
+    "старые ответы": answers,
 }
 
 
-async def worker(pages: bool) -> Data:
+async def worker(mode: str) -> Data:
     freeze()
     import httpx2
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
@@ -782,7 +861,7 @@ async def worker(pages: bool) -> Data:
     from ganesha.engine import Engine
 
     root = Path.cwd()
-    bench = Bench(root / "home", pages)
+    bench = Bench(root / "home", mode)
 
     def provider(credential_source: Any, **options: Any) -> OpenAICodexProvider:
         def reply(request: httpx2.Request) -> httpx2.Response:
@@ -804,6 +883,8 @@ async def worker(pages: bool) -> Data:
                     await bench.seed()
                 await scenario(bench)
                 bench.check()
+                if scenario is renewed:
+                    await bench.opening()
 
     await play(conversation, create=True)
     # Каждый сценарий продолжает одну и ту же беседу с теми же часами и кешем.
@@ -811,6 +892,8 @@ async def worker(pages: bool) -> Data:
     agent = bench.agent
     state = (clock.now, dict(agent.cache.alive), dict(agent.cache.last), agent.number)
     for name, scenario in SCENARIOS.items():
+        if mode == "triple" and scenario is not renewed:
+            continue
         shutil.rmtree(bench.settings.home)
         shutil.copytree(root / "saved", bench.settings.home, symlinks=True)
         clock.now, agent.cache.alive, agent.cache.last, agent.number = (
@@ -822,7 +905,7 @@ async def worker(pages: bool) -> Data:
         bench.words = Words(SEED + 1)
         agent.scenario = name
         await play(scenario)
-    return {"rows": agent.rows, "facts": bench.facts}
+    return {"rows": agent.rows, "facts": bench.facts, "session": bench.sessions}
 
 
 # ---------------------------------------------------------------- сравнение ревизий
@@ -883,6 +966,29 @@ def report(name: str, mode: str, data: Data) -> None:
     show("ИТОГО", rows)
 
 
+def short(name: str) -> str:
+    bare, _, option = name.partition("+")
+    return (bare[-10:] if "/" in bare else bare[:10]) + option.rjust(3)
+
+
+def openings(results: list[tuple[str, str, Data]]) -> None:
+    print("\n=== Первый запрос после /new, тыс. токенов. ×3 — втрое больше чужих бесед")
+    owner: dict[str, float] = {}
+    for name, mode, data in results:
+        label = {"raw": "×1", "pages": "×1 страницы", "triple": "×3"}[mode]
+        parts = data["session"]["parts"]
+        print(
+            f"{short(name):<14}{label:<12}"
+            + "  ".join(f"{k} {v / 1000:.1f}" for k, v in parts.items())
+        )
+        if mode == "raw":
+            owner[name] = parts["слова владельца"]
+        if mode == "triple":
+            growth = parts["слова владельца"] - owner[name]
+            print(f"{'':<14}рост слов владельца {growth / 1000:+.1f}")
+        print(f"{'':<14}поиск: {data['session']['search']}")
+
+
 def brief(results: list[tuple[str, str, Data]]) -> None:
     """Одна строка на ревизию и сценарий."""
     print("\n=== Кратко: вход в тыс. токенов, доля от первой ревизии, факты в последнем запросе")
@@ -903,10 +1009,8 @@ def brief(results: list[tuple[str, str, Data]]) -> None:
                 )
                 if missing := sum(r["missing"] for r in rows):
                     facts += f"; restore НЕ ПОКАЗАЛ результат, запросов {missing}"
-                bare, _, option = name.partition("+")
-                short = (bare[-10:] if "/" in bare else bare[:10]) + option.rjust(3)
                 print(
-                    f"{short:<14}{mode:<6}{scenario or 'ВСЕГО':<20}{len(rows):4} запр"
+                    f"{short(name):<14}{mode:<6}{scenario or 'ВСЕГО':<20}{len(rows):4} запр"
                     f"{total / 1000:9.1f}{total / size:7.1%}  {facts}"
                 )
 
@@ -915,6 +1019,7 @@ def main(names: list[str]) -> None:
     repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="bench") as temporary:
         root = Path(temporary).resolve()
+        absent: list[str] = []
         jobs: list[tuple[str, str, Future[Data]]] = []
         with ThreadPoolExecutor() as pool:
             for i, name in enumerate(names):
@@ -930,9 +1035,14 @@ def main(names: list[str]) -> None:
                     subprocess.run(["tar", "-x", "-C", source.parent], input=archive, check=True)
                 variants: dict[str, Data] = {name: {}}
                 if "shorten_answers" in (source / "ganesha/config.py").read_text():
-                    variants[name + "+D8"] = {"GANESHA_SHORTEN_ANSWERS": "true"}
+                    variants = {
+                        name + suffix: {"GANESHA_SHORTEN_ANSWERS": value}
+                        for suffix, value in (("", "false"), ("+D8", "true"))
+                    }
+                else:
+                    absent.append(name)
                 for label, options in variants.items():
-                    for mode in ("raw", "pages"):
+                    for mode in ("raw", "pages", "triple"):
                         folder = root / f"run{len(jobs)}"
                         jobs.append(
                             (label, mode, pool.submit(launch, source, folder, mode, options))
@@ -941,12 +1051,16 @@ def main(names: list[str]) -> None:
     print(__doc__)
     print("Колонки границ и цены: строго по гайду, затем с концами ведущих system и схем.")
     for name, mode, data in results:
-        report(name, mode, data)
+        if mode != "triple":
+            report(name, mode, data)
     brief(results)
+    openings(results)
+    for name in absent:
+        print(f"{short(name)}: настройки shorten_answers нет, D8 отсутствует")
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        print(json.dumps(asyncio.run(worker(sys.argv[2] == "pages")), ensure_ascii=False))
+        print(json.dumps(asyncio.run(worker(sys.argv[2])), ensure_ascii=False))
     else:
         main(sys.argv[1:] or ["HEAD"])
