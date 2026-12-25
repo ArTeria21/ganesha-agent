@@ -7,6 +7,8 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from itertools import count
+from pathlib import Path
 from typing import Any
 
 import httpx2
@@ -19,13 +21,14 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
+from test_coding import project, run_model
 from test_direct import CODEX, stream
 from test_engine import Script, enqueue, final
 from test_memory import context, remember, say, tell
 from test_schedule import START, advance, issue
-from test_telegram import bind
+from test_telegram import bind, packet, update
 
-from ganesha import scheduler
+from ganesha import background, coding, scheduler
 from ganesha.config import Settings
 from ganesha.context import snapshot
 from ganesha.db import Database
@@ -37,6 +40,8 @@ from ganesha.recall import prompt
 from ganesha.routing import model_menu
 from ganesha.tools import ReadFile
 from ganesha.turns import decode
+
+__all__ = ["project"]  # Фикстура test_coding с подменой CLI.
 
 ROOM = "telegram:100200300:5"
 FOREIGN = "Только прошлые события"
@@ -194,6 +199,8 @@ async def test_next_answer_continues_previous_request(settings: Settings, store:
 
 async def test_new_foreign_event_stays_data_in_s(settings: Settings, store: Database) -> None:
     await say(store, "Старая тема про музей", "elsewhere")
+    ctx = await context(settings, store)
+    await remember(ctx, "knowledge/museum", "Открыть перед походом", [f"event:{ctx.job}"])
     sent: list[Sent] = []
     async with codex(settings, store, sent) as router:
         await turn(router, store, "Первый вопрос")
@@ -205,6 +212,13 @@ async def test_new_foreign_event_stays_data_in_s(settings: Settings, store: Data
     )
     # Всё до изменившегося элемента чужих событий то же самое.
     assert changed > 0 and "Свежая чужая новость" in str(second.input[changed]["content"])
+    # Каталог стоит после чужих событий: он меняется реже, чем они дописываются.
+    (catalog,) = [
+        i
+        for i, m in enumerate(second.input)
+        if str(m.get("content")).startswith("Указатель знаний")
+    ]
+    assert changed < catalog
     assert all(
         "Свежая чужая новость" not in json.dumps(m, ensure_ascii=False)
         for m in second.input
@@ -309,7 +323,15 @@ async def test_folded_pointers_are_host_data(settings: Settings, store: Database
     assert len(turns) == 2
 
 
-async def test_wake_agenda_is_fixed_in_its_header(settings: Settings, store: Database) -> None:
+async def test_wake_agenda_is_fixed_in_its_header(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Часы идут на каждом обращении: заново собранная повестка отличалась бы от прежней.
+    ticks = count()
+    real = background.calendar
+    monkeypatch.setattr(
+        background, "calendar", lambda zone: {**real(zone), "now": f"тик {next(ticks)}"}
+    )
     settings.background_model = settings.model
     await bind(store)
     sent: list[Sent] = []
@@ -323,8 +345,32 @@ async def test_wake_agenda_is_fixed_in_its_header(settings: Settings, store: Dat
     first, second = sent
     assert second.input[: len(first.input)] == first.input
     agenda = first.header("Свободное время")["agenda"]
-    assert agenda["kind"] == "wake" and agenda["now"]
+    assert agenda["kind"] == "wake" and agenda["now"] == "тик 0" and next(ticks) > 1
     assert prompt("background") in first.stable and agenda["now"] not in first.stable
+
+
+async def test_coding_work_line_stays_in_notes(
+    settings: Settings, store: Database, project: Path
+) -> None:
+    sent: list[Sent] = []
+    async with codex(settings, store, sent) as router:
+
+        async def ask(number: int, words: str) -> None:
+            await packet(store, update(number, words, 7))
+            ((job,),) = await store.rows(
+                "SELECT id FROM inbox WHERE external_id=?", str(number * 10)
+            )
+            await Engine(settings, store, router, coding.CODING_TOOLS).run(job)
+
+        await bind(store)
+        await ask(3, "Привет")
+        await run_model(store, settings, 4, "hold")
+        await ask(5, "Как дела?")
+    first, second = sent
+    assert second.input[0] == first.input[0] and coding.GUIDE in first.input[0]["content"]
+    assert "Сейчас в работе [" not in json.dumps(first.input, ensure_ascii=False)
+    (line,) = [m for m in second.input if "Сейчас в работе [" in str(m.get("content"))]
+    assert line["role"] == "system" and line["content"].startswith("Рабочие заметки.")
 
 
 async def test_cache_key_follows_conversation(settings: Settings, store: Database) -> None:
