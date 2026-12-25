@@ -151,15 +151,18 @@ def chronicles(db: sqlite3.Connection) -> dict[str, Data]:
     return live
 
 
-def opened(db: sqlite3.Connection, job: int) -> set[str]:
-    """События, которые read_memory этого задания показал целиком."""
+def opened(db: sqlite3.Connection, job: int, turn: int | None) -> set[str]:
+    """События, которые read_memory показал целиком в прошлых ходах задания.
+
+    Результаты текущего хода модель ещё не видела, когда писала страницу.
+    """
     result: set[str] = set()
     parts: dict[str, list[tuple[int, int, int]]] = {}
     for (data,) in db.execute(
         """SELECT c.result FROM calls c JOIN turns t ON t.id=c.turn JOIN inbox i ON i.id=t.job
            WHERE i.task=(SELECT task FROM inbox WHERE id=?) AND c.name='read_memory'
-           AND c.state='done' AND json_valid(c.result)""",
-        (job,),
+           AND c.state='done' AND json_valid(c.result) AND t.id IS NOT ?""",
+        (job, turn),
     ):
         found = json.loads(data)
         if "fragment" in found:
@@ -178,7 +181,7 @@ def opened(db: sqlite3.Connection, job: int) -> set[str]:
     return result
 
 
-def check_read(db: sqlite3.Connection, job: int, refs: list[str]) -> None:
+def check_read(db: sqlite3.Connection, job: int, turn: int | None, refs: list[str]) -> None:
     """Страницу о другой беседе нельзя писать по началам ответов."""
     focus = access(db, job)
     items = [read(db, r, job) for r in refs]
@@ -189,7 +192,7 @@ def check_read(db: sqlite3.Connection, job: int, refs: list[str]) -> None:
         for item in items
         if "answer" in item and beginning(item["answer"], item["address"])
     ]
-    if unread := [a for a in unread if a not in opened(db, job)]:
+    if unread := [a for a in unread if a not in opened(db, job, turn)]:
         raise Rejected(
             "Сначала прочитай ответы целиком через read_memory, соседние можно с around: "
             + ", ".join(unread)
@@ -249,7 +252,7 @@ class Chronicle(TransactionTool):
                 else check_group(self.action, self.refs, live)
             )
             if self.action == "page" and ctx.settings.shorten_answers:
-                check_read(db, ctx.job, self.refs)
+                check_read(db, ctx.job, ctx.turn, self.refs)
             key = db.execute("SELECT coalesce(max(id),0)+1 FROM memories").fetchone()[0]
             return append(
                 db,
@@ -282,7 +285,7 @@ class Chronicle(TransactionTool):
             )
         if self.action == "amend":
             if kind == "page" and ctx.settings.shorten_answers:
-                check_read(db, ctx.job, refs)
+                check_read(db, ctx.job, ctx.turn, refs)
             return append(
                 db,
                 key=row["name"],

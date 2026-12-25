@@ -5,17 +5,18 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from test_engine import Script, enqueue, final
-from test_memory import context, erase, say
+from test_memory import context, erase, say, tell
 
 from ganesha.config import Settings
-from ganesha.context import OTHERS, snapshot
+from ganesha.context import FRESH, OTHERS, price, snapshot
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.memory import Chronicle
 from ganesha.recall import ReadMemory, SearchMemory
-from ganesha.tools import Context
+from ganesha.tools import Context, Rejected
 from ganesha.work import finish
 
 
@@ -75,12 +76,19 @@ async def test_extra_word_in_query(settings: Settings, store: Database) -> None:
 
 
 async def test_dates_are_local_days_and_order(settings: Settings, store: Database) -> None:
+    settings.timezone = "America/New_York"
     zone = ZoneInfo(settings.timezone)
     jobs = []
     for day, hour in ((4, 23), (5, 0), (5, 23), (6, 0)):
         job = await say(store, "Заметка про сад", f"garden{day}{hour}")
         stamp = int(datetime(2026, 10, day, hour, 30, tzinfo=zone).timestamp())
-        await store.execute("UPDATE inbox SET received=? WHERE id=?", stamp, job)
+        # Сообщение дошло на три дня позже: день считается по отправке.
+        await store.execute(
+            "UPDATE inbox SET received=?,payload=json_set(payload,'$.sent_at',?) WHERE id=?",
+            stamp + 3 * 86400,
+            stamp,
+            job,
+        )
         jobs.append(f"event:{job}")
     ctx = await context(settings, store, route="now")
     dates = {"after": "2026-10-05", "before": "2026-10-06"}
@@ -126,6 +134,8 @@ async def test_forgotten_record_is_not_found(settings: Settings, store: Database
         await around(ctx, first, 5),
     ]
     assert "Marker77" not in json.dumps(shown, ensure_ascii=False)
+    (home,) = [c for c in shown[2]["conversations"] if c["room"] == "home/1"]
+    assert home["events"] == 1
     await erase(store, f"event:{first}")
     assert await answer() != "Дача"
 
@@ -145,16 +155,24 @@ async def test_voice_note(settings: Settings, store: Database) -> None:
 
 
 async def test_window_over_limit_names_omitted(settings: Settings, store: Database) -> None:
-    jobs = [await say(store, f"Часть {n}", "long", answer="слово " * 1200) for n in range(5)]
+    jobs = []
+    for n in range(5):
+        jobs.append(await say(store, f"Часть {n}", "long", answer="слово " * 1200))
+        await say(store, "Чужая комната", "elsewhere")
     ctx = await context(settings, store, route="now")
+    await say(store, "Позже задания", "long")
     item = ReadMemory.model_validate({"address": f"event:{jobs[2]}", "around": 2})
     data = await item.execute(ctx)
     window = json.loads(data)
     shown = [e["address"] for e in window["events"]]
-    assert len(data) <= 16000 and f"event:{jobs[2]}" in shown
+    # Место достаётся самому событию и ближайшему раннему соседу.
+    assert len(data) <= 16000 and shown == [f"event:{jobs[1]}", f"event:{jobs[2]}"]
     assert sorted(shown + window["omitted"]) == sorted(f"event:{j}" for j in jobs)
     assert window["omitted"] and all(isinstance(a, str) for a in window["omitted"])
     assert "address" not in window
+    # Событие, пришедшее после задания, соседом не считается.
+    newest = await around(ctx, jobs[4], 1)
+    assert [e["address"] for e in newest["events"]] == [f"event:{j}" for j in jobs[3:]]
 
 
 async def test_foreign_lines_drop_only_exact_repeats(settings: Settings, store: Database) -> None:
@@ -270,3 +288,129 @@ async def test_page_needs_answers_read_whole(settings: Settings, store: Database
         {"action": "page", "body": "Коротко", "refs": [f"event:{other}"]}
     )
     assert await store.run(lambda c: item.apply(c, ctx))
+
+
+async def test_overview_is_owners_past(settings: Settings, store: Database) -> None:
+    await say(store, "Про чай", "tea")
+    wake = await enqueue(store, "wake", "plan:1", "Свободное время")
+    await store.execute("UPDATE inbox SET session=id,actor='background' WHERE id=?", wake)
+    await store.run(lambda c: finish(c, wake, "done", "Тихо"))
+    ctx = await context(settings, store, route="now")
+    await say(store, "Позже задания", "later")
+    assert [c["room"] for c in (await search(ctx))["conversations"]] == ["now/1", "tea/1"]
+
+
+QUESTION = "Достаточно длинный вопрос, чтобы не считаться коротким ответом владельца"
+
+
+def whole(items: dict[str, dict[str, Any]], jobs: list[int]) -> list[int]:
+    return [j for j in jobs if "cut" not in items.get(f"answer:event:{j}", {"cut": ""})]
+
+
+async def test_fresh_answers_are_whole_up_to_limit(settings: Settings, store: Database) -> None:
+    body = "Слово. " * 1100
+    jobs = [await say(store, QUESTION, f"r{n}", answer=body) for n in range(9)]
+    fit = FRESH // price(body)
+    ctx = await context(settings, store, route="now")
+    assert fit > 1 and whole(await foreign(store, ctx, shortened=True), jobs) == jobs[-fit:]
+    # Принятая страница убирает свежий ответ, но не разворачивает старые.
+    own = await context(settings, store, route="r8")
+    page = await tell(own, "page", body="Коротко", refs=[f"event:{jobs[-1]}"])
+    await tell(own, "accept", revision=page)
+    ctx = await context(settings, store, route="now")
+    assert whole(await foreign(store, ctx, shortened=True), jobs) == jobs[-fit:-1]
+
+
+async def test_newest_and_owner_words_stay_whole(settings: Settings, store: Database) -> None:
+    said = "Очень длинные слова владельца. " * 40
+    # Пометка длиннее того, что она убирает: такой ответ не сокращается.
+    tiny = "а" * 121 + ". Всё."
+    first = await say(store, QUESTION, "a", answer="Слово. " * 500)
+    voiced = await say(store, "", "a", answer=tiny)
+    await store.execute(
+        "INSERT INTO media(job,kind,file_id,mode,transcript) VALUES(?,'voice','v','stt',?)",
+        voiced,
+        said,
+    )
+    newest = await say(store, QUESTION, "b", answer="Слово. " * 9000)
+    ctx = await context(settings, store, route="now")
+    items = await foreign(store, ctx, shortened=True)
+    assert whole(items, [first, voiced, newest]) == [voiced, newest]
+    assert items[f"event:{voiced}"]["transcript"] == said
+
+
+async def test_switch_reaches_engine_request(settings: Settings, store: Database) -> None:
+    for n in range(3):
+        await say(store, QUESTION, f"r{n}", answer="Слово. " * 3000)
+    for flag in (False, True):
+        settings.shorten_answers = flag
+        script = Script(final())
+        job = await enqueue(store, f"flag{flag}", f"now{flag}", "Сейчас")
+        await Engine(settings, store, script.direct).run(job)
+        sent = "".join(str(getattr(p, "content", "")) for m in script.requests[0] for p in m.parts)
+        assert ("начало ответа, полностью event:" in sent) is flag
+
+
+def step(*calls: tuple[str, dict[str, Any]], key: str) -> ModelResponse:
+    parts = [ToolCallPart(name, args, f"{key}-{n}") for n, (name, args) in enumerate(calls)]
+    return ModelResponse(parts, finish_reason="tool_call")
+
+
+async def chronicled(
+    settings: Settings, store: Database, name: str, *steps: ModelResponse
+) -> list[str]:
+    job = await enqueue(store, name, name, "Запиши")
+    await Engine(settings, store, Script(*steps, final()).direct).run(job)
+    rows = await store.rows(
+        "SELECT c.result FROM calls c JOIN turns t ON t.id=c.turn "
+        "WHERE c.name='chronicle' AND t.job=? ORDER BY t.id,c.ordinal",
+        job,
+    )
+    return [str(row[0]) for row in rows]
+
+
+def read_event(job: int, offset: int = 0) -> tuple[str, dict[str, Any]]:
+    return "read_memory", {"address": f"event:{job}", "offset": offset}
+
+
+def write_page(job: int, body: str) -> tuple[str, dict[str, Any]]:
+    return "chronicle", {"action": "page", "body": body, "refs": [f"event:{job}"]}
+
+
+async def test_page_counts_only_what_was_seen_whole(settings: Settings, store: Database) -> None:
+    huge = await say(store, QUESTION, "trip", answer="Слово. " * 6000)
+    long = await say(store, QUESTION, "other", answer="Подробный ответ о поездке. " * 40)
+    pieces = await chronicled(
+        settings,
+        store,
+        "pieces",
+        step(read_event(huge), key="1"),
+        step(write_page(huge, "Первый кусок"), key="2"),
+        step(read_event(huge, 32000), key="3"),
+        step(write_page(huge, "С дырой"), key="4"),
+        step(read_event(huge, 16000), key="5"),
+        step(write_page(huge, "Целиком"), key="6"),
+    )
+    assert ["Сначала" in r for r in pieces] == [True, True, False]
+    await chronicled(settings, store, "looked", step(read_event(long), key="1"))
+    results = await chronicled(
+        settings,
+        store,
+        "later",
+        # Прошлое задание не в счёт, а чтение того же хода модель ещё не видела.
+        step(write_page(long, "Без чтения"), key="1"),
+        step(read_event(long), write_page(long, "Тем же ходом"), key="2"),
+        step(write_page(long, "Следующим ходом"), key="3"),
+    )
+    assert ["Сначала" in r for r in results] == [True, True, False]
+    assert json.loads(results[2])["address"].startswith("memo:")
+
+
+async def test_amend_of_foreign_page_needs_reading(settings: Settings, store: Database) -> None:
+    job = await say(store, QUESTION, "trip", answer="Подробный ответ о поездке. " * 40)
+    # В своей беседе ответы и так видны целиком.
+    own = await context(settings, store, route="trip")
+    page = await tell(own, "page", body="Поездка", refs=[f"event:{job}"])
+    other = await context(settings, store, route="now")
+    with pytest.raises(Rejected, match="Сначала"):
+        await tell(other, "amend", revision=page, body="Иначе")
