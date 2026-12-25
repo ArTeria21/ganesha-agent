@@ -219,3 +219,29 @@ async def test_soft_job_leaves_other_memos_for_owner_review(settings: Settings) 
             for r in await db.rows("SELECT name FROM memories WHERE name LIKE 'knowledge/%'")
         ]
         assert sorted(names) == ["knowledge/cites", "knowledge/other-0", "knowledge/other-1"]
+
+
+async def test_restore_counts_as_reading(settings: Settings) -> None:
+    (settings.workspace / "schedule").write_text(f"{MARK} расписание")
+    async with Database(settings.database, create=True) as db:
+        await work(db, settings, "План", tool("read_file", "r", path="schedule"), final())
+        await work(
+            db,
+            settings,
+            "Открой прежнее",
+            tool("compact_context", "g", action="restore", groups=[1]),
+            tool(
+                "write_memory",
+                "w",
+                key="knowledge/seen",
+                previous=0,
+                body=f"Увидено: {MARK}",
+                refs=["event:2"],
+            ),
+            final(MARK),
+        )
+        assert await latest(db, "knowledge/seen")
+        await erase(db, "event:1")
+        assert await statuses(db) == ["forgotten", "resolved"]
+        assert not await latest(db, "knowledge/seen")
+    assert MARK.encode() not in settings.database.read_bytes()
