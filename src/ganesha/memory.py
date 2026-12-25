@@ -73,7 +73,7 @@ def append(
 
 
 class WriteMemory(TransactionTool):
-    """Сохрани полную редакцию identity, world, scratchpad, knowledge/имя, rule/имя или project/имя (латиница). previous — текущая редакция, 0 для новой. refs — точные адреса, для rule дословная реплика владельца. source:N в refs общей записи открывает текст и в других беседах. Гипотезы помечай. cue — когда читать, local — только эта беседа. archive скрывает запись, сохраняя историю."""
+    """Сохрани полную редакцию identity, world, scratchpad, knowledge/имя, rule/имя или project/имя (латиница). previous — текущая редакция, 0 для новой. refs — точные адреса, для rule дословная реплика владельца. source:N в refs общей записи открывает текст и в других беседах. Гипотезы помечай. cue — когда читать, local — только эта беседа. archive скрывает запись, сохраняя историю. Временное желание пиши со сроком и ссылкой event:N, не как постоянный факт."""
 
     name = "write_memory"
     key: str = Field(pattern=BOOK)
@@ -170,7 +170,7 @@ def check_group(kind: str, refs: list[str], live: dict[str, Data]) -> str | None
 
 
 class Chronicle(TransactionTool):
-    """Запиши page по завершённым event:N одной беседы, part из соседних принятых страниц или account по разным беседам. Получишь memo:N. Отдельно реши accept/withdraw по revision=N. Для account дополнительно show/hide, он не закрывает эпизоды. amend создаёт новую редакцию того же рассказа, её нужно принять отдельно."""
+    """Запиши page по завершённым event:N одной беседы, part из соседних принятых страниц или account по разным беседам. Получишь memo:N. Отдельно реши accept/withdraw по revision=N. Для account дополнительно show/hide, он не закрывает эпизоды. amend создаёт новую редакцию того же рассказа, её нужно принять отдельно. В page: поправки владельца дословно, открытые обещания, предмет коротких ответов. Временное желание — со сроком и ссылкой event:N, не как постоянный факт. accept страниц вызывай пачкой."""
 
     name = "chronicle"
     action: Literal["page", "part", "account", "amend", "accept", "withdraw", "show", "hide"]

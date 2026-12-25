@@ -12,6 +12,7 @@ from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.fold import BATCH, NOTICE, ranges
+from ganesha.memory import Chronicle, WriteMemory
 from ganesha.request_size import Meter, Size
 
 # Около половины пачки. Два чтения в группе дают пачку с запасом.
@@ -177,3 +178,25 @@ async def test_background_ranges_skip_mail_and_pages(settings: Settings, store: 
     await store.execute("UPDATE inbox SET actor='background' WHERE id=?", job)
     runs = await store.run(lambda c: ranges(c, job))
     assert sorted((r.first, r.last) for r in runs) == [(1, 2), (4, 5)]
+
+
+async def test_temporary_wish_keeps_term_and_original(settings: Settings, store: Database) -> None:
+    wish = "Сегодня без мяса"
+    first = await say(store, wish, "local", session=0, answer="Хорошо, подберу другое")
+    lead = f"Только на этот день (event:{first}) владелец просил без мяса"
+    await work(
+        settings,
+        store,
+        "2",
+        tool("chronicle", "p", action="page", refs=[f"event:{first}"], body=lead),
+        tool("chronicle", "a", action="accept", revision=4),
+        final(),
+    )
+    script = await work(
+        settings, store, "3", tool("read_memory", "r", address=f"event:{first}"), final()
+    )
+    shown = repr(script.requests[0])
+    assert lead in shown and f"content='{wish}'" in shown
+    assert wish in said(script.requests[1][-1:])[0]  # type: ignore[operator]
+    for kind in (Chronicle, WriteMemory):
+        assert "со сроком и ссылкой event:N" in (kind.__doc__ or "")
