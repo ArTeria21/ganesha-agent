@@ -179,7 +179,7 @@ def whole(db: sqlite3.Connection) -> set[str]:
     }
 
 
-def reach(graph: dict[str, dict[str, int]], start: str, heavy: set[str]) -> dict[str, int]:
+def reach(graph: dict[str, dict[str, int]], start: str) -> dict[str, int]:
     """Сила пути равна слабейшей связи на нём, сила узла — сильнейшему из путей."""
     found: dict[str, int] = {}
     todo: dict[int, list[str]] = {HARD: [start], READ: [], SOFT: []}
@@ -189,10 +189,8 @@ def reach(graph: dict[str, dict[str, int]], start: str, heavy: set[str]) -> dict
             if key in found:
                 continue
             found[key] = level
-            # Иначе задание с файлом потянуло бы свои заметки и цепочку identity.
-            if level == SOFT and key in heavy:
-                continue
             for other, strength in graph.get(key, {}).items():
+                # По мягкой связи к заметкам не идём: чужие memo и цепочка identity целы.
                 if level != SOFT or not other.startswith("memo:"):
                     todo[min(level, strength)].append(other)
     return found
@@ -215,7 +213,7 @@ def plan(db: sqlite3.Connection, path: Path, address: str) -> Data:
         except ToolFailure as e:
             raise RuntimeError(str(e)) from None
     heavy = whole(db)
-    seen = reach(links(db), address, heavy)
+    seen = reach(links(db), address)
     jobs = sorted(int(k[6:]) for k in seen if k.startswith("event:"))
     revisions = sorted(int(k[5:]) for k in seen if k.startswith("memo:"))
     if db.execute(

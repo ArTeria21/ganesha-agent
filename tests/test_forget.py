@@ -3,7 +3,6 @@
 import shutil
 import sqlite3
 
-import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from test_engine import Script, enqueue, final
 from test_memory import context, erase, say
@@ -13,7 +12,7 @@ from ganesha.artifacts import prepare
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
-from ganesha.forget import HARD, KEPT, READ, SOFT, forget, reach
+from ganesha.forget import HARD, KEPT, READ, SOFT, forget, links, reach
 from ganesha.recall import SearchMemory
 
 MARK = "Marker777Xyz"
@@ -60,7 +59,7 @@ def test_path_strength() -> None:
         "event:3": {"event:2": HARD, "source:5": HARD},
         "source:5": {"event:3": HARD},
     }
-    assert reach(graph, "event:1", set()) == {
+    assert reach(graph, "event:1") == {
         "event:1": HARD,
         "event:2": READ,
         "event:3": READ,
@@ -68,12 +67,66 @@ def test_path_strength() -> None:
         "source:5": READ,
         "memo:9": READ,
     }
+    # Дальше мягкого задания обход идёт мягко и не заходит в заметки.
     soft = {"event:1": {"event:2": SOFT}, "event:2": {"memo:9": HARD, "event:3": HARD}}
-    assert reach(soft, "event:1", set()) == {"event:1": HARD, "event:2": SOFT, "event:3": SOFT}
-    # Мягкое задание с файлом или планом само стирается, но дальше обход не идёт.
-    assert reach(soft, "event:1", {"event:2"}) == {"event:1": HARD, "event:2": SOFT}
+    assert reach(soft, "event:1") == {"event:1": HARD, "event:2": SOFT, "event:3": SOFT}
     both = {"event:1": {"event:2": SOFT, "event:3": HARD}, "event:3": {"event:2": HARD}}
-    assert reach(both, "event:1", set())["event:2"] == HARD
+    assert reach(both, "event:1")["event:2"] == HARD
+
+
+async def test_stronger_of_two_links_wins(settings: Settings) -> None:
+    async with Database(settings.database, create=True) as db:
+        await say(db, f"Секрет {MARK}", "local", session=0)
+        await work(
+            db,
+            settings,
+            "Прочитай и запиши эпизод",
+            tool("read_memory", "r", address="event:1"),
+            tool("chronicle", "p", action="page", refs=["event:1"], body="Эпизод"),
+            final(),
+        )
+        # Ответ на реплику жёстче страницы о ней же.
+        reply = await say(db, "Да", "local", session=0)
+        await db.execute(
+            "UPDATE inbox SET payload=json_set(payload,'$.reply_to',1) WHERE id=?", reply
+        )
+        await db.execute(
+            """INSERT INTO turns(job,model,response,digest,problem) VALUES (?,'m',?,'','x')""",
+            reply,
+            b'[{"parts":[{"tool_name":"chronicle","args":{"refs":["event:1"]}}]}]',
+        )
+        await db.execute(
+            """INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
+               SELECT max(id),0,'c','chronicle','write','rejected','' FROM turns"""
+        )
+        graph = await db.run(links)
+        assert graph["event:1"]["event:2"] == READ
+        assert graph["event:1"][f"event:{reply}"] == HARD
+
+
+async def test_soft_job_with_file_passes_erasure_on(settings: Settings) -> None:
+    async with Database(settings.database, create=True) as db:
+        await say(db, f"Секрет {MARK}", "local", session=0)
+        await work(
+            db,
+            settings,
+            "Запиши эпизод",
+            tool("chronicle", "p", action="page", refs=["event:1"], body="Эпизод"),
+            final(f"В эпизоде {MARK}"),
+        )
+        await work(
+            db,
+            settings,
+            "Что ты ответил?",
+            tool("read_memory", "r", address="event:2"),
+            final(f"Ответил: {MARK}"),
+        )
+        await db.execute("INSERT INTO media(job,kind,file_id) VALUES (2,'document','x')")
+        await erase(db, "event:1")
+        assert await statuses(db) == ["forgotten", "forgotten", "resolved"]
+        script = await work(db, settings, "Продолжим", final("Продолжаю"))
+        assert MARK not in repr(script.requests[0])
+    assert MARK.encode() not in settings.database.read_bytes()
 
 
 async def test_forget_after_fold_and_page_keeps_owner_and_identity(settings: Settings) -> None:
@@ -322,41 +375,42 @@ async def test_real_around_window(settings: Settings) -> None:
     assert MARK.encode() not in settings.database.read_bytes()
 
 
-@pytest.mark.parametrize(("mode", "column"), [("stt", "transcript"), ("native", "note")])
-async def test_voice_replica_is_owner_words_not_a_file(
-    settings: Settings, mode: str, column: str
-) -> None:
-    said = "Только после пятнадцати"
+async def test_voice_replicas_are_owner_words_not_files(settings: Settings) -> None:
+    # Одна реплика с расшифровкой, вторая только с заметкой о голосе.
+    said = {2: ("stt", "transcript", "После пятнадцати"), 3: ("native", "note", "Перед обедом")}
     state = settings.database.parent
-    voice = prepare(state, "voice.ogg", b"private")
-    file = state / "objects" / voice.digest
+    voices = {job: prepare(state, "voice.ogg", f"private {job}".encode()) for job in said}
+    files = {job: state / "objects" / voice.digest for job, voice in voices.items()}
     backup = settings.database.with_suffix(".old")
 
     async def check(db: Database) -> None:
-        assert await statuses(db) == ["forgotten", "resolved"] + ["done"] * (
-            len(await statuses(db)) - 2
-        )
-        (row,) = await db.rows(f"SELECT {column} FROM media WHERE job=2")
-        assert row[0] == said and file.exists()
+        assert (await statuses(db))[:3] == ["forgotten", "resolved", "resolved"]
         ctx = await context(settings, db, "Найди", "local")
-        assert "event:2" in await SearchMemory(query="пятнадцати").execute(ctx)
         script = await work(db, settings, "Продолжим", final("Продолжаю"))
         request = repr(script.requests[0])
-        assert said in request and MARK not in request
+        assert MARK not in request
+        for job, (_, column, words) in said.items():
+            (row,) = await db.rows(f"SELECT {column} FROM media WHERE job=?", job)
+            assert row[0] == words and files[job].exists() and words in request
+            assert f"event:{job}" in await SearchMemory(query=words.split()[-1]).execute(ctx)
 
     async with Database(settings.database, create=True) as db:
         await say(db, f"Секрет {MARK}", "local", session=0)
-        await work(db, settings, "", tool("read_memory", "r", address="event:1"), final(MARK))
-        await db.execute(
-            f"""INSERT INTO media(job,kind,file_id,artifact,mode,mime,seconds,{column})
-                VALUES (2,'voice','x',?,?,'audio/ogg',3,?)""",
-            voice.model_dump_json(),
-            mode,
-            said,
-        )
+        for _ in said:
+            await work(db, settings, "", tool("read_memory", "r", address="event:1"), final(MARK))
+        for job, (mode, column, words) in said.items():
+            await db.execute(
+                f"""INSERT INTO media(job,kind,file_id,artifact,mode,mime,seconds,{column})
+                    VALUES (?,'voice','x',?,?,'audio/ogg',3,?)""",
+                job,
+                voices[job].model_dump_json(),
+                mode,
+                words,
+            )
     shutil.copyfile(settings.database, backup)
     async with Database(settings.database) as db:
-        assert said in (await preview(db, "event:1")).split("Реплики, которые останутся")[1]
+        shown = (await preview(db, "event:1")).split("Реплики, которые останутся")[1]
+        assert all(words in shown for _, _, words in said.values())
         await erase(db, "event:1")
     for restored in (False, True):
         if restored:
@@ -367,7 +421,7 @@ async def test_voice_replica_is_owner_words_not_a_file(
     # Прямое забывание самой голосовой реплики стирает всё.
     async with Database(settings.database) as db:
         await erase(db, "event:2")
-        assert (await statuses(db))[:2] == ["forgotten", "forgotten"]
+        assert (await statuses(db))[1:3] == ["forgotten", "resolved"]
         assert not await db.rows("SELECT 1 FROM media WHERE job=2")
-        assert not file.exists()
-    assert said.encode() not in settings.database.read_bytes()
+        assert not files[2].exists() and files[3].exists()
+    assert said[2][2].encode() not in settings.database.read_bytes()
