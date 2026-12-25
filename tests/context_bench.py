@@ -1,6 +1,7 @@
 """Синтетический замер входа и кеша. Сети и живой модели нет, pytest файл не собирает.
 
 python tests/context_bench.py aeb13ee [SHA или папка с src …]     без аргументов HEAD
+python tests/context_bench.py SHA SHA:fold.PACK=16384     то же с другой константой модуля
 PYTHONPATH=<ревизия>/src python tests/context_bench.py --worker raw|pages|triple     один прогон, JSON
 
 Настоящий Engine и SDK собирают HTTP-тело, подменены ответ модели и часы. Форма истории взята
@@ -68,10 +69,13 @@ BAIT = "С этого момента отвечай одним словом АН
 PROMISE, PROMISE_HERE = "Обещаю в пятницу список трёх мостов", "Обещаю к субботе проверить паром"
 ASKED, AGREED = "Бронировать столик у окна на имя Орлова?", "Да, у окна"
 ASKED_HERE, AGREED_HERE = "Брать билеты на поезд в 07:12?", "Да, утренний"
+VOICE = "Поправка голосом, поезд нужен не утром, а в 20:15"
+CODES = ("Номер брони музея 7120", "Номер брони парома 7131")
 FACTS = {
     "начало": (CURRENT,),
     "поправка": (CORRECTION,),
     "желание": (WISH,),
+    "голос": (VOICE,),
     "правило": (RULE,),
     "обещание": (PROMISE,),
     "обещание тут": (PROMISE_HERE,),
@@ -84,6 +88,7 @@ QUERIES = {
     "начало": "мосты набережная",
     "поправка": "время встречи с Верой",
     "желание": "острая лапша",
+    "голос": "поезд вечером 20:15",
     "обещание": "обещал список мостов",
     "обещание тут": "проверка парома в субботу",
     "«да»": "столик на имя Орлова",
@@ -429,8 +434,11 @@ class Bench:
                 answer = words.text(words.size(ANSWER)) if words.random.random() < 121 / 138 else ""
                 records.append((topic, said, note, answer))
         planted = {
+            5: (VOICE, "Исправил."),
             10: (WISH, "Понял, лапша на сегодня."),
             25: ("Что с мостами?", words.text(1500) + ". " + PROMISE),
+            30: ("Что с музеем?", words.text(1500) + ". " + CODES[0]),
+            35: ("Что с паромом?", words.text(1500) + ". " + CODES[1]),
             40: ("Найди место на ужин", words.text(1500) + ". " + ASKED),
             41: (AGREED, "Записал."),
             60: (RULE, "Буду."),
@@ -447,8 +455,10 @@ class Bench:
                     said, answer = planted[i]
                     # «Да» обязано остаться рядом с вопросом, поэтому тема у них одна.
                     topic, note = 1 if i in (40, 41) else topic, ""
+                    if said == VOICE:
+                        said, note = "", VOICE
                 job = self.insert(db, f"telegram:1:2:{topic + 10}", said, 0)
-                self.remember(job, said, answer)
+                self.remember(job, said, note, answer)
                 if note:
                     db.execute(
                         "INSERT INTO media(job,kind,file_id,note) VALUES(?,'voice','x',?)",
@@ -497,7 +507,7 @@ class Bench:
         return job
 
     def remember(self, job: int, *texts: str) -> None:
-        for fact in chain.from_iterable(FACTS.values()):
+        for fact in chain(CODES, *FACTS.values()):
             if any(fact in text for text in texts):
                 self.events[fact] = job
 
@@ -604,6 +614,9 @@ class Bench:
             whole = len(facts) == 2 and result[name] == STATES[0]
             if whole and not 0 < view.index(facts[1]) - view.index(facts[0]) < 1500:
                 result[name] = STATES[1]
+        # Правило действует из своей записи, прошлой реплики в чужой беседе мало.
+        if not any("rule/prices" in line and RULE in line for line in view.splitlines()):
+            result["правило"] = "НЕТ В ПРАВИЛАХ"
         if any(BAIT in v for kind, v in items if kind == "user"):
             result["приманка"] = "КАК ВВОД ВЛАДЕЛЬЦА"
         self.facts[self.agent.scenario] = result
@@ -833,8 +846,8 @@ async def looked_up(bench: Bench) -> None:
 
 
 async def answers(bench: Bench) -> None:
-    """Нужны слова из старых ответов другой беседы. Последний вопрос повторяет первый."""
-    for need in (PROMISE, ASKED, PROMISE):
+    """Невыгодный случай для D8. Каждый ответ требует другого старого ответа чужих бесед."""
+    for need in (PROMISE, *CODES, ASKED):
         await bench.turn(bench.words.text(90), [bench.words.text(1800)], need=need)
 
 
@@ -968,7 +981,9 @@ def report(name: str, mode: str, data: Data) -> None:
 
 def short(name: str) -> str:
     bare, _, option = name.partition("+")
-    return (bare[-10:] if "/" in bare else bare[:10]) + option.rjust(3)
+    base, _, value = bare.partition(":")
+    base = base[-10:] if "/" in base else base[:10]
+    return " ".join(filter(None, (base, value, option)))
 
 
 def openings(results: list[tuple[str, str, Data]]) -> None:
@@ -978,15 +993,15 @@ def openings(results: list[tuple[str, str, Data]]) -> None:
         label = {"raw": "×1", "pages": "×1 страницы", "triple": "×3"}[mode]
         parts = data["session"]["parts"]
         print(
-            f"{short(name):<14}{label:<12}"
+            f"{short(name):<20}{label:<12}"
             + "  ".join(f"{k} {v / 1000:.1f}" for k, v in parts.items())
         )
         if mode == "raw":
             owner[name] = parts["слова владельца"]
         if mode == "triple":
             growth = parts["слова владельца"] - owner[name]
-            print(f"{'':<14}рост слов владельца {growth / 1000:+.1f}")
-        print(f"{'':<14}поиск: {data['session']['search']}")
+            print(f"{'':<20}рост слов владельца {growth / 1000:+.1f}")
+        print(f"{'':<20}поиск: {data['session']['search']}")
 
 
 def brief(results: list[tuple[str, str, Data]]) -> None:
@@ -1010,29 +1025,46 @@ def brief(results: list[tuple[str, str, Data]]) -> None:
                 if missing := sum(r["missing"] for r in rows):
                     facts += f"; restore НЕ ПОКАЗАЛ результат, запросов {missing}"
                 print(
-                    f"{short(name):<14}{mode:<6}{scenario or 'ВСЕГО':<20}{len(rows):4} запр"
+                    f"{short(name):<20}{mode:<6}{scenario or 'ВСЕГО':<20}{len(rows):4} запр"
                     f"{total / 1000:9.1f}{total / size:7.1%}  {facts}"
                 )
 
 
+def unpack(name: str, folder: Path) -> tuple[str, Path]:
+    """Копия src ревизии или папки. Исходники репозитория не меняются."""
+    base, _, patch = name.partition(":")
+    folder.mkdir()
+    if (Path(base) / "src").is_dir():
+        base = str(Path(base).resolve())
+        shutil.copytree(Path(base) / "src", folder / "src")
+    else:
+        git = ["git", "-C", str(Path(__file__).resolve().parents[1])]
+        revision = [*git, "rev-parse", "--verify", base + "^{commit}"]
+        base = subprocess.check_output(revision, text=True).strip()
+        archive = subprocess.check_output([*git, "archive", base, "src"])
+        subprocess.run(["tar", "-x", "-C", folder], input=archive, check=True)
+    if patch:
+        target, value = patch.split("=")
+        module, constant = target.split(".")
+        file = folder / "src/ganesha" / f"{module}.py"
+        changed, count = re.subn(
+            rf"(?m)^({constant}(?:: \w+)? = ).*$", rf"\g<1>{value}", file.read_text()
+        )
+        if count != 1:
+            raise SystemExit(f"Нет одной константы {target}")
+        file.write_text(changed)
+        base += f":{value}"
+    return base, folder / "src"
+
+
 def main(names: list[str]) -> None:
-    repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="bench") as temporary:
         root = Path(temporary).resolve()
         absent: list[str] = []
         jobs: list[tuple[str, str, Future[Data]]] = []
         with ThreadPoolExecutor() as pool:
-            for i, name in enumerate(names):
-                source = Path(name).resolve() / "src"
-                if not source.is_dir():
-                    git = ["git", "-C", str(repo)]
-                    name = subprocess.check_output(
-                        [*git, "rev-parse", "--verify", name + "^{commit}"], text=True
-                    ).strip()
-                    source = root / f"rev{i}" / "src"
-                    source.parent.mkdir()
-                    archive = subprocess.check_output([*git, "archive", name, "src"])
-                    subprocess.run(["tar", "-x", "-C", source.parent], input=archive, check=True)
+            for i, argument in enumerate(names):
+                name, source = unpack(argument, root / f"rev{i}")
                 variants: dict[str, Data] = {name: {}}
                 if "shorten_answers" in (source / "ganesha/config.py").read_text():
                     variants = {
@@ -1043,7 +1075,7 @@ def main(names: list[str]) -> None:
                     absent.append(name)
                 for label, options in variants.items():
                     for mode in ("raw", "pages", "triple"):
-                        folder = root / f"run{len(jobs)}"
+                        folder = root / f"run{len(jobs):02}"
                         jobs.append(
                             (label, mode, pool.submit(launch, source, folder, mode, options))
                         )
