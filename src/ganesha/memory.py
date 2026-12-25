@@ -1,5 +1,6 @@
 """Новые редакции, проверка источников и решения о показе хроники."""
 
+import json
 import sqlite3
 from datetime import date
 from typing import Annotated, Literal
@@ -7,7 +8,19 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .compact import CompactContext, EnableTools
-from .recall import ADDRESS, Data, ReadMemory, SearchMemory, access, entry, prompt, read, room, text
+from .recall import (
+    ADDRESS,
+    Data,
+    ReadMemory,
+    SearchMemory,
+    access,
+    beginning,
+    entry,
+    prompt,
+    read,
+    room,
+    text,
+)
 from .tools import Context, Rejected, TransactionTool
 
 BOOK = r"^(identity|world|scratchpad|(?:knowledge|project|rule)/[a-z0-9][a-z0-9_-]{0,63})$"
@@ -138,6 +151,51 @@ def chronicles(db: sqlite3.Connection) -> dict[str, Data]:
     return live
 
 
+def opened(db: sqlite3.Connection, job: int) -> set[str]:
+    """События, которые read_memory этого задания показал целиком."""
+    result: set[str] = set()
+    parts: dict[str, list[tuple[int, int, int]]] = {}
+    for (data,) in db.execute(
+        """SELECT c.result FROM calls c JOIN turns t ON t.id=c.turn JOIN inbox i ON i.id=t.job
+           WHERE i.task=(SELECT task FROM inbox WHERE id=?) AND c.name='read_memory'
+           AND c.state='done' AND json_valid(c.result)""",
+        (job,),
+    ):
+        found = json.loads(data)
+        if "fragment" in found:
+            end = found["offset"] + len(found["fragment"])
+            parts.setdefault(found["address"], []).append((found["offset"], end, found["length"]))
+        else:
+            # Окно around называет пропущенные в omitted, их здесь нет.
+            result.update(x["address"] for x in found.get("events", [found]) if "address" in x)
+    for address, pieces in parts.items():
+        reached = 0
+        for start, end, _ in sorted(pieces):
+            if start <= reached:
+                reached = max(reached, end)
+        if reached >= pieces[0][2]:
+            result.add(address)
+    return result
+
+
+def check_read(db: sqlite3.Connection, job: int, refs: list[str]) -> None:
+    """Страницу о другой беседе нельзя писать по началам ответов."""
+    focus = access(db, job)
+    items = [read(db, r, job) for r in refs]
+    if items[0]["room"] == room(focus):
+        return
+    unread = [
+        item["address"]
+        for item in items
+        if "answer" in item and beginning(item["answer"], item["address"])
+    ]
+    if unread := [a for a in unread if a not in opened(db, job)]:
+        raise Rejected(
+            "Сначала прочитай ответы целиком через read_memory, соседние можно с around: "
+            + ", ".join(unread)
+        )
+
+
 def check_page(db: sqlite3.Connection, job: int, refs: list[str]) -> str:
     if not refs or not all(r.startswith("event:") for r in refs):
         raise Rejected("Страница закрывает события event:N одного разговора.")
@@ -190,6 +248,8 @@ class Chronicle(TransactionTool):
                 if self.action == "page"
                 else check_group(self.action, self.refs, live)
             )
+            if self.action == "page" and ctx.settings.shorten_answers:
+                check_read(db, ctx.job, self.refs)
             key = db.execute("SELECT coalesce(max(id),0)+1 FROM memories").fetchone()[0]
             return append(
                 db,
@@ -221,6 +281,8 @@ class Chronicle(TransactionTool):
                 "INSERT INTO judgements(revision,job,decision) VALUES (?,?,?)", decisions
             )
         if self.action == "amend":
+            if kind == "page" and ctx.settings.shorten_answers:
+                check_read(db, ctx.job, refs)
             return append(
                 db,
                 key=row["name"],

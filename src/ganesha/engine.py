@@ -564,6 +564,7 @@ class Engine:
                     instructions=(rules + "\n\n" + guide).strip(),
                     agenda=agenda,
                     work=work,
+                    shortened=self.settings.shorten_answers,
                     media=media,
                     role="wake" if wake else "direct",
                 )

@@ -26,6 +26,7 @@ ANSWERS = ("answer", "published")
 ORDERS = {"rank": "rank,m.id DESC", "newest": "time DESC,m.id DESC", "oldest": "time,m.id"}
 TIME = "coalesce(json_extract(m.payload,'$.sent_at'),m.received)"
 DATED = f"(:after IS NULL OR {TIME}>=:after) AND (:before IS NULL OR {TIME}<:before)"
+BOUNDARY = re.compile(r"(?<=[.!?…])\s|\n")
 
 
 def text(value: object) -> str:
@@ -35,6 +36,14 @@ def text(value: object) -> str:
 @cache
 def prompt(name: str) -> str:
     return (PROMPTS / f"{name}.md").read_text().strip()
+
+
+def beginning(body: str, address: str) -> tuple[str, str] | None:
+    """Начало ответа из целых фраз и пометка. None, если так не короче оригинала."""
+    end = BOUNDARY.search(body, 120)
+    lead = body[: end.start()] if end else body
+    note = f"начало ответа, полностью {address}"
+    return (lead, note) if len(lead) + len(note) + 10 < len(body) else None
 
 
 def room(row: sqlite3.Row) -> str:

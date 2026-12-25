@@ -16,7 +16,7 @@ from pydantic_ai.messages import (
 )
 
 from .compact import pointer
-from .context import Snapshot, shown
+from .context import Snapshot, price, shown
 from .memory_forms import Form, Level, Pair
 from .recall import Data, text
 from .turns import Span
@@ -27,10 +27,6 @@ POINTERS = "Справка хоста о свёрнутых результата
 def opening(body: str) -> str:
     first = re.split(r"(?<=[.!?])\s|\n", body.strip(), maxsplit=1)[0]
     return first if len(first) <= 300 else first[:299] + "…"
-
-
-def price(body: str) -> int:
-    return (len(text(body)) + 3) // 4 if body else 0
 
 
 def key(span: Span) -> str:

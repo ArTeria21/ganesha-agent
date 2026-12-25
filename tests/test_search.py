@@ -13,6 +13,7 @@ from ganesha.config import Settings
 from ganesha.context import OTHERS, snapshot
 from ganesha.db import Database
 from ganesha.engine import Engine
+from ganesha.memory import Chronicle
 from ganesha.recall import ReadMemory, SearchMemory
 from ganesha.tools import Context
 from ganesha.work import finish
@@ -181,3 +182,91 @@ async def test_foreign_lines_drop_only_exact_repeats(settings: Settings, store: 
         assert set(answer) == {"address", "from", "text"}
         assert ("received" in event) == (job == delayed)
     assert lines[0]["text"] == lure and all(lure not in part for part in lead if part != section)
+
+
+async def foreign(store: Database, ctx: Context, *, shortened: bool) -> dict[str, dict[str, Any]]:
+    snap = await store.run(
+        lambda c: snapshot(
+            c,
+            job=ctx.job,
+            model=ctx.settings.model,
+            zone="UTC",
+            instructions="",
+            media={},
+            shortened=shortened,
+        )
+    )
+    return {item["address"]: item for item in snap.memory.others}
+
+
+async def test_old_foreign_answers_keep_beginning(settings: Settings, store: Database) -> None:
+    long = "Первая фраза ответа довольно длинная и говорит о маршруте. " * 3 + "Ещё деталь. " * 900
+    old = await say(store, "Расскажи подробно про дорогу и всё, что стоит взять", "a", answer=long)
+    offered = await say(store, "Куда поехать, какие есть варианты на выходные?", "b", answer=long)
+    await say(store, "Да, второй", "b")
+    voiced = await say(
+        store, "Что посоветуешь почитать в дороге, чтобы не скучать?", "c", answer=long
+    )
+    spoken = await say(store, "", "c")
+    await store.execute(
+        "INSERT INTO media(job,kind,file_id,mode,transcript) VALUES(?,'voice','v','stt','Беру')",
+        spoken,
+    )
+    fresh = await say(store, "А теперь самый свежий вопрос про что-нибудь другое", "d", answer=long)
+    here = await say(store, "Вопрос в этой беседе", "now", answer=long)
+    ctx = await context(settings, store, route="now")
+    whole = await foreign(store, ctx, shortened=False)
+    items = await foreign(store, ctx, shortened=True)
+    cut = items[f"answer:event:{old}"]
+    assert cut["cut"] == f"начало ответа, полностью event:{old}"
+    assert long.startswith(cut["text"]) and 120 <= len(cut["text"]) < 300
+    for job in (offered, voiced, fresh):
+        assert items[f"answer:event:{job}"]["text"] == long
+    # Слова владельца те же, ответ этой беседы идёт из истории, а не из этого списка.
+    owner = {k: v for k, v in whole.items() if not k.startswith("answer:")}
+    assert all(items[k] == v for k, v in owner.items())
+    assert f"answer:event:{here}" not in items
+    assert whole[f"answer:event:{old}"]["text"] == long
+
+
+async def test_page_needs_answers_read_whole(settings: Settings, store: Database) -> None:
+    long = "Подробный ответ о поездке. " * 40
+    huge = "Слово. " * 3000
+    first = await say(store, "Расскажи про поездку", "trip", answer=long)
+    second = await say(store, "Подробнее", "trip", answer=huge)
+    refs = [f"event:{first}", f"event:{second}"]
+
+    def step(name: str, key: str, **args: Any) -> ModelResponse:
+        return ModelResponse([ToolCallPart(name, args, key)], finish_reason="tool_call")
+
+    page = {"action": "page", "body": "Обсудили поездку", "refs": refs}
+    job = await enqueue(store, "page", "now", "Запиши страницу")
+    script = Script(
+        step("chronicle", "1", **page),
+        step("read_memory", "2", address=refs[0], around=1),
+        step("chronicle", "3", **page),
+        step("read_memory", "4", address=refs[1]),
+        step("read_memory", "5", address=refs[1], offset=16000),
+        step("chronicle", "6", **page),
+        final(),
+    )
+    await Engine(settings, store, script.direct).run(job)
+    results = [
+        str(r[0])
+        for r in await store.rows(
+            "SELECT c.result FROM calls c JOIN turns t ON t.id=c.turn "
+            "WHERE c.name='chronicle' ORDER BY t.id"
+        )
+    ]
+    assert refs[0] in results[0] and refs[1] in results[0]
+    # Окно не вместило огромный ответ: он в omitted и всё ещё не прочитан.
+    assert refs[1] in results[1] and refs[0] not in results[1]
+    assert json.loads(results[2])["address"].startswith("memo:")
+    settings.shorten_answers = False
+    ctx = await context(settings, store, route="later")
+    other = await say(store, "Ещё", "other", answer=long)
+    ctx = await context(settings, store, route="later")
+    item = Chronicle.model_validate(
+        {"action": "page", "body": "Коротко", "refs": [f"event:{other}"]}
+    )
+    assert await store.run(lambda c: item.apply(c, ctx))
