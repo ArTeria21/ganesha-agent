@@ -42,6 +42,17 @@ def shell_guide(settings: Settings) -> str:
     return f"Bash. {scope} {text(facts)}"
 
 
+def shown(item: Data) -> str:
+    """Строка чужого события без точных повторов. Сама запись не меняется."""
+    repeated = set()
+    if item.get("received") == item.get("time"):
+        repeated.add("received")
+    # Комната и событие ответа уже названы в его адресе и в строке события прямо перед ним.
+    if item["address"].startswith("answer:"):
+        repeated |= {"room", "event"}
+    return text({k: v for k, v in item.items() if k not in repeated})
+
+
 @dataclass(frozen=True)
 class Blocks:
     a: str
@@ -93,7 +104,7 @@ class Memory:
     def render(self, replacements: dict[str, str], *, outline: bool = False) -> Blocks:
         def line(item: Data) -> str:
             key = item["address"]
-            return replacements[key] if key in replacements else text(item)
+            return replacements[key] if key in replacements else shown(item)
 
         b = "\n".join(filter(None, [self.identity, *map(line, self.stories)]))
         c = "\n".join(
@@ -120,7 +131,7 @@ class Memory:
         """Ведущие элементы от редко меняющегося к частому. Время и адреса идут в заголовках."""
 
         def section(title: str, items: list[Data]) -> str:
-            lines = [replacements.get(i["address"], text(i)) for i in items]
+            lines = [replacements.get(i["address"], shown(i)) for i in items]
             body = "\n".join(filter(None, lines))
             return f"{title}\n{body}" if body else ""
 

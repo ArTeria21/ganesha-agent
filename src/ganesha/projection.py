@@ -16,7 +16,7 @@ from pydantic_ai.messages import (
 )
 
 from .compact import pointer
-from .context import Snapshot
+from .context import Snapshot, shown
 from .memory_forms import Form, Level, Pair
 from .recall import Data, text
 from .turns import Span
@@ -105,7 +105,7 @@ class Projection:
             k = item["address"]
             if item.get("status") in ("queued", "running"):
                 continue
-            self.prices[k] = price(text(item))
+            self.prices[k] = price(shown(item))
             if item["from"] == "owner":
                 self._offer("F7", k, "owner", {k: f"{k} · {item['room']} · владелец"})
                 continue
