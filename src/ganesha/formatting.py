@@ -23,21 +23,26 @@ _MARKUP = regex.compile(
     r"(?m)^[ \t]{0,3}```[^`\n]*\n[\s\S]*?(?:^[ \t]{0,3}```[ \t]*\r?$|(?P<unclosed>\Z))|"
     + _INLINE.pattern
 )
+_REPLY = regex.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]++(?P<heading>[^\r\n]++)|" + _MARKUP.pattern)
 _GRAPHEME = regex.compile(r"\X")
 
 
-def matches(text: str) -> Iterator[regex.Match[str]]:
-    for match in _MARKUP.finditer(text):
+def matches(text: str, *, headings: bool = True) -> Iterator[regex.Match[str]]:
+    for match in (_REPLY if headings else _MARKUP).finditer(text):
         if match["unclosed"] is not None:
             # Остаток уже просмотрен целиком, закрывающей строки в нём нет.
             yield from _INLINE.finditer(text, match.start())
             return
-        yield match
+        if match.lastgroup == "heading" and units(match[0]) > 4096:
+            # Слишком длинную строку по-прежнему можно разбить между словами.
+            yield from _INLINE.finditer(text, match.start(), match.end())
+        else:
+            yield match
 
 
 def links(text: str) -> Iterator[tuple[str, bool]]:
     """Адрес и признак, что он упирается в край текста без закрывающей скобки."""
-    for span in matches(text):
+    for span in matches(text, headings=False):
         if href := span["href"]:
             yield href, False
         elif bare := span["bare"]:
@@ -92,6 +97,27 @@ def split_text(
     return parts
 
 
+def emphasize(nested: list[MessageEntity], offset: int, length: int) -> Iterator[MessageEntity]:
+    """Выделить текст вместе со ссылками, исключая участки кода."""
+    start = 0
+    links = []
+    for entity in nested:
+        if entity.type == "text_link":
+            links.append(entity.model_copy(update={"offset": offset + entity.offset}))
+        elif entity.type == "code":
+            if start < entity.offset:
+                yield MessageEntity(
+                    type="bold", offset=offset + start, length=entity.offset - start
+                )
+            yield from links
+            links.clear()
+            yield entity.model_copy(update={"offset": offset + entity.offset})
+            start = entity.offset + entity.length
+    if start < length:
+        yield MessageEntity(type="bold", offset=offset + start, length=length - start)
+    yield from links
+
+
 def render(
     text: str, spans: list[regex.Match[str]] | None = None, base: int = 0
 ) -> tuple[str, list[MessageEntity]]:
@@ -104,8 +130,11 @@ def render(
         end = token.end() - base
         if regex.match(r"[\p{M}\p{gcb=extend}\u200d]", text[end : end + 1]):
             continue
+        nested: list[MessageEntity] = []
         url = token["href"]
         if url:
+            if token.start() and token.string[token.start() - 1] == "\\":
+                continue
             try:
                 parsed = urlsplit(url)
                 if not parsed.hostname or parsed.username is not None:
@@ -113,8 +142,13 @@ def render(
             except ValueError:
                 continue
             kind, visible = "text_link", token["label"]
-        elif token["bold"]:
-            kind, visible = "bold", token["bold"]
+        elif token.lastgroup == "heading" or token["bold"]:
+            kind = "bold"
+            heading = token.lastgroup == "heading"
+            content = token["heading"] if heading else token["bold"]
+            # Заголовок допускает выделение, а внутри **…** остаются только ссылки и код.
+            inner = [m for m in _INLINE.finditer(content) if heading or m["href"] or m["code"]]
+            visible, nested = render(content, inner)
         elif token["code"]:
             kind, visible = "code", token["code"]
         else:
@@ -125,7 +159,10 @@ def render(
         segments.extend((prefix, visible))
         offset += units(prefix)
         length = units(visible)
-        entities.append(MessageEntity(type=kind, offset=offset, length=length, url=url))
+        if nested:
+            entities.extend(emphasize(nested, offset, length))
+        else:
+            entities.append(MessageEntity(type=kind, offset=offset, length=length, url=url))
         offset += length
         last = token.end() - base
     segments.append(text[last:])
