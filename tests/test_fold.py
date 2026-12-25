@@ -1,6 +1,7 @@
 """Свёртка, повод для модели и правила хроники. Всё на синтетике."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
@@ -11,7 +12,7 @@ from test_memory import say
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
-from ganesha.fold import BATCH, NOTICE, ranges
+from ganesha.fold import BATCH, NOTICE, Run, note, ranges
 from ganesha.memory import Chronicle, WriteMemory
 from ganesha.request_size import Meter, Size
 
@@ -32,9 +33,15 @@ def said(messages: list[ModelMessage]) -> list[object]:
     return [getattr(p, "content", None) or repr(p.args) for m in messages for p in m.parts]  # type: ignore[union-attr]
 
 
-async def work(settings: Settings, db: Database, number: str, *replies: ModelResponse) -> Script:
+async def work(
+    settings: Settings,
+    db: Database,
+    number: str,
+    *replies: ModelResponse,
+    words: str = "Запиши результат",
+) -> Script:
     script = Script(*replies)
-    await Engine(settings, db, script.direct).run(await enqueue(db, number))
+    await Engine(settings, db, script.direct).run(await enqueue(db, number, text=words))
     return script
 
 
@@ -82,12 +89,12 @@ async def test_fold_survives_next_message_and_restart(settings: Settings, inspec
     else:
         steps += [tool("compact_context", "f", **fold)]
     async with Database(settings.database, create=True) as db:
-        await work(settings, db, "1", *steps, final())
+        await work(settings, db, "1", *steps, final(), words="Поправка: только после 15:00")
     async with Database(settings.database) as db:
         second = (await work(settings, db, "2", final())).requests[0]
         third = (await work(settings, db, "3", final())).requests[0]
     for shown in map(repr, (second, third)):
-        assert "Билет 14 евро" not in shown
+        assert "Билет 14 евро" not in shown and "Поправка: только после 15:00" in shown
         assert "Цена сохранилась" in shown and "compact_context restore [1]" in shown
 
 
@@ -200,3 +207,12 @@ async def test_temporary_wish_keeps_term_and_original(settings: Settings, store:
     assert wish in said(script.requests[1][-1:])[0]  # type: ignore[operator]
     for kind in (Chronicle, WriteMemory):
         assert "со сроком и ссылкой event:N" in (kind.__doc__ or "")
+
+
+def test_background_notice_is_an_offer_in_first_request() -> None:
+    runs = [Run("local/0", 1, 9, 5, 3000)]
+    first = note(SimpleNamespace(previous={}), {}, 40_000, runs, background=True)  # type: ignore[arg-type]
+    assert first and "event:1…event:9" in first and "не обязанность" in first
+    later = SimpleNamespace(previous={"job": 1})
+    assert note(later, {}, 40_000, runs, background=True) is None  # type: ignore[arg-type]
+    assert note(SimpleNamespace(previous={}), {}, 40_000, [], background=True) is None  # type: ignore[arg-type]
