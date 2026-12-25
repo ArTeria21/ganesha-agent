@@ -82,6 +82,18 @@
 
 После снятия защиты группу можно рассматривать для сворачивания целиком. [`compact_context`](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/tools/compact_context.py#L643-L700) позволяет осмотреть реально показанные фрагменты, выбрать сохраняемые группы и оставить собственную заметку. [Реплики защищаются по происхождению](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/context_compaction.py#L466-L475). До замены сохранить [точный снимок](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/context_compaction.py#L607-L647) и проверить [редакцию, обоснование и вместимость кандидата](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/context_compaction.py#L958-L995). Отдельное восстановление по сохранённой ссылке допускается без новой заметки и без повторного вызова инструмента.
 
+### Что повторяется между задачами
+
+Дополнено 25 декабря 2026 года по версии 7.13.3 и [7.14.8, снимок `0cd093c`](https://github.com/razzant/ouroboros/tree/0cd093c87264adb3c300c37600cdb08e8221b31f). Прочитан код, приложение не запускалось.
+
+- **Сырые результаты прошлых задач не повторяются.** Новая задача собирается из [системной части и самой задачи](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/context_fit.py#L367-L373). От прежних остаются слова и [строка на задачу](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/memory_view.py#L111).
+- **Автоматической свёртки ради экономии нет.** Цель Low — [повод для модели, а не граница](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/context_budget.py#L273-L279). Приложение само убирает фрагменты только при нехватке окна.
+- **Модель видит размер и цену.** Факты раунда [дописываются в конец переписки](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/loop_messages.py#L1095-L1122). В 7.14.8 к ним добавлен готовый вызов свёртки.
+- **Начало запроса к Codex разрезано на элементы.** Стабильные блоки идут [отдельными system-элементами](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/llm_messages.py#L401-L466), изменчивый C — сообщением перед задачей. [Ключ кеша](https://github.com/razzant/ouroboros/blob/0cd093c87264adb3c300c37600cdb08e8221b31f/ouroboros/llm_claudexor.py#L464-L485) общий на установку и модель. Польза в исходниках обоснована счётчиком `cached_tokens`. В нашей живой пробе тот же счётчик засчитал чужой текст, поэтому доказательством мы его не считаем.
+- **Страницу пишет сама ведущая модель,** когда тема закрыта по смыслу. Порогов размера нет.
+
+Что из этого перенесено и что сделано иначе, записано в [ADR 002](../adr/002-context.md#меньше-входа-без-потери-памяти).
+
 ### Отказ по размеру и восстановление
 
 1. Различать [переполнение контекста, ограничение одной строки, тела запроса и длины ответа](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/context_budget.py#L282-L316). При измеримом переполнении [рассчитать избыток и запас](https://github.com/razzant/ouroboros/blob/6c21473b74007d93dcd2b13f58215c66f116f217/ouroboros/loop_model_call.py#L1408-L1437) для следующего шага. Если нет числа и надёжной опоры для оценки, величина избытка неизвестна.
