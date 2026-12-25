@@ -6,11 +6,12 @@ import pytest
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from test_engine import Script, enqueue, final
+from test_memory import say
 
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
-from ganesha.fold import BATCH
+from ganesha.fold import BATCH, NOTICE, ranges
 from ganesha.request_size import Meter, Size
 
 # Около половины пачки. Два чтения в группе дают пачку с запасом.
@@ -23,6 +24,11 @@ def read_twice(number: str) -> ModelResponse:
         [ToolCallPart("read_file", {"path": "schedule"}, number + side) for side in "ab"],
         finish_reason="tool_call",
     )
+
+
+def said(messages: list[ModelMessage]) -> list[object]:
+    """Содержимое без меток времени самого объекта."""
+    return [getattr(p, "content", None) or repr(p.args) for m in messages for p in m.parts]  # type: ignore[union-attr]
 
 
 async def work(settings: Settings, db: Database, number: str, *replies: ModelResponse) -> Script:
@@ -128,3 +134,46 @@ async def test_erased_turn_does_not_break_next_reply(settings: Settings, store: 
     await store.execute("UPDATE turns SET response=x'',problem='Удалено владельцем'")
     await store.execute("UPDATE calls SET result=''")
     assert (await work(settings, store, "2", final())).requests
+
+
+NOTICE_TEXT = "Справка хоста, не поручение"
+
+
+@pytest.mark.parametrize("model", ["synthetic:one", "anthropic:one"])
+async def test_notice_after_threshold_only_in_tail(
+    settings: Settings, store: Database, model: str
+) -> None:
+    (settings.workspace / "schedule").write_text(LINE * (NOTICE // 8))
+    steps = [tool("read_file", f"r{n}", path="schedule") for n in range(6)]
+    script = Script(*steps, final())
+    script.direct = replace(script.direct, name=model)
+    await Engine(settings, store, script.direct).run(await enqueue(store))
+    seen = [NOTICE_TEXT in repr(request) for request in script.requests]
+    assert not seen[0]
+    # По строке на переход порога, не на каждый запрос.
+    assert (0 < sum(seen) < 6) is (model == "synthetic:one")
+    for number, request in enumerate(script.requests):
+        assert NOTICE_TEXT not in repr(request[:-1])
+        if seen[number]:
+            assert "compact_context action=fold groups=[" in repr(request[-1])
+            if number + 1 < len(script.requests):
+                # Следующий запрос продолжает этот без строки.
+                # Первое сообщение с часами собирает context, здесь сравнивается история.
+                later = script.requests[number + 1][1 : len(request) - 1]
+                assert said(later) == said(request[1:-1])
+
+
+async def test_background_ranges_skip_mail_and_pages(settings: Settings, store: Database) -> None:
+    for number in range(5):
+        await say(store, f"Реплика {number}", answer="Длинный ответ. " * 200)
+    await store.execute(
+        """INSERT INTO turns(job,model,response,digest,problem) VALUES (3,'m',x'','','стёрто')"""
+    )
+    await store.execute(
+        """INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
+           SELECT max(id),0,'m','gmail','read','done','' FROM turns"""
+    )
+    job = await say(store, "Своё время", "other")
+    await store.execute("UPDATE inbox SET actor='background' WHERE id=?", job)
+    runs = await store.run(lambda c: ranges(c, job))
+    assert sorted((r.first, r.last) for r in runs) == [(1, 2), (4, 5)]

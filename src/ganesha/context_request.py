@@ -4,9 +4,11 @@ import asyncio
 import json
 import math
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 
+from pydantic_ai.messages import ModelRequest, SystemPromptPart
 from pydantic_ai.tools import ToolDefinition
 
 from . import fold, tracing
@@ -110,7 +112,13 @@ class Round:
         tools: dict[str, type[Tool]],
         view: Projection,
         measure: Meter,
+        *,
+        runs: Sequence[fold.Run] = (),
+        background: bool = False,
     ):
+        self.runs = list(runs)
+        self.background = background
+        self.tell = not model.startswith(fold.HIDDEN)
         self.snap = view.snap
         self.window = limits(settings, model, self.snap)
         self.active = bool(self.snap.previous)
@@ -196,6 +204,18 @@ class Round:
             if size.wire >= before.wire or size.raw > before.raw:
                 self.apply_notes = False
                 size, content = before, original
+        if self.tell and (
+            line := fold.note(
+                self.snap,
+                content.groups,
+                math.ceil(size.raw * frame.window.ratio),
+                self.runs,
+                background=self.background,
+            )
+        ):
+            said = ModelRequest([SystemPromptPart(line)])
+            content = replace(content, messages=[*content.messages, said])
+            size = await self.measure.size(content.messages, tools, reply)
         return Candidate(frame, outline, level, reply, tools, content, size, reason, rescue=rescue)
 
     async def compose(self, mode: str, outline: bool, reason: str) -> Candidate:
@@ -322,6 +342,7 @@ class Round:
 
     async def retry(self, old: Candidate, error: Refusal) -> Candidate | None:
         """Один отказ разрешает одну отправку. Бесполезные проходы остаются локальными."""
+        self.tell = False
         if error.limit:
             if error.kind == "total":
                 self.window = replace(
@@ -454,8 +475,17 @@ async def ask(
     heard: tuple[int, ...],
 ) -> None:
     projection = await asyncio.to_thread(Projection, snap)
+    runs = await ctx.store.run(partial(fold.ranges, job=ctx.job))
     async with meter(model) as measure:
-        round_ = Round(ctx.settings, model.name, tools, projection, measure)
+        round_ = Round(
+            ctx.settings,
+            model.name,
+            tools,
+            projection,
+            measure,
+            runs=runs,
+            background=ctx.message.actor == "background",
+        )
         candidate = await round_.start()
         while True:
             excess = candidate.excess(round_.active)
