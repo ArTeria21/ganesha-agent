@@ -18,16 +18,16 @@ MAX_TEXT = 250_000
 
 
 class Query(BaseModel):
-    _filter_hint: ClassVar[str] = (
+    domain_hint: ClassVar[str] = (
         "В include_domains и exclude_domains укажи домен или расширение без схемы, порта, ? и #. "
         "Например, example.org, *.example.org, .org или example.org/docs."
     )
-    _date_hint: ClassVar[str] = "Укажи существующую дату в формате YYYY-MM-DD."
+    date_hint: ClassVar[str] = "Укажи существующую дату в формате YYYY-MM-DD, например 2024-02-29."
     model_config = ConfigDict(
         extra="forbid",
         strict=True,
         hide_input_in_errors=True,
-        json_schema_extra={"description": _filter_hint},
+        json_schema_extra={"description": domain_hint},
     )
     objective: str = Field(min_length=1, max_length=1500)
     search_queries: list[str] = Field(min_length=1, max_length=6)
@@ -37,7 +37,7 @@ class Query(BaseModel):
     include_domains: list[str] = Field(default_factory=list, max_length=20)
     exclude_domains: list[str] = Field(default_factory=list, max_length=20)
     after_date: str | None = Field(
-        default=None, pattern=r"^\d{4}-\d\d-\d\d$", description=_date_hint
+        default=None, pattern=r"^\d{4}-\d\d-\d\d$", description=date_hint
     )
     location: str | None = Field(default=None, pattern=r"^[a-zA-Z]{2}$")
     fresh: bool = False
@@ -52,11 +52,11 @@ class Query(BaseModel):
             extension = host.startswith(".")
             domain = host[1:] if extension else host.removeprefix("*.")
             if re.search(r"[\s\\?#\x00-\x1f\x7f]", entry) or (extension and slash):
-                raise ValueError(cls._filter_hint)
+                raise ValueError(cls.domain_hint)
             try:
                 ascii_name = domain.encode("idna").decode("ascii").lower()
             except UnicodeError:
-                raise ValueError(cls._filter_hint) from None
+                raise ValueError(cls.domain_hint) from None
             labels = ascii_name.split(".")
             if (
                 (not extension and len(labels) < 2)
@@ -64,7 +64,7 @@ class Query(BaseModel):
                 or labels[-1].isdigit()
                 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels)
             ):
-                raise ValueError(cls._filter_hint)
+                raise ValueError(cls.domain_hint)
         return entries
 
     @field_validator("after_date")
@@ -74,7 +74,7 @@ class Query(BaseModel):
             try:
                 date.fromisoformat(value)
             except ValueError:
-                raise ValueError(cls._date_hint) from None
+                raise ValueError(cls.date_hint) from None
         return value
 
     @field_validator("search_queries")

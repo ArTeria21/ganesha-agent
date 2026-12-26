@@ -1,4 +1,7 @@
+import json
+
 import pytest
+import test_papers
 import test_research
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
@@ -9,7 +12,9 @@ from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.research import ResearchPython, Search
+from ganesha.work import claim, recover
 
+catalog = test_papers.catalog
 provider = test_research.provider
 
 
@@ -105,3 +110,62 @@ async def test_policy_reaches_parallel_unchanged(
         await Search.model_validate({**ASK, **policy}).execute(ctx)
     (body,) = provider.bodies
     assert body["advanced_settings"]["source_policy"] == policy
+
+
+@pytest.mark.parametrize("bad_index", [0, 1])
+@pytest.mark.parametrize(
+    ("invalid", "field", "hint"),
+    [
+        ("search('x', ['x'], include_domains=['privateword'])", "include_domains", ".org"),
+        ("search('x', ['x'], exclude_domains=['privateword'])", "exclude_domains", ".org"),
+        ("search('x', ['x'], after_date='2100-02-29')", "after_date", "YYYY-MM-DD"),
+        ("search_papers('x', provider='privateword')", "provider", "crossref"),
+        ("search_papers('privateword', updates=True)", "updates", "DOI"),
+        ("extract(['https://user:privateword@example.org'])", "urls", "https://"),
+    ],
+)
+async def test_invalid_branch_keeps_paid_result(
+    settings: Settings,
+    store: Database,
+    provider: Provider,
+    catalog: test_papers.Catalog,
+    invalid: str,
+    field: str,
+    hint: str,
+    bad_index: int,
+) -> None:
+    ctx = await context(settings, store)
+    calls = ["search('Музей', ['адрес'], preview_chars=100)"]
+    calls.insert(bad_index, invalid)
+    program = ResearchPython(code=f"import asyncio\nawait asyncio.gather({', '.join(calls)})")
+    response = json.loads(await program.execute(ctx))
+    assert response["requests"] == 1
+    results = json.loads(response["result"])
+    bad, good = results[bad_index], results[1 - bad_index]
+    assert bad["items"] == [] and bad["found"] == 0
+    assert field in bad["error"] and hint in bad["error"]
+    assert "privateword" not in bad["error"] and "2100-02-29" not in bad["error"]
+    assert good["found"] == 1 and good["items"][0]["url"] == test_research.B
+    assert not good["items"][0]["cached"]
+
+    await store.run(recover)
+    (visit,) = await store.rows("SELECT state,charge,usage FROM web")
+    assert visit["state"] == "done" and json.loads(visit["usage"])["search_id"] == "one"
+    await store.run(lambda db: claim(db, ctx.job))
+    again = json.loads(await program.execute(ctx))
+    hit = json.loads(again["result"])[1 - bad_index]["items"][0]
+    assert hit["cached"] and hit["source"] == good["items"][0]["source"]
+    assert len(provider.bodies) == 1 and not catalog.requests
+    (charge,) = await store.rows("SELECT id,state,amount FROM costs")
+    assert tuple(charge) == (visit["charge"], "estimated", 10000)
+
+
+async def test_unknown_option_is_not_echoed(
+    settings: Settings, store: Database, provider: Provider
+) -> None:
+    ctx = await context(settings, store)
+    code = "await search('x', ['x'], private_key='private_value')"
+    result = json.loads(await ResearchPython(code=code).execute(ctx))
+    assert result["requests"] == 0 and not provider.bodies
+    error = json.loads(result["result"])["error"]
+    assert error and "private_key" not in error and "private_value" not in error

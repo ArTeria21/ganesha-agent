@@ -357,15 +357,49 @@ async def program(ctx: Context, code: str) -> str:
             attempts[k] = group.create_task(fetch_items())
         return await attempts[k]
 
+    def invalid(model: type[Query | Pages | papers.PaperQuery], exc: ValidationError) -> Data:
+        # Отказ до lookup не должен отменять уже оплачиваемых соседей в gather.
+        # Даже имя лишнего параметра может содержать частные данные.
+        loc = exc.errors(include_input=False, include_context=False, include_url=False)[0]["loc"]
+        field = loc[0] if loc else None
+        if not loc and model is papers.PaperQuery:
+            field = "updates"  # Условие на сочетание полей проверяет вся модель.
+        if isinstance(field, str) and field in model.model_fields:
+            hint = {
+                "include_domains": Query.domain_hint,
+                "exclude_domains": Query.domain_hint,
+                "after_date": Query.date_hint,
+                "urls": "Нужны публичные адреса без авторизации, например https://example.org/.",
+                "provider": "Выбери arxiv или crossref.",
+                "updates": "Для исправлений нужны crossref и DOI вида 10.1234/abc.",
+                "query": "Укажи непустой запрос до 400 знаков.",
+                "max_results": f"Укажи целое число от 1 до {10 if model is papers.PaperQuery else 20}.",
+            }.get(field, "Сверь тип и допустимые значения с описанием инструмента.")
+            message = f"Проверь параметр {field}. {hint}"
+        else:
+            message = "Используй только параметры из описания инструмента."
+        return {"items": [], "found": 0, "error": message}
+
     async def search(objective: str, search_queries: list[str], **options: Any) -> Data:
-        tool = Query(objective=objective, search_queries=search_queries, **options)
+        try:
+            tool = Query(objective=objective, search_queries=search_queries, **options)
+        except ValidationError as exc:
+            return invalid(Query, exc)
         return tool.preview(await lookup("search", tool))
 
     async def search_papers(query: str, **options: Any) -> Data:
-        return await lookup("papers", papers.PaperQuery(query=query, **options))
+        try:
+            tool = papers.PaperQuery(query=query, **options)
+        except ValidationError as exc:
+            return invalid(papers.PaperQuery, exc)
+        return await lookup("papers", tool)
 
     async def extract(urls: list[str], **options: Any) -> Data:
-        return await lookup("extract", Pages(urls=urls, **options))
+        try:
+            tool = Pages(urls=urls, **options)
+        except ValidationError as exc:
+            return invalid(Pages, exc)
+        return await lookup("extract", tool)
 
     async def read_source(source: int, offset: int = 0) -> Data:
         # В программе доступны только материалы этой работы.
