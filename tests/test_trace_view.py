@@ -7,15 +7,19 @@ import pytest
 import test_background
 from test_background import launch, start, worker
 from test_engine import Script, enqueue, final
+from test_schedule import START, advance, issue
 from test_skills import call
 from test_telegram import bind
 
 from ganesha import schedule
 from ganesha.config import Settings
 from ganesha.db import Database
+from ganesha.engine import Engine
 from ganesha.forget import forget
+from ganesha.memory import MEMORY_TOOLS
 from ganesha.recall import read, text
 from ganesha.tools import ToolFailure
+from ganesha.work import recover
 
 route = test_background.route  # фоновый маршрут для каждого теста
 LINK = "https://example.org/print"
@@ -116,11 +120,65 @@ async def test_paused_run_keeps_done_work(settings: Settings, store: Database) -
     job = await study(settings, store)
     ask = await enqueue(store, "ask", text="Что успел до паузы?")
     await store.execute("UPDATE runs SET outcome='cancelled' WHERE job=?", job)
-    # Повторно запрошенное действие отмечается: хост вернул прежний результат без исполнения.
+    # Пропущенный повтор не должен читаться как второе выполнение.
     await store.execute("UPDATE calls SET reused=1 WHERE name='background_result'")
     run = (await trace(store, job, ask))["run"]
     assert run["outcome"] == "cancelled" and run["calls"][0]["state"] == "done"
-    assert run["calls"][-1]["repeated"] is True
+    assert run["calls"][-1]["repeat"] == "пропущен, взята прежняя квитанция"
+
+
+async def test_long_run_keeps_last_calls(settings: Settings, store: Database) -> None:
+    job = await study(settings, store)
+    ask = await enqueue(store, "ask", text="Что делал в конце?")
+    await store.execute(
+        """WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i+1 FROM n WHERE i<149)
+           INSERT INTO calls(turn,ordinal,call_id,name,effect,state,result)
+           SELECT (SELECT max(id) FROM turns WHERE job=?),i,'x'||i,'read_memory','read','done',
+                  'не адрес' FROM n""",
+        job,
+    )
+    run = (await trace(store, job, ask))["run"]
+    assert len(run["calls"]) == 40 and run["omitted_calls"] == 14
+    assert run["calls"][-1] == {"tool": "read_memory", "state": "done"}
+
+
+async def test_timer_runs_have_no_event(settings: Settings, store: Database) -> None:
+    job = await study(settings, store)
+    reminder = await issue(store, settings, kind="reminder", rule="every 1h", body="Чай", job=None)
+    await advance(store, START + 3600)
+
+    def histories(db: Any) -> list[dict[str, Any]]:
+        return [schedule.listing(db, n)[0]["history"][0] for n in (1, int(reminder["id"]))]
+
+    wake, timer = await store.run(histories)
+    assert wake["event"] == f"event:{job}" and "event" not in timer
+
+
+async def test_owner_follows_trace_after_restart(settings: Settings) -> None:
+    async with Database(settings.database, create=True) as db:
+        job = await study(settings, db)
+        (memo,) = (await db.rows("SELECT id FROM memories WHERE name='knowledge/print'"))[0]
+    script = Script(
+        call("scheduled_jobs", "jobs", number=1),
+        call("read_memory", "event", address=f"event:{job}"),
+        call("read_memory", "memo", address=f"memo:{memo}"),
+        final("Продолжу со сравнения оттисков"),
+    )
+    async with Database(settings.database) as db:
+        await db.run(recover)
+        ask = await enqueue(db, "ask", text="Чем занимался, что проверил?")
+        await Engine(settings, db, script.direct, (*MEMORY_TOOLS, *schedule.TOOLS)).run(ask)
+        listed, opened, note = [
+            row["result"]
+            for row in await db.rows(
+                """SELECT c.result FROM calls c JOIN turns t ON t.id=c.turn
+                   WHERE t.job=? ORDER BY c.turn,c.ordinal""",
+                ask,
+            )
+        ]
+    assert f'"event":"event:{job}"' in listed
+    assert f'"address":"memo:{memo}"' in opened
+    assert NOTE in note
 
 
 async def test_dialog_turn_has_no_run(settings: Settings, store: Database) -> None:

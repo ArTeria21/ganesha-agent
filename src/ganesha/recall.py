@@ -193,25 +193,30 @@ def readable(db: sqlite3.Connection, address: str, job: int | None) -> bool:
 
 def traces(db: sqlite3.Connection, run: sqlite3.Row, job: int | None) -> Data:
     """Что на деле произошло в собственном ходе. Без аргументов и текстов результатов."""
-    calls: list[Data] = []
-    for row in db.execute(
-        """SELECT c.name,c.state,c.reused,c.resolution,c.result FROM calls c
-           JOIN turns t ON t.id=c.turn WHERE t.job=? ORDER BY c.turn,c.ordinal""",
+    # Большие результаты чтений не извлекаем: нужен только адрес новой записи.
+    rows = db.execute(
+        """SELECT c.name,c.state,c.reused,c.resolution,
+             CASE WHEN c.name IN ('write_memory','chronicle') AND c.state='done'
+                  THEN CASE WHEN json_valid(c.result)
+                       THEN json_extract(c.result,'$.address') END END AS address,
+             count(*) OVER () AS total
+           FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=?
+           ORDER BY c.turn DESC,c.ordinal DESC LIMIT 40""",
         (run["job"],),
-    ):
+    ).fetchall()
+    calls: list[Data] = []
+    for row in reversed(rows):
         item: Data = {"tool": row["name"][:64], "state": row["state"]}
         if row["reused"]:
-            item["repeated"] = True
+            item["repeat"] = "пропущен, взята прежняя квитанция"
         if row["resolution"]:
             item["resolution"] = row["resolution"]
-        if row["name"] in ("write_memory", "chronicle") and row["state"] == "done":
-            address = json.loads(row["result"]).get("address", "")
-            if address and readable(db, address, job):
-                item["address"] = address
+        if row["address"] and readable(db, row["address"], job):
+            item["address"] = row["address"]
         calls.append(item)
-    result: Data = {"plan": run["plan"], "outcome": run["outcome"], "calls": calls[-40:]}
-    if len(calls) > 40:
-        result["omitted_calls"] = len(calls) - 40
+    result: Data = {"plan": run["plan"], "outcome": run["outcome"], "calls": calls}
+    if rows and rows[0]["total"] > len(rows):
+        result["omitted_calls"] = rows[0]["total"] - len(rows)
     found = [
         f"source:{number}"
         for (number,) in db.execute(
