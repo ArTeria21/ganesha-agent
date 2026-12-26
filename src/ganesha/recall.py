@@ -212,7 +212,8 @@ def traces(db: sqlite3.Connection, run: sqlite3.Row, job: int | None) -> Data:
         if row["resolution"]:
             item["resolution"] = row["resolution"]
         if row["address"] and readable(db, row["address"], job):
-            item["address"] = row["address"]
+            # Не под ключом address: forget считает такой результат прочитанным.
+            item["memo"] = row["address"]
         calls.append(item)
     result: Data = {"plan": run["plan"], "outcome": run["outcome"], "calls": calls}
     if rows and rows[0]["total"] > len(rows):
