@@ -84,6 +84,10 @@ def arxiv_expression(query: str) -> str:
     operator = "AND"
     for term in re.findall(r'"[^"]*"|\w+(?:\.\w+)*[+#]*', query):
         if term in ("AND", "OR", "ANDNOT"):
+            if "(" in unquoted or ")" in unquoted:
+                raise Unavailable(
+                    "Для групп в скобках укажите поля arXiv, например (all:x OR all:y) AND all:z."
+                )
             operator = term
         elif not term.isupper() and term.lower() in STOP_WORDS:
             skipped.append(term)

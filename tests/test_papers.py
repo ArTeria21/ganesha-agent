@@ -185,6 +185,8 @@ async def test_background_with_no_paid_route(
         ("to be OR the best", "all:be OR all:best"),
         ("in the", 'all:"in the"'),
         ('"in the" AND "OR"', 'all:"in the" AND all:"OR"'),
+        ('"quoted (OR)" AND topic', 'all:"quoted (OR)" AND all:topic'),
+        ("(all:x OR all:y) AND all:z", "(all:x OR all:y) AND all:z"),
         ("vitamin A", "all:vitamin AND all:A"),
         (
             'ti:"sample study" AND (au:test OR cat:cs.IR)',
@@ -196,6 +198,21 @@ async def test_background_with_no_paid_route(
 async def test_arxiv_search_expression(catalog: Catalog, query: str, expected: str) -> None:
     await papers.request(SearchPapers(query=query).body())
     assert catalog.requests[0].url.params["search_query"] == expected
+
+
+async def test_arxiv_requires_fields_for_groups(
+    settings: Settings, store: Database, catalog: Catalog
+) -> None:
+    ctx = await context(settings, store)
+    hint = "Для групп в скобках укажите поля"
+    for query in ("(diffusion OR flow) AND policy", "(diffusion OR flow AND policy"):
+        with pytest.raises(ToolFailure, match=hint):
+            await SearchPapers(query=query).execute(ctx)
+    nested = await ResearchPython(
+        code="""await search_papers('("sample study" OR sample) AND results')"""
+    ).execute(ctx)
+    assert hint in json.loads(json.loads(nested)["result"])["error"]
+    assert not catalog.requests
 
 
 async def test_arxiv_bad_query_hint(settings: Settings, store: Database, catalog: Catalog) -> None:
