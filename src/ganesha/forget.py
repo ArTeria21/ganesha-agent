@@ -308,13 +308,16 @@ def clear_progress(db: sqlite3.Connection, keep: list[int] | None = None) -> Non
     # граф удаления на чужие задания через служебные события и их ответы.
     controls = db.execute(
         """WITH erased AS (
-               SELECT DISTINCT task,route FROM inbox WHERE actor='owner'
+               SELECT id,task,route FROM inbox WHERE actor='owner'
                  AND (status='forgotten' OR id IN (SELECT value FROM json_each(?)))
            )
            SELECT id FROM inbox i WHERE actor='control' AND status!='forgotten' AND (
                (source='progress' AND (task,route) IN (SELECT task,route FROM erased))
                OR (external_id GLOB 'callback:*' AND (json_extract(payload,'$.text'),route)
-                   IN (SELECT 'progress:'||task,route FROM erased)))""",
+                   IN (SELECT 'progress:'||task,route FROM erased))
+               OR (external_id GLOB 'callback:*' AND EXISTS (
+                   SELECT 1 FROM erased e WHERE i.route=e.route
+                   AND json_extract(i.payload,'$.text') GLOB 'delivery:'||e.id||':*')))""",
         (text(keep or []),),
     ).fetchall()
     for (job,) in controls:

@@ -14,6 +14,7 @@ from .compact import choices
 from .config import Settings
 from .memory import chronicles
 from .recall import EVENTS, Data, beginning, entry, event, prompt, room, text
+from .receipts import incomplete
 from .turns import Span, history
 
 # Адаптация Ouroboros 7.13.3, см. prompts/LICENSE-Ouroboros и ADR 002.
@@ -249,6 +250,18 @@ def capture(
         told = f"event:{row['id']}" in covered
         info = event(row)
         answer = info.pop("answer", None)
+        if (
+            answer
+            and row["actor"] == "owner"
+            and row["route"].startswith("telegram:")
+            and (partial := incomplete(db, row["id"]))
+        ):
+            if role == "wake":
+                # Для рефлексии нужен сам результат, даже когда его ещё не видели.
+                info["delivery"] = partial.status()
+                answer = f"[Оригинал ответа. {partial.status()}]\n{answer}"
+            else:
+                answer = partial.history(db)
         words = " ".join(info.get(k, "") for k in ("text", "note_by_agent", "transcript"))
         if row["actor"] == "owner" and len(words.strip()) <= SHORT:
             wanted.add(said.get(info["room"], ""))

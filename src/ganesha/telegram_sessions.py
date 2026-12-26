@@ -184,7 +184,7 @@ def receive(
         item.reply_to
         and not upload
         and text not in ("/new", "/resume", "/check")
-        and not text.startswith(("/stop", "/release", "/update"))
+        and not text.startswith(("/stop", "/release", "/update", "/delivery"))
         and db.execute(
             """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
             WHERE n.job=? AND o.kind='coding' AND o.route=?
@@ -265,6 +265,19 @@ def receive(
         )
     elif settings and re.match(r"^/model(?:\s|$)", text):
         answer = model_menu(db, settings, text[6:].strip())
+    elif match := re.fullmatch(r"/delivery(?: ([1-9][0-9]{0,17}))?", text):
+        from .progress import offer_delivery
+
+        if (
+            item.unquoted
+            and not is_reply
+            and offer_delivery(db, int(match[1]) if match[1] else None, route=route)
+        ):
+            finish(db, job, "done")
+            return
+        answer = (
+            "Нет незавершённой доставки для сверки. Отправьте /delivery в нужной теме без цитаты."
+        )
     elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):
         if retry_input(db, item, job, int(match[1])):
             return

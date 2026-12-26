@@ -280,7 +280,11 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     if not row or (focus and row["id"] > focus["id"]):
         raise ToolFailure("Нет такого события.")
     if kind == "event":
+        from .receipts import incomplete
+
         record = event(row)
+        if row["actor"] == "owner" and (partial := incomplete(db, row["id"])):
+            record["delivery"] = partial.status()
         if row["source"] == "background":
             run = db.execute(
                 "SELECT job,plan,outcome,note FROM runs WHERE job=?", (number,)

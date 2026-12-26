@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
 
 from .inbox import Input
 from .json_data import json_object
+from .receipts import incomplete
 from .tools import Tool
 from .work import active, finish
 
@@ -320,6 +321,16 @@ def history(
             ] or any(r["result"] is None or r["state"] in ("pending", "started") for r in results):
                 raise ValueError("Не все вызовы получили результат")
             native = model == row["model"]
+            if (
+                not results
+                and prompt.actor == "owner"
+                and prompt.route.startswith("telegram:")
+                and (partial := incomplete(db, item["id"]))
+            ):
+                # Укороченный показ не имеет исходной подписи и ID провайдера.
+                # Журнал и группы вызовов остаются целыми.
+                response = ModelResponse([TextPart(partial.history(db))], finish_reason="stop")
+                native = False
             messages.append(response if native else portable(response))
             if results:
                 messages.append(
