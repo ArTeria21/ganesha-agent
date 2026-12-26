@@ -156,6 +156,10 @@ def links(db: sqlite3.Connection) -> dict[str, dict[str, int]]:
 
 def whole(db: sqlite3.Connection) -> set[str]:
     """Задания с планами, файлами, поручениями и расширениями не стираются наполовину."""
+    from .skills import original_research
+
+    # Чтение штатной инструкции, как и общего промпта, само по себе
+    # не повод стирать вопрос владельца. Неизвестная редакция остаётся защищённой.
     return {
         f"event:{job}"
         for (job,) in db.execute(
@@ -171,10 +175,11 @@ def whole(db: sqlite3.Connection) -> set[str]:
             UNION SELECT job FROM delegations
             UNION SELECT root FROM delegations
             UNION SELECT job FROM skill_versions
-            UNION SELECT job FROM skill_bindings WHERE opened=1
+            UNION SELECT job FROM skill_bindings WHERE opened=1 AND (version IS NULL OR version IS NOT ?)
             UNION SELECT source FROM mcp_servers
             UNION SELECT source FROM mcp_bindings
-            UNION SELECT job FROM mcp_bindings WHERE opened=1"""
+            UNION SELECT job FROM mcp_bindings WHERE opened=1""",
+            (original_research(db),),
         )
     }
 
