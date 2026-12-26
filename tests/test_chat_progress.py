@@ -160,6 +160,17 @@ def test_telegram_example() -> None:
     assert "git status --short" in text
 
 
+def test_script_comments_survive_telegram() -> None:
+    script = "# Начало\nfor n in range(1, 4):\n    print(n)\n## Конец\nprint('Готово')"
+    plain, entities = render(script)
+    assert "#" not in plain and [entity.type for entity in entities] == ["bold", "bold"]
+    fenced = f"```python\n{script}\n```"
+    assert render(fenced) == (fenced, [])
+    assert "Многострочный код заключай в тройные обратные кавычки" in " ".join(
+        prompt("system").split()
+    )
+
+
 @pytest.mark.parametrize("plan", ["separate", "group", "length", "correction"])
 async def test_native_search(
     settings: Settings,
