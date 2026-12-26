@@ -180,6 +180,8 @@ class Database:
         self.cli = asyncio.Lock()
         self.programs = asyncio.Semaphore(2)
         self.readers = asyncio.Semaphore(4)
+        self.paper_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.paper_next: dict[str, float] = {}
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
 
     def _start(self) -> None:
