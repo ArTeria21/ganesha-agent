@@ -179,6 +179,8 @@ async def run(ctx: Context, operation: str, body: Data, refresh: bool = False) -
             reason = f"Ошибка чтения ({'HTTP ' + str(code) if code else type(exc).__name__})"
             if isinstance(exc, Unavailable):
                 reason = str(exc)
+            elif code == 400 and operation == "papers" and body["provider"] == "arxiv":
+                reason = papers.ARXIV_REJECTED
             denied = code in (400, 401, 403, 404, 422, 429)
             await ctx.store.run(lambda db: sources.fail(db, visit, denied, reason))
             if isinstance(exc, asyncio.CancelledError):
@@ -198,7 +200,7 @@ class Search(Query, Tool):
 
 
 class SearchPapers(papers.PaperQuery, Tool):
-    """Поиск статей без Parallel. В query укажи публичные ключевые слова, выражение arXiv или ID с версией. Для crossref укажи название либо DOI, с updates=true ищи исправления к DOI. Выдача содержит метаданные или аннотацию. Сверь статус и текст работы, для arXiv попробуй read_page на https://arxiv.org/html/IDvN. fresh обходит местный кэш."""
+    """Поиск статей без Parallel. В query укажи публичные слова (связка AND, фразы в двойных кавычках), выражение arXiv или ID с версией. Между запросами к arXiv пауза 3 с. Для crossref укажи название либо DOI, с updates=true ищи исправления к DOI. Выдача содержит метаданные или аннотацию. Сверь статус и текст работы, для arXiv попробуй read_page на https://arxiv.org/html/IDvN. fresh обходит местный кэш."""
 
     name = "search_papers"
     effect: ClassVar[Literal["read", "write"]] = "read"

@@ -16,6 +16,7 @@ from .parallel import Data
 INTERVAL = {"arxiv": 3, "crossref": 1}
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
+ARXIV_REJECTED = "arXiv отклонил запрос. Проверьте поисковое выражение или ID."
 IDENTIFIER = r"(?:[0-9]{4}\.[0-9]{4,5}|[a-zA-Z][a-zA-Z.-]{0,40}/[0-9]{7})(?:v[1-9][0-9]{0,5})?"
 DOI = re.compile(r"10\.[0-9]{4,9}/[^\s\\\x00-\x1f\x7f]{1,300}")
 
@@ -53,6 +54,22 @@ def arxiv_number(query: str) -> str | None:
     return number if re.fullmatch(IDENTIFIER, number) else None
 
 
+def arxiv_expression(query: str) -> str:
+    parts = re.split(r'("[^"]*")', query)
+    if re.search(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all|submittedDate):", " ".join(parts[::2])):
+        return query
+    terms = []
+    for i, part in enumerate(parts):
+        if i % 2:  # Фразу в двойных кавычках передаём целиком, со знаками препинания.
+            if part[1:-1].strip():
+                terms.append(part)
+        else:
+            terms.extend(re.findall(r"\w+(?:\.\w+)*[+#]*", part))
+    if not terms:
+        raise Unavailable("В запросе нет слов. Проверьте поисковое выражение или ID arXiv.")
+    return " AND ".join("all:" + term for term in terms)
+
+
 def endpoint(body: Data) -> tuple[str, Data]:
     query, limit = body["query"], body["max_results"]
     if body["provider"] == "arxiv":
@@ -60,9 +77,7 @@ def endpoint(body: Data) -> tuple[str, Data]:
         if number := arxiv_number(query):
             params["id_list"] = number
         else:
-            if not re.search(r"\b(?:ti|au|abs|co|jr|cat|rn|all|submittedDate):", query):
-                query = "all:" + query
-            params["search_query"] = query
+            params["search_query"] = arxiv_expression(query)
         return "https://export.arxiv.org/api/query", params
     works = "https://api.crossref.org/works"
     if body["updates"]:
@@ -84,9 +99,6 @@ def card(fields: Data, authors: list[str], abstract: str = "") -> Data:
     for k in ("title", "venue", "publish_date", "updated_at", "comment"):
         if k in record:
             record[k] = record[k][:500]
-    for relation in ("update-to", "updated-by"):
-        if relation in record:
-            record[relation] = record[relation][:5]
     record["authors"] = [name[:150] for name in authors[:5]]
     record["author_count"] = len(authors)
     record["excerpts"] = [(abstract or record["title"])[:450]]
@@ -157,7 +169,7 @@ def parse(body: Data, data: bytes) -> tuple[list[Data], Data]:
             raise ValueError
         entries = feed.findall(ATOM + "entry")
         if any("/api/errors" in r.findtext(ATOM + "id", "") for r in entries):
-            raise Unavailable("arXiv отклонил запрос. Проверьте поисковое выражение или ID.")
+            raise Unavailable(ARXIV_REJECTED)
         rows = list(entries)
     else:
         response = json.loads(data)
@@ -183,15 +195,24 @@ def parse(body: Data, data: bytes) -> tuple[list[Data], Data]:
                 item["full_content"],
                 re.IGNORECASE,
             ):
-                notices.add(item["arxiv_id"])
+                notices.add("arXiv " + item["arxiv_id"])
+            # У уведомления update-to ведёт к статье, у самой статьи updated-by — к уведомлению.
+            for relation in ("update-to", "updated-by"):
+                if changes := item.get(relation):
+                    for change in changes:
+                        if change["type"].lower() in ("retraction", "withdrawal"):
+                            doi = item["doi"] if relation == "updated-by" else change["doi"]
+                            notices.add("Crossref " + doi)
+                            break
+                    item[relation] = changes[:5]
             unique.setdefault(item["url"].lower(), item)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             skipped += 1
     if skipped and not unique:
         raise Unavailable("Каталог вернул некорректные записи.")
     warnings = [f"Пропущено повреждённых записей: {skipped}"] if skipped else []
-    for number in sorted(notices):
-        warnings.append(f"В arXiv {number} упомянут отзыв. Проверьте статус работы.")
+    for reference in sorted(notices):
+        warnings.append(f"В {reference} упомянут отзыв. Проверьте статус работы.")
     return list(unique.values()), {"warnings": warnings}
 
 

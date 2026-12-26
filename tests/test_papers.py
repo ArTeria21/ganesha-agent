@@ -164,6 +164,69 @@ async def test_background_with_no_paid_route(
     assert not await store.rows("SELECT * FROM costs")
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "Test: pre-training of models",
+            "all:Test AND all:pre AND all:training AND all:of AND all:models",
+        ),
+        ("Code-19 ('long') trials", "all:Code AND all:19 AND all:long AND all:trials"),
+        ('"case-control study" results', 'all:"case-control study" AND all:results'),
+        ('"sample study"', 'all:"sample study"'),
+        (
+            'ti:"sample study" AND (au:test OR cat:cs.IR)',
+            'ti:"sample study" AND (au:test OR cat:cs.IR)',
+        ),
+        ("id:2501.12345", "id:2501.12345"),
+    ],
+)
+async def test_arxiv_search_expression(catalog: Catalog, query: str, expected: str) -> None:
+    await papers.request(SearchPapers(query=query).body())
+    assert catalog.requests[0].url.params["search_query"] == expected
+
+
+async def test_arxiv_bad_query_hint(settings: Settings, store: Database, catalog: Catalog) -> None:
+    ctx = await context(settings, store)
+    hint = "Проверьте поисковое выражение или ID"
+    catalog.status = 400
+    catalog.reply = b"private_marker"
+    with pytest.raises(ToolFailure, match=hint):
+        await SearchPapers(query="ti:").execute(ctx)
+    assert (await store.rows("SELECT state FROM web"))[0][0] == "rejected"
+    nested = await ResearchPython(code="await search_papers('ti:')").execute(ctx)
+    assert hint in nested and "private_marker" not in nested
+    with pytest.raises(ToolFailure, match="HTTP 400"):
+        await SearchPapers(query="test", provider="crossref").execute(ctx)
+    catalog.status = 200
+    catalog.reply = feed("invalid").replace(b"/abs/invalid", b"/api/errors#invalid")
+    with pytest.raises(ToolFailure, match=hint):
+        await SearchPapers(query="ti:").execute(ctx)
+    with pytest.raises(ToolFailure, match=hint):
+        await SearchPapers(query=":() -").execute(ctx)
+    assert len(catalog.requests) == 4
+
+
+async def test_crossref_retraction_notice(
+    settings: Settings, store: Database, catalog: Catalog
+) -> None:
+    ctx = await context(settings, store)
+    notices = [{"DOI": f"10.1234/erratum{i}", "type": "correction"} for i in range(5)]
+    notices.append({"DOI": "10.1234/change", "type": "retraction"})
+    message = {**work(), "updated-by": notices}
+    catalog.reply = json.dumps({"status": "ok", "message": message}).encode()
+    result = json.loads(
+        await SearchPapers(query="10.1234/example", provider="crossref").execute(ctx)
+    )
+    (warning,) = result["warnings"]
+    assert "отзыв" in warning and "10.1234/Example" in warning
+    nested = await ResearchPython(
+        code="await search_papers('10.1234/example',provider='crossref')"
+    ).execute(ctx)
+    assert json.loads(json.loads(nested)["result"])["warnings"] == [warning]
+    assert len(catalog.requests) == 1
+
+
 async def test_crossref_bibliography_doi_and_updates(
     settings: Settings, store: Database, catalog: Catalog
 ) -> None:
@@ -204,6 +267,7 @@ async def test_crossref_bibliography_doi_and_updates(
     correction = SearchPapers(query="10.1234/example", provider="crossref", updates=True)
     updates = json.loads(await correction.execute(ctx))
     assert updates["items"][0]["update-to"] == [{"doi": "10.1234/example", "type": "retraction"}]
+    assert "отзыв" in updates["warnings"][0] and "10.1234/example" in updates["warnings"][0]
     assert catalog.requests[-1].url.params["filter"] == "updates:10.1234/example"
     assert len(catalog.requests) == 3 and not await store.rows("SELECT * FROM costs")
 
