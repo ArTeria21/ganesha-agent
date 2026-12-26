@@ -102,7 +102,11 @@ def own_note(db: sqlite3.Connection) -> Data | None:
     address, body = f"memo:{row['id']}", row["body"]
     if len(body) > 4000:
         # Начало с замыслом и свежий хвост. Целиком запись читается по адресу.
-        body = f"{body[:1000]}\n[пропуск, целиком {address}]\n{body[-3000:]}"
+        gap = (
+            f"[пропуск: это не вся запись. Целиком она читается read_memory {address}, "
+            "длинный ответ дочитывается по offset. Замена без полного чтения сотрёт скрытое.]"
+        )
+        body = f"{body[:1000]}\n{gap}\n{body[-3000:]}"
     return {"address": address, "body": body}
 
 
