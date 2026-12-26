@@ -18,6 +18,7 @@ from .work import TIMEOUT, finish
 
 SHOW_AFTER = 4
 EDIT_INTERVAL = 2
+HEARTBEAT = 15
 LIFETIME = 86400
 
 STEPS = {
@@ -33,9 +34,20 @@ STEPS = {
     "search_memory": ("Ищу в памяти", "Поиск в памяти"),
     "write_memory": ("Обновляю заметку", "Запись в память"),
     "chronicle": ("Дополняю хронику", "Хроника"),
-    "search": ("Ищу источники", "Поиск"),
+    "compact_context": ("Пересобираю контекст", "Работа с контекстом"),
+    "enable_tools": ("Выбираю инструменты", "Выбор инструментов"),
+    "scheduled_jobs": ("Проверяю задания", "Список заданий"),
+    "schedule_job": ("Меняю расписание", "Расписание заданий"),
+    "start_coding": ("Передаю задачу разработчику", "Запуск разработки"),
+    "coding_status": ("Проверяю ход разработки", "Статус разработки"),
+    "coding_control": ("Управляю разработкой", "Управление разработкой"),
+    "improve_ganesha": ("Готовлю поручение на правку", "Поручение на правку"),
+    "a2a_task": ("Проверяю задачу A2A", "Задача A2A"),
+    "a2a_action": ("Обращаюсь к агенту A2A", "Запрос A2A"),
+    "search": ("Ищу в интернете", "Поиск в интернете"),
+    "search_papers": ("Ищу научные статьи", "Поиск статей"),
     "extract": ("Читаю страницы", "Чтение страниц"),
-    "research_python": ("Сверяю материалы", "Обработка материалов"),
+    "research_python": ("Обрабатываю материалы в Python", "Выполнение Python"),
     "open_source": ("Проверяю источник", "Источник"),
     "browse": ("Открываю браузер", "Просмотр страницы"),
     "read_page": ("Читаю страницу", "Чтение страницы"),
@@ -137,23 +149,41 @@ def shell_status(state: str, receipt: str, label: str) -> str:
 
 
 def pages(db: sqlite3.Connection, row: sqlite3.Row) -> list[Step]:
+    """По одной строке на поиск или полученную страницу, в том числе внутри Python."""
     turn, index = row["turn"], row["ordinal"]
     records = db.execute(
-        """SELECT s.id,json_extract(s.data,'$.url'),json_extract(s.data,'$.title'),
-                  json_type(s.data,'$.error') IS NOT NULL
-           FROM web w JOIN json_each(w.refs) r JOIN sources s ON s.id=json_extract(r.value,'$.source')
-           WHERE w.turn=? AND w.ordinal=? AND w.job=? AND w.operation!='search'
-             AND w.state='done' AND NOT json_extract(r.value,'$.duplicate') ORDER BY w.id DESC, r.key DESC LIMIT 5""",
-        (turn, index, row["job"]),
+        """SELECT w.id,w.operation,w.state,w.found,w.sent_keys='[]' AS cached,
+                  s.id AS source,json_extract(s.data,'$.url') AS url,
+                  json_extract(s.data,'$.title') AS title,json_extract(s.data,'$.format') AS format,
+                  json_type(s.data,'$.error') IS NOT NULL AS error
+           FROM web w LEFT JOIN json_each(CASE WHEN w.operation IN ('extract','read_page','browse')
+               AND w.state='done' THEN w.refs END) r ON NOT json_extract(r.value,'$.duplicate')
+           LEFT JOIN sources s ON s.id=json_extract(r.value,'$.source')
+           WHERE w.turn=? AND w.ordinal=? AND w.job=? AND (w.state='done' OR ?)
+           ORDER BY w.state='started' DESC,w.id DESC,r.key DESC LIMIT 5""",
+        (turn, index, row["job"], row["name"] == "research_python"),
     )
-    return [
-        Step(
-            (turn, index, number),
-            ("⚠️ Не открыл " if error else "✅ Прочитал ") + page_label(url, title),
-            problem=bool(error),
-        )
-        for number, url, title, error in records
-    ]
+    history = []
+    for visit in records:
+        # Отрицательный номер обращения не пересекается с номерами источников.
+        key = (turn, index, -visit["id"])
+        operation, state = visit["operation"], visit["state"]
+        current, noun = titles("search_papers" if operation == "papers" else operation)
+        if state == "started" and row["state"] == "started":
+            history.append(Step(key, f"⏳ {current}", active=True))
+        elif state != "done":
+            reason = "запрос отклонён" if state == "rejected" else "исход неизвестен"
+            history.append(Step(key, f"⚠️ {noun} · {reason}", problem=True))
+        elif operation in ("search", "papers") and type(visit["found"]) is int:
+            cached = " · из кэша" if visit["cached"] else ""
+            history.append(Step(key, f"🔎 {noun} · результатов {visit['found']}{cached}"))
+        elif visit["source"]:
+            label = page_label(visit["url"], visit["title"])
+            prefix = "✅ Выдержки · " if visit["format"] == "excerpts" else "✅ Прочитал "
+            error = bool(visit["error"])
+            text = ("⚠️ Не открыл " if error else prefix) + label
+            history.append(Step((turn, index, visit["source"]), text, problem=error))
+    return history
 
 
 def describe(
@@ -167,10 +197,22 @@ def describe(
         return [Step(key, f"↪ {noun} · прежний результат, без повтора")]
     receipt = row["receipt"] or ""
     history: list[Step] = []
-    if name in ("extract", "read_page", "browse", "research_python"):
+    if name == "research_python" or (
+        done and name in ("search", "search_papers", "extract", "read_page", "browse")
+    ):
         history = pages(db, row)
-        if done and history and name != "research_python":
+        if name != "research_python" and history:
             return history
+    if live and name == "search":
+        queries = parameters(db, row, cache).get("search_queries")
+        if isinstance(queries, list):
+            current += f" · запросов {len(queries)}"
+    if live and name == "search_papers":
+        provider = parameters(db, row, cache).get("provider", "arxiv")
+        if provider in ("arxiv", "crossref"):
+            current += " · arXiv" if provider == "arxiv" else " · Crossref"
+    if done and name == "read_skill" and parameters(db, row, cache).get("skill") == "research":
+        noun = "Чтение навыка research"
     if name in (
         "shell",
         "read_file",
@@ -193,6 +235,13 @@ def describe(
             if type(number) is int and 0 < number < 2**63:
                 _, page = source_record(db, number, access(db, row["job"]))
                 label = page_label(page.get("url"), page.get("title"))
+                part = {
+                    "abstract": "аннотацию",
+                    "metadata": "описание статьи",
+                    "excerpts": "выдержки",
+                }.get(page.get("format", ""))
+                if part:
+                    label = part if label == "страницу" else f"{part} · {label}"
         else:
             urls = args.get("urls")
             label = page_label(
@@ -242,8 +291,13 @@ class Feed:
         ]
         if self.final:
             lines.append(f"{self.status} · {self.elapsed} с")
-        elif self.status or not lines:
-            lines.append(self.status or "💭 Готовлю ответ")
+        else:
+            status = self.status or ("💭 Готовлю ответ" if not lines else "")
+            if self.elapsed >= HEARTBEAT:
+                elapsed = self.elapsed - self.elapsed % HEARTBEAT
+                status = " · ".join(filter(None, (status, f"⏱ С начала запроса ≥{elapsed} с")))
+            if status:
+                lines.append(status)
         return "\n".join(lines)
 
 
@@ -295,19 +349,36 @@ def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
         status = "💭 Готовлю ответ" if items else "⏳ Обрабатываю запрос"
         if waiting:
             status = "⏳ Жду ответа модели"
-        if items and items[0].key[2]:
+        if items and items[0].key[2] > 0:
             turn, index, _ = items[0].key
             summary = db.execute(
                 """SELECT sum(found),sum((SELECT count(*) FROM json_each(w.refs) r
                        WHERE NOT json_extract(r.value,'$.duplicate')))
                    FROM web w WHERE w.turn=? AND w.ordinal=?
                      AND w.job=(SELECT job FROM turns WHERE id=w.turn)
-                     AND w.state='done' AND w.operation!='search'""",
+                     AND w.state='done' AND w.operation IN ('extract','read_page','browse')""",
                 (turn, index),
             ).fetchone()
             if summary[1]:
                 next_step = "жду ответа модели" if waiting else "готовлю ответ"
-                status = f"📚 Прочитано {summary[0]} из {summary[1]} · {next_step}"
+                status = f"📚 Получено {summary[0]} из {summary[1]} · {next_step}"
+        if waiting:
+            requests = db.execute(
+                "SELECT count(*) FROM context_views WHERE job=?", (row["id"],)
+            ).fetchone()[0]
+            status += f" · запрос №{requests}"
+        elif not views:
+            media = db.execute(
+                """SELECT count(*) FILTER (WHERE m.artifact IS NULL),
+                          count(*) FILTER (WHERE m.mode='stt' AND c.state='reserved')
+                   FROM media m JOIN inbox i ON i.id=m.job LEFT JOIN costs c ON c.id=m.charge
+                   WHERE i.task=? AND i.actor='owner' AND i.status!='forgotten'""",
+                (task,),
+            ).fetchone()
+            if media[1]:
+                status = "🎙 Жду расшифровку голосового"
+            elif media[0]:
+                status = "⏳ Готовлю вложения"
     # Сверка относится к конкретному вызову, даже если уточнение уже отменено
     # или вызов выпал из окна недавних действий.
     unknown = db.execute(
@@ -383,7 +454,8 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
         return 0
     if row:
         if row["state"] == "sent" and row["body"] == body and not final:
-            return None
+            # Изменение журнала разбудит отправителя и до ближайшей отметки.
+            return HEARTBEAT - snapshot.elapsed % HEARTBEAT
         if row["retry_at"] > now:
             return math.ceil(float(row["retry_at"]) - now)
     db.execute(
