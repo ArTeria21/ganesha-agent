@@ -3,8 +3,11 @@
 import json
 from decimal import Decimal
 
+import httpx2
 import pytest
 import test_background as bg
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_engine import Script, enqueue, final
 from test_memory import constitutions
 from test_research import ASK, B, C, Provider
@@ -15,9 +18,11 @@ from test_telegram import bind, update
 from ganesha import office, research, skill_check, skills
 from ganesha.config import Settings
 from ganesha.db import Database
+from ganesha.direct import Direct
 from ganesha.engine import Engine
 from ganesha.forget import KEPT, forget, whole
 from ganesha.memory import MEMORY_TOOLS
+from ganesha.public_web import Page
 from ganesha.recall import ReadMemory
 from ganesha.sources import OpenSource
 from ganesha.tools import Rejected, ToolFailure
@@ -87,6 +92,96 @@ async def test_pair(
     else:
         assert len(script.requests) == 2
         assert not await store.rows("SELECT 1 FROM skill_bindings WHERE opened=1")
+
+
+@pytest.mark.parametrize("available", [B, C, None])
+async def test_requested_event_link(
+    settings: Settings,
+    store: Database,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    available: str | None,
+) -> None:
+    # Даже свежая выдача с верным фактом может содержать мёртвые адреса.
+    fact = "Выставка открылась 7 мая."
+    dispatch = provider.dispatch
+
+    async def search(request: httpx2.Request) -> httpx2.Response:
+        body = (await dispatch(request)).json()
+        body["results"] = [
+            {"url": url, "title": "Сообщение музея", "excerpts": [fact]} for url in (B, C)
+        ]
+        return httpx2.Response(200, json=body)
+
+    reads = []
+
+    async def fetch(url: str) -> Page:
+        reads.append(url)
+        if url != available:
+            httpx2.Response(404, request=httpx2.Request("GET", url)).raise_for_status()
+        return Page(url, "text/plain", fact.encode(), "utf-8")
+
+    monkeypatch.setattr(provider, "dispatch", search)
+    monkeypatch.setattr(research, "fetch", fetch)
+    candidates: list[str] = []
+    requests = []
+    limit = "По выдержке выставка открылась 7 мая. Страницу музея открыть не удалось."
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(messages)
+        if len(requests) == 1:
+            return call(
+                "search",
+                "news",
+                objective="Сообщение музея об открытии выставки",
+                search_queries=["музей открытие выставки"],
+                fresh=True,
+            )
+        part = messages[-1].parts[0]
+        assert isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+        if part.tool_name == "search":
+            candidates.extend(hit["url"] for hit in json.loads(part.content)["items"])
+        elif "HTTP 404" not in part.content:
+            item = json.loads(part.content)["items"][0]
+            assert fact in item["excerpt"]
+            return final(f"{fact} [Музей]({item['url']})")
+        if candidates:
+            return call("read_page", f"check-{len(candidates)}", url=candidates.pop(0))
+        return final(limit)
+
+    job = await enqueue(store, text="Когда открылась выставка? Дай ссылку на сообщение музея.")
+    model = Direct("synthetic:one", FunctionModel(reply))
+    await Engine(settings, store, model, research.tools(settings)).run(job)
+    assert len(provider.bodies) == 1
+    assert provider.bodies[0]["advanced_settings"]["fetch_policy"] == {
+        "max_age_seconds": 600,
+        "disable_cache_fallback": True,
+    }
+    assert reads == ([B] if available == B else [B, C])
+    [(answer,)] = await store.rows("SELECT answer FROM inbox WHERE id=?", job)
+    assert answer == (f"{fact} [Музей]({available})" if available else limit)
+    assert repr(research.GUIDE)[1:-1] in repr(requests[0])
+
+
+async def test_retry_quote_in_same_version(
+    settings: Settings, store: Database, provider: Provider
+) -> None:
+    claim = "Вход с 15:00."
+    evidence = {"source": 1, "kind": "fact", "claim": claim, "conditions": "На выставку"}
+    script = Script(
+        call("read_skill", "skill", skill="research"),
+        call("extract", "program", urls=[B]),
+        call("open_source", "long", quote="a" * 1001 + "с 15:00", **evidence),
+        call("open_source", "short", quote="с 15:00", **evidence),
+        final(f"{claim} [Программа]({B})"),
+    )
+    await engine(settings, store, script).run(await enqueue(store, text="Проверь время входа."))
+    long, short = await store.rows(
+        "SELECT state,result FROM calls WHERE name='open_source' ORDER BY turn"
+    )
+    assert long["state"] == "failed" and short["state"] == "done"
+    assert json.loads(short["result"]).items() >= {**evidence, "quote": "с 15:00"}.items()
+    assert len(provider.bodies) == 1
 
 
 async def test_quiet_experiment_used_in_chat_then_forgotten(
