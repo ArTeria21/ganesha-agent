@@ -1202,3 +1202,40 @@ async def test_own_note_in_agenda_is_bounded_and_respects_archive(
     body = data["own_time"]["body"]
     assert body.startswith("Начало") and body.endswith("Конец") and len(body) < 4200
     assert data["own_time"]["address"] in body
+
+
+async def test_clipped_own_note_is_readable_before_replacement(
+    settings: Settings, store: Database
+) -> None:
+    """Интерес и ссылка посередине не входят в повестку, но дочитываются по offset."""
+    await bind(store)
+    await start(store, settings)
+    [(seed,)] = await store.rows("SELECT id FROM memories WHERE name=?", background.AGENDA)
+    middle = f"Интерес: линогравюра {PRINT}"
+    body = f"Начало {'x' * 17000} {middle} {'y' * 5000} Конец"
+    await store.run(
+        lambda c: append(
+            c,
+            key=background.AGENDA,
+            kind="knowledge",
+            job=None,
+            refs=[],
+            previous=seed,
+            body=body,
+        )
+    )
+    [(note,)] = await store.rows("SELECT max(id) FROM memories WHERE name=?", background.AGENDA)
+    script = Script(
+        call("read_memory", "head", address=f"memo:{note}"),
+        call("read_memory", "tail", address=f"memo:{note}", offset=16000),
+        final(),
+    )
+    await launch(worker(settings, store, script))
+    wake = repr(script.requests[0])
+    assert middle not in wake and f"пропуск, целиком memo:{note}" in wake
+    assert "Не вышло\\nдочитать — не заменяй запись" in wake
+    head, tail = [
+        json.loads(row[0]) for row in await store.rows("SELECT result FROM calls ORDER BY turn")
+    ]
+    assert middle not in head["fragment"] and middle in tail["fragment"]
+    assert tail["offset"] + len(tail["fragment"]) == head["length"]
