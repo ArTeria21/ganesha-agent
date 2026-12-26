@@ -17,6 +17,27 @@ INTERVAL = {"arxiv": 3, "crossref": 1}
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
 ARXIV_REJECTED = "arXiv отклонил запрос. Проверьте поисковое выражение или ID."
+STOP_WORDS = frozenset(
+    [
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "with",
+    ]
+)
 IDENTIFIER = r"(?:[0-9]{4}\.[0-9]{4,5}|[a-zA-Z][a-zA-Z.-]{0,40}/[0-9]{7})(?:v[1-9][0-9]{0,5})?"
 DOI = re.compile(r"10\.[0-9]{4,9}/[^\s\\\x00-\x1f\x7f]{1,300}")
 
@@ -55,19 +76,27 @@ def arxiv_number(query: str) -> str | None:
 
 
 def arxiv_expression(query: str) -> str:
-    parts = re.split(r'("[^"]*")', query)
-    if re.search(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all|submittedDate):", " ".join(parts[::2])):
+    unquoted = re.sub(r'"[^"]*"', " ", query)
+    if re.search(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all|submittedDate):", unquoted):
         return query
-    terms = []
-    for i, part in enumerate(parts):
-        if i % 2:  # Фразу в двойных кавычках передаём целиком, со знаками препинания.
-            if part[1:-1].strip():
-                terms.append(part)
-        else:
-            terms.extend(re.findall(r"\w+(?:\.\w+)*[+#]*", part))
-    if not terms:
-        raise Unavailable("В запросе нет слов. Проверьте поисковое выражение или ID arXiv.")
-    return " AND ".join("all:" + term for term in terms)
+    expression: list[str] = []
+    skipped = []
+    operator = "AND"
+    for term in re.findall(r'"[^"]*"|\w+(?:\.\w+)*[+#]*', query):
+        if term in ("AND", "OR", "ANDNOT"):
+            operator = term
+        elif not term.isupper() and term.lower() in STOP_WORDS:
+            skipped.append(term)
+        elif term.strip('"').strip():
+            if expression:
+                expression.append(operator)
+            expression.append("all:" + term)
+            operator = "AND"
+    if expression:
+        return " ".join(expression)
+    if skipped:
+        return 'all:"' + " ".join(skipped) + '"'
+    raise Unavailable("В запросе нет слов. Проверьте поисковое выражение или ID arXiv.")
 
 
 def endpoint(body: Data) -> tuple[str, Data]:

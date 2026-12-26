@@ -169,11 +169,23 @@ async def test_background_with_no_paid_route(
     [
         (
             "Test: pre-training of models",
-            "all:Test AND all:pre AND all:training AND all:of AND all:models",
+            "all:Test AND all:pre AND all:training AND all:models",
         ),
         ("Code-19 ('long') trials", "all:Code AND all:19 AND all:long AND all:trials"),
         ('"case-control study" results', 'all:"case-control study" AND all:results'),
         ('"sample study"', 'all:"sample study"'),
+        (
+            '"graph neural networks" AND "drug discovery"',
+            'all:"graph neural networks" AND all:"drug discovery"',
+        ),
+        ("transformer OR mamba", "all:transformer OR all:mamba"),
+        ("diffusion ANDNOT image", "all:diffusion ANDNOT all:image"),
+        ("OR open data ANDNOT", "all:open AND all:data"),
+        ("The effect of a sample on the result", "all:effect AND all:sample AND all:result"),
+        ("to be OR the best", "all:be OR all:best"),
+        ("in the", 'all:"in the"'),
+        ('"in the" AND "OR"', 'all:"in the" AND all:"OR"'),
+        ("vitamin A", "all:vitamin AND all:A"),
         (
             'ti:"sample study" AND (au:test OR cat:cs.IR)',
             'ti:"sample study" AND (au:test OR cat:cs.IR)',
