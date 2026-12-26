@@ -393,20 +393,26 @@ def interrupted(
     return row
 
 
-def offer_delivery(db: sqlite3.Connection, job: int | None, *, route: str) -> bool:
+def offer_delivery(db: sqlite3.Connection, job: int | None, *, route: str) -> str | None:
+    """По явной команде показать сверку внизу темы или ответить, что мешает."""
     row = interrupted(db, route, job)
     if not row:
-        return False
-    if not create_card(db, route, row):
-        # По явному запросу можно показать и карточку без прежней квитанции.
-        db.execute(
-            """UPDATE outbox SET state='pending',markup=NULL
-               WHERE job=(SELECT id FROM inbox WHERE source='progress' AND external_id=?
-                          AND route=? AND status!='forgotten')
-               AND state!='sending'""",
-            (str(row["task"]), route),
-        )
-    return True
+        return "В этой теме нет незавершённой доставки для сверки."
+    if create_card(db, route, row):
+        return None
+    # Отзываем кнопки старого показа. Сохраняем ограничение Telegram при 429
+    # и не перехватываем уже начатую отправку до её квитанции.
+    changed = db.execute(
+        """UPDATE outbox SET state='pending',message_id=NULL,delivered=NULL,markup=NULL,
+                  retry_at=CASE WHEN state='pending' THEN retry_at ELSE 0 END
+           WHERE job=(SELECT id FROM inbox WHERE source='progress' AND external_id=?
+                      AND route=? AND status!='forgotten')
+           AND state!='sending'""",
+        (str(row["task"]), route),
+    )
+    if not changed.rowcount:
+        return "Карточка обновляется. Если она не появилась, повторите /delivery."
+    return None
 
 
 def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:

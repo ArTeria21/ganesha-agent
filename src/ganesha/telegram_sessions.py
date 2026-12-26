@@ -268,16 +268,11 @@ def receive(
     elif match := re.fullmatch(r"/delivery(?: ([1-9][0-9]{0,17}))?", text):
         from .progress import offer_delivery
 
-        if (
-            item.unquoted
-            and not is_reply
-            and offer_delivery(db, int(match[1]) if match[1] else None, route=route)
-        ):
-            finish(db, job, "done")
+        if item.unquoted and not is_reply:
+            target = int(match[1]) if match[1] else None
+            finish(db, job, "done", offer_delivery(db, target, route=route))
             return
-        answer = (
-            "Нет незавершённой доставки для сверки. Отправьте /delivery в нужной теме без цитаты."
-        )
+        answer = "Отправьте /delivery в нужной теме отдельным сообщением без цитаты."
     elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):
         if retry_input(db, item, job, int(match[1])):
             return

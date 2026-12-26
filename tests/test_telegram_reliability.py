@@ -19,6 +19,7 @@ from aiogram.types import InlineKeyboardMarkup, Update
 from pydantic import SecretStr
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from test_delivery import Documents, prepare_job
 from test_evolution import PATH, env, repo
 from test_media import DownloadWire
 from test_memory import erase
@@ -31,11 +32,11 @@ from ganesha.config import Settings
 from ganesha.consent import display
 from ganesha.context import capture
 from ganesha.db import Database
-from ganesha.delivery import deliver, retry_delivery, take
+from ganesha.delivery import deliver, retry_delivery, show_card, take
 from ganesha.direct import Direct
 from ganesha.engine import Engine
 from ganesha.inbox import position
-from ganesha.progress import feed
+from ganesha.progress import Card, feed
 from ganesha.recall import read
 from ganesha.schema import VERSION
 from ganesha.telegram import TelegramSession, download, poll
@@ -357,6 +358,80 @@ async def test_explicit_delivery_prompt_when_no_card(store: Database) -> None:
     card = wire.sent.get_nowait()
     assert "0 из 3" in card.text and card.reply_markup
     assert await states(store) == ["unknown", "cancelled", "cancelled"]
+
+
+@pytest.mark.parametrize(("code", "command"), [(400, "/delivery"), (0, "/delivery 1")])
+async def test_delivery_command_moves_choice_to_bottom(
+    store: Database, code: int, command: str
+) -> None:
+    wire = ProgressWire()
+    await partial_answer(store, wire, code)
+    old = button(wire.edits.get_nowait().reply_markup)
+    before = await states(store)
+    for _ in range(3):
+        wire.sent.get_nowait()  # прогресс, первая часть и попытка второй
+    request = update(3, command, 17)
+    await packet(store, request, request)
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    assert wire.sent.qsize() == 1 and wire.edits.empty()
+    card = wire.sent.get_nowait()
+    assert card.message_thread_id == 17 and "1 из 3" in card.text
+    assert isinstance(card.reply_markup, InlineKeyboardMarkup)
+    current = button(card.reply_markup)
+    assert current != old
+    assert await deliver(wire.bot, store, ADDRESS, ROUTE) is None
+    assert wire.sent.empty() and wire.edits.empty()
+    await packet(store, click(4, data=old))
+    assert await states(store) == before
+    assert await store.rows(
+        "SELECT 1 FROM inbox WHERE external_id='callback:query-4' AND answer LIKE '%устарела%'"
+    )
+    origin = message(wire.ident, "card", 17, **{"from": BOT})
+    await packet(store, click(5, data=current, message=origin))
+    assert await states(store) == ["sent", "pending" if code else "verified", "pending"]
+
+
+async def test_delivery_command_during_send_and_throttling(store: Database) -> None:
+    wire = ProgressWire()
+    await partial_answer(store, wire)
+    await packet(store, update(3, "/delivery", 17))
+    wire.errors = [429]
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    await packet(store, update(4, "/delivery", 17))
+    delay = await deliver(wire.bot, store, ADDRESS, ROUTE)
+    assert delay and delay > 0 and wire.sent.qsize() == 4
+    await store.execute("UPDATE outbox SET retry_at=0")
+    card = await store.run(lambda c: take(c, ADDRESS, ROUTE))
+    assert isinstance(card, Card) and card.message_id is None
+    await packet(store, update(5, "/delivery", 17))
+    await show_card(wire.bot, store, ADDRESS, ROUTE, card)
+    await deliver(wire.bot, store, ADDRESS, ROUTE)
+    sent = [wire.sent.get_nowait() for _ in range(wire.sent.qsize())]
+    assert len(sent) == 6 and sent[-2].reply_markup
+    assert "Карточка обновляется" in sent[-1].text
+    assert await deliver(wire.bot, store, ADDRESS, ROUTE) is None
+    assert await states(store) == ["sent", "failed", "cancelled"]
+
+
+async def test_delivery_command_for_rejected_document(settings: Settings, store: Database) -> None:
+    wire = Documents()
+    route = ADDRESS.route(12)
+    await prepare_job(settings, store)
+    wire.errors = [200, 400]
+    for _ in range(2):
+        await deliver(wire.bot, store, ADDRESS, route)
+    assert await states(store) == ["sent", "failed"]
+    await packet(store, update(3, "/delivery", 12))
+    await deliver(wire.bot, store, ADDRESS, route)
+    assert wire.sent.get_nowait().text == "Файл подготовлен."
+    card = wire.sent.get_nowait()
+    assert "1 из 2" in card.text and isinstance(card.reply_markup, InlineKeyboardMarkup)
+    origin = message(wire.ident, "card", 12, **{"from": BOT})
+    await packet(store, click(4, data=button(card.reply_markup), message=origin))
+    await deliver(wire.bot, store, ADDRESS, route)
+    assert await states(store) == ["sent", "sent"]
+    assert wire.sent.empty() and len(wire.documents) == 2
+    assert len(await store.rows("SELECT id FROM turns")) == 2
 
 
 async def test_partial_delivery_keeps_complete_tool_group(store: Database) -> None:
