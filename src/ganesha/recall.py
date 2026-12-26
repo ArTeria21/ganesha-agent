@@ -183,6 +183,62 @@ def source_record(
     return row, data
 
 
+def readable(db: sqlite3.Connection, address: str, job: int | None) -> bool:
+    try:
+        read(db, address, job)
+    except ToolFailure:
+        return False
+    return True
+
+
+def traces(db: sqlite3.Connection, run: sqlite3.Row, job: int | None) -> Data:
+    """Что на деле произошло в собственном ходе. Без аргументов и текстов результатов."""
+    # Большие результаты чтений не извлекаем: нужен только адрес новой записи.
+    rows = db.execute(
+        """SELECT c.name,c.state,c.reused,c.resolution,
+             CASE WHEN c.name IN ('write_memory','chronicle') AND c.state='done'
+                  THEN CASE WHEN json_valid(c.result)
+                       THEN json_extract(c.result,'$.address') END END AS address,
+             count(*) OVER () AS total
+           FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=?
+           ORDER BY c.turn DESC,c.ordinal DESC LIMIT 40""",
+        (run["job"],),
+    ).fetchall()
+    calls: list[Data] = []
+    for row in reversed(rows):
+        item: Data = {"tool": row["name"][:64], "state": row["state"]}
+        if row["reused"]:
+            item["repeat"] = "пропущен, взята прежняя квитанция"
+        if row["resolution"]:
+            item["resolution"] = row["resolution"]
+        if row["address"] and readable(db, row["address"], job):
+            item["address"] = row["address"]
+        calls.append(item)
+    result: Data = {"plan": run["plan"], "outcome": run["outcome"], "calls": calls}
+    if rows and rows[0]["total"] > len(rows):
+        result["omitted_calls"] = rows[0]["total"] - len(rows)
+    found = [
+        f"source:{number}"
+        for (number,) in db.execute(
+            """SELECT s.id FROM sources s JOIN web w ON w.id=s.request
+               WHERE w.job=? AND w.state='done' AND json_extract(s.data,'$.error') IS NULL
+               ORDER BY s.id""",
+            (run["job"],),
+        )
+    ]
+    if opened := [address for address in found if readable(db, address, job)]:
+        result["sources"] = opened[-20:]
+    if closed := len(found) - len(opened):
+        result["closed_sources"] = closed
+    for key, query in [
+        ("findings", "SELECT id FROM findings WHERE job=? ORDER BY id"),
+        ("delivery", "SELECT state FROM outbox WHERE job=? AND part>=0 ORDER BY part"),
+    ]:
+        if values := [value for (value,) in db.execute(query, (run["job"],))]:
+            result[key] = values
+    return result
+
+
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     focus = access(db, job) if job is not None else None
     if address in ("guide:development", "guide:map"):
@@ -225,9 +281,13 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     if kind == "event":
         record = event(row)
         if row["source"] == "background":
-            run = db.execute("SELECT note FROM runs WHERE job=?", (number,)).fetchone()
-            if run and run["note"]:
-                record["reason"] = run["note"]
+            run = db.execute(
+                "SELECT job,plan,outcome,note FROM runs WHERE job=?", (number,)
+            ).fetchone()
+            if run:
+                if run["note"]:
+                    record["reason"] = run["note"]
+                record["run"] = traces(db, run, job)
         return record
     if focus and (room(focus) != room(row) or focus["actor"] != row["actor"]):
         raise ToolFailure("За материалами вернись в исходную беседу.")
@@ -484,7 +544,7 @@ class SearchMemory(Tool):
 
 
 class ReadMemory(Tool):
-    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. previous ведёт к прошлой редакции memo:N. around — соседи event:N. История — справка. offset в символах JSON."""
+    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. N — номер из адреса, в memo:N это номер редакции, а не имя записи. У своего фонового хода в run — исход, действия и открытые адреса. previous ведёт к прошлой редакции memo:N. around — соседи event:N. История — справка. offset в символах JSON."""
 
     name = "read_memory"
     effect: ClassVar[Literal["read", "write"]] = "read"

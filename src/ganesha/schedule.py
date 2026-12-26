@@ -138,7 +138,8 @@ def details(db: sqlite3.Connection, row: sqlite3.Row, *, history: bool = False) 
         plan["history"] = [
             dict(item)
             for item in db.execute(
-                """SELECT r.job AS run_job,r.revision,r.due,r.manual IS NOT NULL AS manual,
+                """SELECT r.job AS run_job,
+                    CASE WHEN i.source='background' THEN 'event:'||r.job END AS event,r.revision,r.due,r.manual IS NOT NULL AS manual,
                     r.started,r.ended,r.attempts,r.outcome,r.note,i.status,substr(i.answer,1,1000) AS answer,
                     (SELECT group_concat(DISTINCT model) FROM costs WHERE job=i.id) AS services,
                     (SELECT group_concat(DISTINCT c.name) FROM calls c JOIN turns t ON t.id=c.turn WHERE t.job=i.id AND c.state='done') AS used,
@@ -149,6 +150,10 @@ def details(db: sqlite3.Connection, row: sqlite3.Row, *, history: bool = False) 
                 (row["id"],),
             )
         ]
+        # Напоминания и проверки доступа read_memory не открывает, адрес им не обещаем.
+        for item in plan["history"]:
+            if not item["event"]:
+                del item["event"]
     else:
         plan.pop("body")
     return plan
@@ -168,7 +173,7 @@ def listing(db: sqlite3.Connection, number: int | None, offset: int = 0) -> list
 
 
 class ScheduledJobs(TransactionTool):
-    """Расписания владельца, по 25 с offset. С number — параметры и десять запусков, время в истории в секундах UTC."""
+    """Расписания владельца, по 25 с offset. С number — параметры и десять запусков, время в истории в секундах UTC. У запусков на модели фона есть event, действия покажет read_memory."""
 
     name = "scheduled_jobs"
     effect: ClassVar[Literal["read", "write"]] = "read"
