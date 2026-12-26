@@ -179,6 +179,15 @@ async def test_background_with_no_paid_route(
             'all:"graph neural networks" AND all:"drug discovery"',
         ),
         ("transformer OR mamba", "all:transformer OR all:mamba"),
+        ("lab OR test-data OR site", "all:lab OR (all:test AND all:data) OR all:site"),
+        ("lab AND data OR site", "(all:lab AND all:data) OR all:site"),
+        ("site OR lab data", "all:site OR (all:lab AND all:data)"),
+        (
+            '"red OR blue" lab OR site-"open data"',
+            '(all:"red OR blue" AND all:lab) OR (all:site AND all:"open data")',
+        ),
+        ("lab OR site ANDNOT test data", "all:lab OR all:site ANDNOT all:test AND all:data"),
+        ("all:lab AND all:data OR all:site", "all:lab AND all:data OR all:site"),
         ("diffusion ANDNOT image", "all:diffusion ANDNOT all:image"),
         ("OR open data ANDNOT", "all:open AND all:data"),
         ("The effect of a sample on the result", "all:effect AND all:sample AND all:result"),
@@ -198,6 +207,26 @@ async def test_background_with_no_paid_route(
 async def test_arxiv_search_expression(catalog: Catalog, query: str, expected: str) -> None:
     await papers.request(SearchPapers(query=query).body())
     assert catalog.requests[0].url.params["search_query"] == expected
+
+
+async def test_arxiv_or_groups_on_both_paths(
+    settings: Settings, store: Database, catalog: Catalog
+) -> None:
+    ctx = await context(settings, store)
+    query = "code-19 OR demo-set-2"
+    expected = "(all:code AND all:19) OR (all:demo AND all:set AND all:2)"
+    first = json.loads(await SearchPapers(query=query).execute(ctx))
+    result = await ResearchPython(
+        code=f"""cached = await search_papers({query!r})
+fresh = await search_papers({query!r}, fresh=True)
+[cached['items'][0]['source'], cached['items'][0]['cached'], fresh['found']]"""
+    ).execute(ctx)
+    assert json.loads(json.loads(result)["result"]) == [first["items"][0]["source"], True, 2]
+    assert [r.url.params["search_query"] for r in catalog.requests] == [expected, expected]
+    rows = await store.rows("SELECT operation,state,found,sent_keys FROM web ORDER BY id")
+    assert [tuple(row[:3]) for row in rows] == [("papers", "done", 2)] * 3
+    assert [len(json.loads(row[3])) for row in rows] == [1, 0, 1]
+    assert not await store.rows("SELECT * FROM costs")
 
 
 async def test_arxiv_requires_fields_for_groups(
