@@ -22,6 +22,7 @@ class Query(BaseModel):
     search_queries: list[str] = Field(min_length=1, max_length=6)
     mode: Literal["fast", "basic", "advanced"] = "fast"
     max_results: int = Field(default=10, ge=1, le=20)
+    preview_chars: int = Field(default=1500, ge=100, le=1500)
     include_domains: list[str] = Field(default_factory=list, max_length=20)
     exclude_domains: list[str] = Field(default_factory=list, max_length=20)
     after_date: str | None = Field(default=None, pattern=r"^\d{4}-\d\d-\d\d$")
@@ -34,6 +35,18 @@ class Query(BaseModel):
         if any(not q.strip() or len(q) > 500 for q in queries):
             raise ValueError("Укажите короткие непустые запросы")
         return queries
+
+    def preview(self, result: Data) -> Data:
+        # Один запрос и одна версия источника при разной длине показа в модели и Monty.
+        if self.preview_chars == 1500:
+            return result
+        items = []
+        for item in result["items"]:
+            snippet = item.get("excerpt", "")
+            if len(snippet) > self.preview_chars:
+                item = {**item, "excerpt": snippet[: self.preview_chars], "preview_only": True}
+            items.append(item)
+        return {**result, "items": items}
 
     def body(self) -> Data:
         settings: Data = {"max_results": self.max_results}
@@ -94,9 +107,21 @@ def freshness() -> Data:
     return {"max_age_seconds": 600, "disable_cache_fallback": True}
 
 
-def ceiling(settings: Settings, operation: str, body: Data) -> int | None:
+def ceiling(
+    settings: Settings, operation: str, body: Data, *, returned: int | None = None
+) -> int | None:
+    """До ответа резервируем максимум, после оцениваем сырую выдачу до отбора."""
     rate = settings.parallel_rates.get(f"{operation}:{body['mode']}")
-    return micros(rate * len(body.get("urls", [None]))) if rate and rate > Decimal(0) else None
+    if not rate or rate <= 0:
+        return None
+    # Нижние границы по публичным тарифам v1. Свои ставки могут быть выше.
+    unit = Decimal("0.001")
+    if operation == "extract":
+        return micros(max(rate, unit) * len(body["urls"]))
+    count = body["advanced_settings"]["max_results"] if returned is None else returned
+    base = unit if body["mode"] == "fast" else Decimal("0.005")
+    extra = max(settings.parallel_rates.get("search:extra", unit), unit)
+    return micros(max(rate, base) + max(count - 10, 0) * extra)
 
 
 def transport() -> httpx2.AsyncClient:
@@ -119,6 +144,11 @@ async def request(settings: Settings, operation: str, body: Data) -> Data:
         result = response.json()
         if not isinstance(result, dict) or not isinstance(result.get("results"), list):
             raise TypeError("Неполный ответ Parallel")
+        if (
+            operation == "search"
+            and len(result["results"]) > body["advanced_settings"]["max_results"]
+        ):
+            raise ValueError("Parallel превысил запрошенный размер выдачи")
         return result
 
 
@@ -147,6 +177,8 @@ def order(operation: str, body: Data, result: Data) -> list[Data]:
             try:
                 entry = page(item)
                 entry.pop("full_content", None)
+                if entry in candidates:
+                    continue
             except (TypeError, KeyError, ValueError, AttributeError):
                 entry = {"error": "Некорректный результат поиска"}
             candidates.append(entry)

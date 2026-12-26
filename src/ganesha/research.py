@@ -7,13 +7,14 @@ import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import httpx2
 from pydantic import Field, ValidationError
 
-from . import parallel, sources, tracing
+from . import papers, parallel, sources, tracing
 from .config import Settings
 from .costs import Budget, Unavailable, reserve, settle_cost
 from .db import Database
@@ -115,11 +116,25 @@ async def browser(ctx: Context, body: Data) -> Data:
 
 
 async def read(ctx: Context, operation: str, body: Data) -> tuple[list[Data], Data]:
+    if operation == "papers":
+        provider = body["provider"]
+        clock = asyncio.get_running_loop().time
+        if (delay := ctx.store.paper_next.get(provider, 0) - clock()) > 0:
+            await asyncio.sleep(delay)
+        try:
+            return await papers.request(body)
+        finally:
+            ctx.store.paper_next[provider] = clock() + papers.INTERVAL[provider]
     if operation in ("search", "extract"):
         answer = await parallel.request(ctx.settings, operation, body)
         usage = {
             k: answer[k] for k in ("search_id", "extract_id", "usage", "warnings") if answer.get(k)
         }
+        if operation == "search":
+            usage["returned"] = len(answer["results"])
+            usage["estimated_microusd"] = parallel.ceiling(
+                ctx.settings, operation, body, returned=usage["returned"]
+            )
         return parallel.order(operation, body, answer), usage
     if operation == "browse":
         return [await browser(ctx, body)], {}
@@ -136,7 +151,11 @@ async def read(ctx: Context, operation: str, body: Data) -> tuple[list[Data], Da
 
 
 async def run(ctx: Context, operation: str, body: Data, refresh: bool = False) -> Data:
-    async with ctx.store.readers:
+    # Пока один запрос идёт в каталог, его повтор должен дождаться записи в кэш.
+    async with (
+        ctx.store.paper_locks[body["provider"]] if operation == "papers" else nullcontext(),
+        ctx.store.readers,
+    ):
         try:
             visit = await ctx.store.run(lambda db: sources.begin(db, ctx, operation, body, refresh))
             tracing.bill(ctx.store, visit.charge)
@@ -169,13 +188,23 @@ async def run(ctx: Context, operation: str, body: Data, refresh: bool = False) -
 
 
 class Search(Query, Tool):
-    """Получить кандидатов и выдержки Parallel. Укажи цель отбора отдельно от коротких запросов. Выбери fast, basic или advanced. Ссылку и дату сохраняй. fresh просит копию не старше 10 минут без возврата к устаревшей."""
+    """Кандидаты и выдержки Parallel. Укажи цель отбора отдельно от коротких запросов. Каждый результат сверх 10 оплачивается отдельно. Для быстрого отбора доступны fast и короткие выдержки через preview_chars, затем open_source. Ссылку и дату сохраняй. fresh просит копию не старше 10 минут без возврата к устаревшей."""
 
     name = "search"
     effect: ClassVar[Literal["read", "write"]] = "read"
 
     async def execute(self, ctx: Context) -> str:
-        return compact(await run(ctx, self.name, self.body(), self.fresh))
+        return compact(self.preview(await run(ctx, self.name, self.body(), self.fresh)))
+
+
+class SearchPapers(papers.PaperQuery, Tool):
+    """Поиск статей без Parallel. В query укажи публичные ключевые слова, выражение arXiv или ID с версией. Для crossref укажи название либо DOI, с updates=true ищи исправления к DOI. Выдача содержит метаданные или аннотацию. Сверь статус и текст работы, для arXiv попробуй read_page на https://arxiv.org/html/IDvN. fresh обходит местный кэш."""
+
+    name = "search_papers"
+    effect: ClassVar[Literal["read", "write"]] = "read"
+
+    async def execute(self, ctx: Context) -> str:
+        return compact(await run(ctx, "papers", self.body(), self.fresh))
 
 
 class Extract(Pages, Tool):
@@ -249,7 +278,7 @@ async def probe_parallel(settings: Settings, store: Database) -> str:
 
 
 class ResearchPython(Tool):
-    """Разовая программа на подмножестве Python Monty. Импортируй asyncio, json, re. await search(objective, search_queries, **опции) и await extract(urls, **опции) как у прямых вызовов, результат dict с items и found либо error. В items есть url, excerpt, source. await read_source(source, offset=0) даёт text. Для параллельной работы asyncio.gather. save("имя", данные JSON) и load("имя") между запусками текущей задачи. Верни короткое последнее выражение со ссылками или print. Файлы, ключи и сеть не выдаются."""
+    """Разовая программа на подмножестве Python Monty. Импортируй asyncio, json, re. await search_papers(query, **опции), а при наличии Parallel также await search(objective, search_queries, **опции) и await extract(urls, **опции). Аргументы как у прямых вызовов, результат dict с items и found либо error. В items есть url, excerpt, source. await read_source(source, offset=0) даёт text. Для параллельной работы asyncio.gather. save("имя", данные JSON) и load("имя") между запусками текущей задачи. Верни короткое последнее выражение со ссылками или print. Файлы, ключи и сеть не выдаются."""
 
     name = "research_python"
     effect: ClassVar[Literal["read", "write"]] = "read"
@@ -295,8 +324,7 @@ async def program(ctx: Context, code: str) -> str:
         writes[name] = raw
         saved[name] = prospective[name]
 
-    async def lookup(tool: Query | Pages) -> Data:
-        operation = "search" if isinstance(tool, Query) else "extract"
+    async def lookup(operation: str, tool: Query | Pages | papers.PaperQuery) -> Data:
         body = tool.body()
         k = sources.key([operation, body])
         if k not in attempts:
@@ -322,10 +350,14 @@ async def program(ctx: Context, code: str) -> str:
         return await attempts[k]
 
     async def search(objective: str, search_queries: list[str], **options: Any) -> Data:
-        return await lookup(Query(objective=objective, search_queries=search_queries, **options))
+        tool = Query(objective=objective, search_queries=search_queries, **options)
+        return tool.preview(await lookup("search", tool))
+
+    async def search_papers(query: str, **options: Any) -> Data:
+        return await lookup("papers", papers.PaperQuery(query=query, **options))
 
     async def extract(urls: list[str], **options: Any) -> Data:
-        return await lookup(Pages(urls=urls, **options))
+        return await lookup("extract", Pages(urls=urls, **options))
 
     async def read_source(source: int, offset: int = 0) -> Data:
         # В программе доступны только материалы этой работы.
@@ -353,12 +385,13 @@ async def program(ctx: Context, code: str) -> str:
             return {"error": "Источник недоступен"}
 
     callbacks: dict[str, Callable[..., object]] = {
-        "search": search,
-        "extract": extract,
+        "search_papers": search_papers,
         "read_source": read_source,
         "save": save,
         "load": lambda name: saved[name],
     }
+    if ctx.settings.parallel_api_key:
+        callbacks.update(search=search, extract=extract)
     try:
         async with (
             asyncio.timeout(100),
@@ -414,5 +447,5 @@ async def program(ctx: Context, code: str) -> str:
 
 
 def tools(settings: Settings) -> tuple[type[Tool], ...]:
-    public = (OpenSource, ReadPage, Browse)
-    return (*public, Search, Extract, ResearchPython) if settings.parallel_api_key else public
+    public = (OpenSource, ReadPage, Browse, SearchPapers, ResearchPython)
+    return (*public, Search, Extract) if settings.parallel_api_key else public
