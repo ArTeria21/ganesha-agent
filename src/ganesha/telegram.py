@@ -5,7 +5,6 @@ import logging
 import re
 import secrets
 import sqlite3
-import sys
 import time
 from collections.abc import Buffer as BytesLike
 from collections.abc import Callable
@@ -16,14 +15,17 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (
     AiogramError,
+    ClientDecodeError,
     TelegramConflictError,
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
     TelegramUnauthorizedError,
 )
+from aiogram.methods import GetFile, GetMe, GetUpdates, Response, TelegramMethod
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -43,8 +45,31 @@ from .media import Upload
 from .media_codec import MAX_INPUT
 from .progress import save_click
 from .telegram_sessions import COMMANDS, receive
+from .telegram_status import PollState
 
 log = logging.getLogger(__name__)
+
+
+class TelegramSession(AiohttpSession):
+    """Сохранить класс HTTP-ошибки чтения при нестандартном теле ответа."""
+
+    def check_response[T](
+        self, bot: Bot, method: TelegramMethod[T], status_code: int, content: str
+    ) -> Response[T]:
+        try:
+            return super().check_response(bot, method, status_code, content)
+        except (ClientDecodeError, TypeError):
+            # aiogram разбирает JSON до статуса, а при 5xx ищет строку в
+            # description, которое может отсутствовать. Запись не переоцениваем.
+            reading = isinstance(method, GetUpdates | GetMe | GetFile)
+            if reading:
+                if 500 <= status_code < 600:
+                    raise TelegramServerError(method, f"HTTP {status_code}") from None
+                if status_code == 401:
+                    raise TelegramUnauthorizedError(method, "HTTP 401") from None
+                if status_code == 409:
+                    raise TelegramConflictError(method, "HTTP 409") from None
+            raise
 
 
 @dataclass(frozen=True)
@@ -137,6 +162,8 @@ def _download_delay(error: Exception, attempt: int) -> int | None:
         (
             TelegramNetworkError,
             TelegramServerError,
+            ClientDecodeError,
+            UnicodeDecodeError,
             TimeoutError,
             ConnectionError,
             aiohttp.ClientConnectionError,
@@ -400,6 +427,9 @@ async def poll(
     )
     offset = int(rows[0][0]) if rows else None
     received = int(rows[0]["received"]) if rows else 0
+    path = store.path.with_name("telegram-poll.json")
+    health = PollState()
+    await asyncio.to_thread(health.save, path)
     while True:
         if not 0 <= time.time() - received < 6 * 86400:
             offset = None
@@ -410,15 +440,22 @@ async def poll(
                 request_timeout=35,
                 allowed_updates=["message", "callback_query"],
             )
-        except TelegramRetryAfter as limited:
-            await asyncio.sleep(limited.retry_after)
+        except (
+            TelegramRetryAfter,
+            TelegramNetworkError,
+            TelegramServerError,
+            ClientDecodeError,
+            UnicodeDecodeError,
+            TimeoutError,
+        ) as exc:
+            # При обрыве декодирования в клиенте статус может быть потерян.
+            delay = max(1, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 3
+            await health.observe(path, exc, delay)
+            await asyncio.sleep(delay)
             continue
-        except (TelegramNetworkError, TelegramServerError, TimeoutError):
-            print("Временная ошибка приёма Telegram. Повтор через 3 с.", file=sys.stderr)
-            await asyncio.sleep(3)
-            continue
-        except (TelegramUnauthorizedError, TelegramConflictError) as exc:
-            raise RuntimeError("Проверьте токен и отсутствие второго получателя Telegram") from exc
+        except (TelegramUnauthorizedError, TelegramConflictError):
+            raise RuntimeError("Проверьте токен и отсутствие второго получателя Telegram") from None
+        await health.observe(path)
         if not updates:
             continue
         fresh = [u for u in updates if offset is None or u.update_id >= offset]
@@ -464,7 +501,7 @@ async def answer_click(
         return
     try:
         await bot.answer_callback_query(query, text=rows[0][0], show_alert=True, request_timeout=3)
-    except (AiogramError, TimeoutError):
+    except (AiogramError, TimeoutError, UnicodeDecodeError):
         # Запрос мог устареть. Ответ доступен повторно с самой карточки.
         return
 
@@ -519,7 +556,7 @@ async def command_menu(bot: Bot, owner: int) -> None:
         await bot.set_chat_menu_button(
             chat_id=owner, menu_button=MenuButtonCommands(), request_timeout=4
         )
-    except (AiogramError, OSError):
+    except (AiogramError, OSError, UnicodeDecodeError):
         log.warning("Не удалось настроить меню Telegram. Повтор при следующем запуске.")
 
 

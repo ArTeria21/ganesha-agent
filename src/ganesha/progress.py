@@ -2,6 +2,7 @@
 
 import math
 import re
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass, replace
@@ -12,6 +13,7 @@ from pydantic_ai.messages import ModelResponse
 from .captions import command, file_label, page_label
 from .inbox import Input, insert
 from .recall import access, source_record
+from .receipts import Incomplete, incomplete
 from .tools import ToolFailure
 from .turns import arguments, decode
 from .work import TIMEOUT, finish
@@ -91,6 +93,7 @@ class Card:
     task: int
     text: str
     message_id: int | None
+    buttons: tuple[tuple[str, str], ...] = ()
 
 
 def titles(name: str) -> tuple[str, str]:
@@ -272,6 +275,7 @@ class Feed:
     status: str
     final: bool
     elapsed: int
+    delivery: Incomplete | None = None
 
     def card(self) -> str:
         # В начале списка текущие шаги, затем результаты от новых к старым.
@@ -326,6 +330,7 @@ def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
     ]
     state = row["status"]
     final = state not in ("queued", "running")
+    delivery = None
     if final:
         if views and views[0] in ("failed", "size", "unfit"):
             items.insert(0, Step((0, row["id"], 0), "⚠️ Модель не вернула ответ", problem=True))
@@ -334,6 +339,9 @@ def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
         status = FINISHED.get(state, "Работа остановлена")
         if state in ("uncertain", "failed"):
             status += f" · задание №{row['id']}"
+        if state in ("done", "failed") and (delivery := incomplete(db, row["id"])):
+            prefix = "" if state == "done" else status + "\n"
+            status = prefix + f"№{row['id']} · {delivery.status(prompt=not terminal)}"
     elif row["stop"]:
         status = "⏸ Остановка запрошена · жду завершения шага"
     elif state == "queued":
@@ -393,13 +401,89 @@ def feed(db: sqlite3.Connection, task: int, *, terminal: bool = False) -> Feed:
         warning = f"{FINISHED['uncertain']} · задание №{unknown[0]}"
         if terminal:
             warning = f"⚠️ №{unknown[0]} · нужна сверка · исход неизвестен"
-        status = warning if final else " · ".join(filter(None, (status, warning)))
-    return Feed(items, status, final, max(0, int(time.time() - row["received"])))
+        if final:
+            status = warning + ("\n" + status if delivery else "")
+        else:
+            status = " · ".join(filter(None, (status, warning)))
+    return Feed(items, status, final, max(0, int(time.time() - row["received"])), delivery)
 
 
 def line(db: sqlite3.Connection, task: int) -> tuple[str, bool]:
     snapshot = feed(db, task)
     return snapshot.card(), snapshot.final
+
+
+def create_card(db: sqlite3.Connection, route: str, current: sqlite3.Row) -> int | None:
+    task = current["task"]
+    job, fresh = insert(
+        db, "progress", Input(external_id=str(task), route=route, actor="control", text="")
+    )
+    if not fresh:
+        return None
+    db.execute(
+        "UPDATE inbox SET task=?,session=?,generation=?,status='done' WHERE id=?",
+        (task, current["session"], current["generation"], job),
+    )
+    db.execute(
+        "INSERT INTO outbox(job,part,route,body,kind) VALUES (?,0,?,'','progress')",
+        (job, route),
+    )
+    return job
+
+
+def interrupted(
+    db: sqlite3.Connection, route: str, job: int | None = None, *, automatic: bool = False
+) -> sqlite3.Row | None:
+    """Без запроса показываем лишь свежий обрыв продолжения последнего ответа."""
+    if automatic:
+        last = db.execute(
+            """SELECT i.id FROM inbox i JOIN routes r USING(route,session,generation)
+               WHERE i.route=? AND i.actor='owner' ORDER BY i.id DESC LIMIT 1""",
+            (route,),
+        ).fetchone()
+        if not last:
+            return None
+        job = last[0]
+    selected = "i.id=?2" if job is not None else "?2 IS NULL"
+    row: sqlite3.Row | None = db.execute(
+        f"""SELECT i.id,i.task,i.session,i.generation FROM inbox i
+           JOIN routes r USING(route,session,generation)
+           JOIN outbox o ON o.job=i.id
+           WHERE i.route=?1 AND i.actor='owner' AND i.status IN ('done','failed')
+             AND (i.status='done' OR EXISTS (
+                 SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))
+             AND {selected}
+             AND o.part>=0 AND o.state IN ('failed','unknown')
+             AND (NOT ?3 OR (o.part>0 AND o.kind IN ('text','plain','answer')
+                  AND i.received>=unixepoch()-?4
+                  AND NOT EXISTS (SELECT 1 FROM inbox WHERE source='progress'
+                      AND external_id=CAST(i.task AS TEXT))))
+           ORDER BY i.id DESC LIMIT 1""",
+        (route, job, automatic, LIFETIME),
+    ).fetchone()
+    return row
+
+
+def offer_delivery(db: sqlite3.Connection, job: int | None, *, route: str) -> str | None:
+    """По явной команде показать сверку внизу темы или ответить, что мешает."""
+    row = interrupted(db, route, job)
+    if not row:
+        return "В этой теме нет незавершённой доставки для сверки."
+    if create_card(db, route, row):
+        return None
+    # Отзываем кнопки старого показа. Сохраняем ограничение Telegram при 429
+    # и не перехватываем уже начатую отправку до её квитанции.
+    changed = db.execute(
+        """UPDATE outbox SET state='pending',message_id=NULL,delivered=NULL,markup=NULL,
+                  retry_at=CASE WHEN state='pending' THEN retry_at ELSE 0 END
+           WHERE job=(SELECT id FROM inbox WHERE source='progress' AND external_id=?
+                      AND route=? AND status!='forgotten')
+           AND state!='sending'""",
+        (str(row["task"]), route),
+    )
+    if not changed.rowcount:
+        return "Карточка обновляется. Если она не появилась, повторите /delivery."
+    return None
 
 
 def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
@@ -419,25 +503,18 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
                  AND i.stop IS NULL AND i.generation=r.generation""",
             (route,),
         ).fetchone()
-        if not current:
-            return None
-        delay = float(current["received"]) + SHOW_AFTER - now
-        if delay > 0:
-            return math.ceil(delay)
+        if current:
+            delay = float(current["received"]) + SHOW_AFTER - now
+            if delay > 0:
+                return math.ceil(delay)
+        else:
+            current = interrupted(db, route, automatic=True)
+            if not current:
+                return None
         task = current["task"]
-        job, fresh = insert(
-            db, "progress", Input(external_id=str(task), route=route, actor="control", text="")
-        )
-        if not fresh:
+        job = create_card(db, route, current)
+        if not job:
             return None
-        db.execute(
-            "UPDATE inbox SET task=?,session=?,generation=?,status='done' WHERE id=?",
-            (task, current["session"], current["generation"], job),
-        )
-        db.execute(
-            "INSERT INTO outbox(job,part,route,body,kind) VALUES (?,0,?,'','progress')",
-            (job, route),
-        )
         message_id = None
     else:
         task, job = row["task"], row["job"]
@@ -449,7 +526,28 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
         if duration:
             snapshot = replace(snapshot, elapsed=int(duration[1]))
     body, final = snapshot.card(), snapshot.final
-    if final and message_id is None:
+    partial = snapshot.delivery
+    buttons: tuple[tuple[str, str], ...]
+    if (
+        partial
+        and partial.state in ("unknown", "failed")
+        and db.execute(
+            """SELECT 1 FROM inbox i JOIN routes r USING(route,session,generation)
+           WHERE i.id=? AND i.route=? AND (i.status='done' OR EXISTS (
+           SELECT 1 FROM outbox WHERE job=i.id AND kind='document'))""",
+            (partial.job, route),
+        ).fetchone()
+    ):
+        # Новый показ даже той же части отзывает прежнее решение.
+        token = f"delivery:{partial.job}:{partial.part}:{secrets.token_hex(8)}"
+        buttons = (
+            (("Получил", token + ":ok"), ("Не получил, дослать", token + ":miss"))
+            if partial.state == "unknown"
+            else (("Дослать", token + ":retry"),)
+        )
+    else:
+        token, buttons = None, ()
+    if final and message_id is None and not buttons:
         db.execute("UPDATE outbox SET state='cancelled' WHERE job=?", (job,))
         return 0
     if row:
@@ -459,10 +557,10 @@ def take_card(db: sqlite3.Connection, route: str) -> Card | int | None:
         if row["retry_at"] > now:
             return math.ceil(float(row["retry_at"]) - now)
     db.execute(
-        "UPDATE outbox SET state='sending',body=?,kind=? WHERE job=?",
-        (body, "summary" if final else "progress", job),
+        "UPDATE outbox SET state='sending',body=?,kind=?,markup=? WHERE job=?",
+        (body, "summary" if final else "progress", token, job),
     )
-    return Card(job, task, body, message_id)
+    return Card(job, task, body, message_id, buttons)
 
 
 def details(db: sqlite3.Connection, route: str, message: int, data: str) -> str:
@@ -507,4 +605,10 @@ def save_click(
     )
     if fresh:
         finish(db, job, "done")
-        db.execute("UPDATE inbox SET answer=? WHERE id=?", (details(db, route, message, data), job))
+        if data.startswith("delivery:"):
+            from .delivery import delivery_click
+
+            answer = delivery_click(db, route, message, data)
+        else:
+            answer = details(db, route, message, data)
+        db.execute("UPDATE inbox SET answer=? WHERE id=?", (answer, job))
