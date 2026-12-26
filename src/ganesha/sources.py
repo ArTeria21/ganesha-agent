@@ -78,7 +78,8 @@ def store_text(home: Path, stamp: int, item: Data) -> Data:
             row["excerpt_links"] = excerpt_links(excerpts, body, len(row["excerpt"]))
         row["truncated"] = len(text) >= MAX_TEXT
         row["preview_only"] = len(text) > len(row["excerpt"]) or row["excerpt"] != text
-        row["format"] = "page" if body else "excerpts"
+        if row.get("format") not in ("abstract", "metadata"):
+            row["format"] = "page" if body else "excerpts"
         target = folder(home, stamp)
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
         version = prepare(target, "source.txt", text[:MAX_TEXT].encode())
@@ -111,7 +112,7 @@ def previous_reads(
         """SELECT w.refs,w.usage FROM web w JOIN inbox i ON i.id=w.job
         WHERE i.task=(SELECT task FROM inbox WHERE id=?1) AND w.fingerprint=?2 AND w.state='done'
           AND ((w.turn=?3 AND w.ordinal=?4)
-               OR (?5 AND w.charge IS NOT NULL AND w.started>=unixepoch()-600))
+               OR (?5 AND w.sent_keys!='[]' AND w.started>=unixepoch()-600))
         ORDER BY (w.turn=?3 AND w.ordinal=?4) DESC,w.id DESC LIMIT 1""",
         (ctx.job, fingerprint, ctx.turn, ctx.ordinal, search and not refresh),
     ).fetchone()
@@ -148,8 +149,8 @@ def begin(db: sqlite3.Connection, ctx: Context, operation: str, body: Data, refr
     paid = operation in ("search", "extract")
     owner = ctx.message.actor == "owner"
     cached, warnings = (
-        previous_reads(db, ctx, keys, fingerprint, operation == "search", refresh)
-        if paid
+        previous_reads(db, ctx, keys, fingerprint, operation != "extract", refresh)
+        if paid or operation == "papers"
         else ({}, [])
     )
     pending = body
@@ -239,7 +240,10 @@ def finish(
             result.append(page)
     if visit.charge:
         settle_cost(
-            db, visit.charge, "estimated" if visit.upper is not None else "unpriced", visit.upper
+            db,
+            visit.charge,
+            "estimated" if visit.upper is not None else "unpriced",
+            usage.get("estimated_microusd", visit.upper),
         )
     refs = [
         {"source": r["source"], "cached": r["cached"], "duplicate": r["duplicate"]} for r in result
@@ -252,9 +256,10 @@ def finish(
         "UPDATE web SET state='done',usage=?,refs=?,found=? WHERE id=?",
         (compact(usage), compact(refs), found, visit.id),
     )
+    provider = "parallel" if operation in ("search", "extract") else operation
     return {
         "operation": operation,
-        "provider": "parallel" if operation in ("search", "extract") else operation,
+        "provider": visit.body.get("provider", provider),
         "visit": visit.id,
         "items": result,
         "found": found,

@@ -511,6 +511,7 @@ async def generation(
 
 RETRIEVERS = {
     "search",
+    "search_papers",
     "extract",
     "browse",
     "read_page",
