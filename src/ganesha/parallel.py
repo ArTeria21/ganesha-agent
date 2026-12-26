@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from datetime import date
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
 
@@ -22,6 +23,7 @@ class Query(BaseModel):
         "Нужен домен или расширение без схемы, порта, ? и #. "
         "Например, example.org, *.example.org, .org или example.org/docs."
     )
+    _date_hint: ClassVar[str] = "Укажи существующую дату в формате YYYY-MM-DD."
     objective: str = Field(min_length=1, max_length=1500)
     search_queries: list[str] = Field(min_length=1, max_length=6)
     mode: Literal["fast", "basic", "advanced"] = "fast"
@@ -32,7 +34,9 @@ class Query(BaseModel):
     exclude_domains: list[str] = Field(
         default_factory=list, max_length=20, description=_filter_hint
     )
-    after_date: str | None = Field(default=None, pattern=r"^\d{4}-\d\d-\d\d$")
+    after_date: str | None = Field(
+        default=None, pattern=r"^\d{4}-\d\d-\d\d$", description=_date_hint
+    )
     location: str | None = Field(default=None, pattern=r"^[a-zA-Z]{2}$")
     fresh: bool = False
 
@@ -60,6 +64,16 @@ class Query(BaseModel):
             ):
                 raise ValueError(cls._filter_hint)
         return entries
+
+    @field_validator("after_date")
+    @classmethod
+    def calendar_date(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise ValueError(cls._date_hint) from None
+        return value
 
     @field_validator("search_queries")
     @classmethod
