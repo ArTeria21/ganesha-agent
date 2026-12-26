@@ -301,7 +301,7 @@ def checkpoint(db: sqlite3.Connection, job: int) -> tuple[int, dict[str, Any]]:
     task = db.execute("SELECT task FROM inbox WHERE id=?", (job,)).fetchone()[0]
     blobs = {
         r[0]: json.loads(r[1])
-        for r in db.execute("SELECT name,data FROM research WHERE task=?", (task,))
+        for r in db.execute("SELECT name,data FROM research WHERE task=? AND name!=''", (task,))
     }
     return task, blobs
 
