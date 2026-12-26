@@ -3,7 +3,7 @@
 import re
 from collections import defaultdict
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -17,16 +17,49 @@ MAX_TEXT = 250_000
 
 
 class Query(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    _filter_hint: ClassVar[str] = (
+        "Нужен домен или расширение без схемы, порта, ? и #. "
+        "Например, example.org, *.example.org, .org или example.org/docs."
+    )
     objective: str = Field(min_length=1, max_length=1500)
     search_queries: list[str] = Field(min_length=1, max_length=6)
     mode: Literal["fast", "basic", "advanced"] = "fast"
     max_results: int = Field(default=10, ge=1, le=20)
-    include_domains: list[str] = Field(default_factory=list, max_length=20)
-    exclude_domains: list[str] = Field(default_factory=list, max_length=20)
+    include_domains: list[str] = Field(
+        default_factory=list, max_length=20, description=_filter_hint
+    )
+    exclude_domains: list[str] = Field(
+        default_factory=list, max_length=20, description=_filter_hint
+    )
     after_date: str | None = Field(default=None, pattern=r"^\d{4}-\d\d-\d\d$")
     location: str | None = Field(default=None, pattern=r"^[a-zA-Z]{2}$")
     fresh: bool = False
+
+    @field_validator("include_domains", "exclude_domains")
+    @classmethod
+    def domains(cls, entries: list[str]) -> list[str]:
+        # https://docs.parallel.ai/resources/source-policy
+        # Проверяем имя отдельно от пути, не меняя регистр, звёздочки и границы пути.
+        for entry in entries:
+            host, slash, _ = entry.partition("/")
+            extension = host.startswith(".")
+            domain = host[1:] if extension else host.removeprefix("*.")
+            if re.search(r"[\s\\?#\x00-\x1f\x7f]", entry) or (extension and slash):
+                raise ValueError(cls._filter_hint)
+            try:
+                ascii_name = domain.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                raise ValueError(cls._filter_hint) from None
+            labels = ascii_name.split(".")
+            if (
+                (not extension and len(labels) < 2)
+                or len(ascii_name) > 253
+                or labels[-1].isdigit()
+                or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels)
+            ):
+                raise ValueError(cls._filter_hint)
+        return entries
 
     @field_validator("search_queries")
     @classmethod
