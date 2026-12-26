@@ -1,6 +1,7 @@
 """Один явный getUpdates. Владелец и команды проверяются до запуска модели."""
 
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -11,6 +12,7 @@ from collections.abc import Buffer as BytesLike
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -30,12 +32,13 @@ from aiogram.types import (
     BotFullInfo,
     MenuButtonCommands,
     Message,
+    TextQuote,
     Update,
 )
 
 from . import tracing
 from .config import Settings
-from .consent import click
+from .consent import click, visible
 from .costs import Unavailable
 from .db import Database
 from .inbox import Input
@@ -107,6 +110,7 @@ class Text:
     owner_reply: int | None = None
     sent_at: int | None = None
     unquoted: bool = True
+    quote: TextQuote | None = None
 
 
 def attachment(message: Message) -> Upload | None:
@@ -238,7 +242,13 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
     ):
         reply = None
     previous = 0 if reply or message.external_reply else None
-    if reply and reply.from_user and reply.from_user.id == bot and reply.chat.id == message.chat.id:
+    if (
+        reply
+        and not message.external_reply
+        and personal(reply, bot=bot)
+        and reply.chat.id == message.chat.id
+        and reply.message_thread_id in (None, message.message_thread_id)
+    ):
         previous = reply.message_id
     upload = attachment(message)
     body = (message.caption if upload else message.text) or ""
@@ -255,6 +265,7 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         previous,
         upload=upload,
         sent_at=int(message.date.timestamp()),
+        quote=message.quote,
         unquoted=not any(
             e.type in ("blockquote", "expandable_blockquote", "code", "pre")
             for e in message.entities or ()
@@ -262,6 +273,39 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         owner_reply=reply.message_id
         if reply and personal(reply) and reply.chat.id == message.chat.id
         else None,
+    )
+
+
+def selection(quote: TextQuote | None, ref: sqlite3.Row | None) -> str | None:
+    """Проверяем выделение по доставленной части. Смещение Telegram приблизительное."""
+    if (
+        not quote
+        or not quote.text
+        or not ref
+        or ref["actor"] == "control"
+        or ref["kind"] not in ("text", "plain")
+    ):
+        return None
+    body = visible(ref)
+    start = body.find(quote.text)
+    if start < 0:
+        return None
+    if body.find(quote.text, start + 1) >= 0:
+        # У повторяющегося фрагмента нужна точная позиция после снятия разметки.
+        encoded = body.encode("utf-16-le")
+        offset = 2 * quote.position
+        if offset < 0 or not encoded.startswith(quote.text.encode("utf-16-le"), offset):
+            return None
+        start = len(encoded[:offset].decode("utf-16-le"))
+    # Не оставляем второй копии сообщения даже для старой версии research_python.
+    return json.dumps(
+        {
+            "start": start,
+            "length": len(quote.text),
+            "digest": sha256(body.encode()).hexdigest(),
+            "position": quote.position,
+            "is_manual": bool(quote.is_manual),
+        }
     )
 
 
@@ -331,7 +375,9 @@ def save_packet(
         route = address.route(event.topic)
         ref = (
             db.execute(
-                "SELECT job,part,kind FROM outbox WHERE route=? AND message_id=? AND state='sent'",
+                """SELECT o.job,o.part,o.kind,o.body,o.markup,i.actor FROM outbox o
+                   JOIN inbox i ON i.id=o.job
+                   WHERE o.route=? AND o.message_id=? AND o.state='sent' AND i.status!='forgotten'""",
                 (route, str(event.reply)),
             ).fetchone()
             if event.reply
@@ -366,7 +412,9 @@ def save_packet(
             settings=settings,
             upload=event.upload,
             unquoted=event.unquoted,
-            is_reply=event.reply is not None,
+            has_quote=event.quote is not None,
+            verified_quote=selection(event.quote, ref),
+            is_reply=event.reply is not None or event.quote is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
             closed=closed,
         )

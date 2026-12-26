@@ -163,6 +163,8 @@ def receive(
     is_reply: bool,
     to_menu: bool,
     unquoted: bool = True,
+    has_quote: bool = False,
+    verified_quote: str | None = None,
     settings: Settings | None = None,
     upload: Upload | None = None,
     closed: list[int] | None = None,
@@ -221,10 +223,17 @@ def receive(
         reply_to_coder(db, job, item)
         return
     if item.actor == "owner":
-        if unquoted and not upload and (not is_reply or item.reply_to):
-            from .consent import capture
+        if verified_quote:
+            # Пустое имя недоступно программе. Привязка к конкретному входу
+            # сохраняет Input старых версий и стирается вместе с этим входом.
+            db.execute("INSERT INTO research VALUES (?,'',?)", (job, verified_quote))
+        if item.unquoted:
+            # Собственные слова могут быть прямым поручением. Любое выделение,
+            # даже если его не удалось сверить, исключает согласие на предложение.
+            if not has_quote:
+                from .consent import capture
 
-            capture(db, job, item)
+                capture(db, job, item)
             if settings:
                 from . import a2a
 

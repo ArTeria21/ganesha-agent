@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import re
 import shutil
 import sqlite3
 import time
@@ -23,6 +24,8 @@ from .parallel import MAX_TEXT, Data, ceiling
 from .recall import access, source_record
 from .tools import Context, Tool, ToolFailure
 from .work import active
+
+MAX_QUOTE = 1000
 
 
 def compact(data: object) -> str:
@@ -284,17 +287,42 @@ async def source(ctx: Context, number: int) -> tuple[Data, Path]:
     return entry, folder(ctx.settings.home, row["started"])
 
 
+def locate_quote(text: str, quote: str, offset: int) -> tuple[int, str]:
+    """Вернуть дословный фрагмент с исходными пробелами и смещением."""
+    if offset < len(text) and quote.strip():
+        position = text.find(quote, offset)
+        if position >= 0:
+            return position, quote
+        pattern = re.compile(r"\s+".join(map(re.escape, quote.split())))
+        if match := pattern.search(text, offset):
+            if match.end() - match.start() > MAX_QUOTE:
+                raise ToolFailure("В источнике фрагмент слишком длинный. Уточните цитату.")
+            return match.start(), match.group()
+    raise ToolFailure("Нет такого фрагмента в этой версии начиная с offset.")
+
+
 class OpenSource(Tool):
-    """Прочитать источник по номеру source без сети. offset в символах. Доступен и текст страниц из refs общих заметок, включая старые редакции. Для снимка браузера в исходной беседе укажи visual."""
+    """Читай source без сети, в том числе из refs общей заметки. Для снимка в исходной беседе укажи visual. Ищи quote с offset в символах. Верну исходные пробелы. Для привязки тезиса укажи quote, claim как в ответе, kind и conditions (условия, формула или допущения). Совпадение текста само по себе не подтверждает вывод и актуальность."""
 
     name = "open_source"
     effect: ClassVar[Literal["read", "write"]] = "read"
     source: int = Field(gt=0)
     offset: int = Field(default=0, ge=0)
     visual: bool = False
+    quote: str = Field(default="", max_length=MAX_QUOTE)
+    claim: str = Field(default="", max_length=500)
+    kind: Literal["fact", "calculation", "assumption"] | None = None
+    conditions: str = Field(default="", max_length=1000)
 
     async def execute(self, ctx: Context) -> str:
         row, path = await source(ctx, self.source)
+        if self.claim or self.kind or self.conditions:
+            if not self.quote.strip() or not self.claim.strip() or not self.kind:
+                raise ToolFailure("Для привязки нужны quote, claim и kind.")
+            if self.kind != "fact" and not self.conditions.strip():
+                raise ToolFailure("Укажите в conditions формулу расчёта или допущения.")
+        if self.quote and not row.get("version"):
+            raise ToolFailure("В снимке без текста нельзя сверить цитату.")
         if not row.get("version") and row.get("image") and self.visual:
             return compact(
                 {
@@ -306,15 +334,38 @@ class OpenSource(Tool):
             )
         if not row.get("version"):
             raise ToolFailure("Нет сохранённого текста.")
-        doc = Artifact.model_validate(row["version"])
         try:
+            doc = Artifact.model_validate(row["version"])
             text = await asyncio.to_thread(lambda: doc.load(path).decode())
         except (OSError, ValueError):
             raise ToolFailure(
                 "Не удалось проверить сохранённую версию. Откройте источник заново."
             ) from None
+        start, end = self.offset, self.offset + 12000
+        evidence: Data = {}
+        if self.quote:
+            position, quote = locate_quote(text, self.quote, self.offset)
+            if row["format"] == "excerpts" and "\n\n" in quote:
+                raise ToolFailure("Сверяйте одну выдержку за раз, без склейки фрагментов.")
+            if row["format"] == "abstract":
+                # Первая пустая строка отделяет JSON библиографии, остальные входят в аннотацию.
+                boundary = text.find("\n\n")
+                if boundary < 0:
+                    raise ToolFailure("В этой версии нет начала аннотации.")
+                if position + len(quote) <= boundary:
+                    evidence["quote_section"] = "metadata"
+                elif position >= boundary + 2:
+                    evidence["quote_section"] = "abstract"
+                else:
+                    raise ToolFailure("Сверяйте описание и текст аннотации по отдельности.")
+            start = max(0, position - 300)
+            end = position + len(quote) + 300
+            evidence.update(quote=quote, quote_offset=position)
+            if self.claim:
+                evidence.update(claim=self.claim, kind=self.kind, conditions=self.conditions)
         return compact(
             {
+                **evidence,
                 "source": self.source,
                 "url": row["url"],
                 "operation": row["operation"],
@@ -324,10 +375,10 @@ class OpenSource(Tool):
                 "final_url": row.get("final_url"),
                 "sha256": doc.digest,
                 "format": row["format"],
-                "offset": self.offset,
+                "offset": start,
                 "length": len(text),
                 "truncated": row["truncated"],
-                "text": text[self.offset : self.offset + 12000],
+                "text": text[start:end],
                 "visual": self.source if self.visual and row.get("image") else None,
             }
         )

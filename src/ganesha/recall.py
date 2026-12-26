@@ -3,8 +3,9 @@
 import json
 import re
 import sqlite3
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from functools import cache
+from hashlib import sha256
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -12,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
+from .consent import visible
+from .formatting import links
 from .public_web import public_url
 from .tools import Context, Tool, ToolFailure
 
@@ -124,7 +127,9 @@ def entry(row: sqlite3.Row) -> Data:
 
 
 def access(db: sqlite3.Connection, job: int) -> sqlite3.Row:
-    focus: sqlite3.Row | None = db.execute("SELECT * FROM inbox WHERE id=?", (job,)).fetchone()
+    focus: sqlite3.Row | None = db.execute(
+        "SELECT * FROM inbox WHERE id=? AND status!='forgotten'", (job,)
+    ).fetchone()
     if not focus or focus["actor"] not in ("owner", "background", "schedule"):
         raise ToolFailure("У этой роли нет доступа к памяти.")
     return focus
@@ -145,12 +150,102 @@ def linked_source(db: sqlite3.Connection, job: int, number: int) -> bool:
     )
 
 
+def source_version(row: sqlite3.Row, page: Data) -> Data:
+    return {
+        "source": row["id"],
+        "url": page["url"],
+        "final_url": page.get("final_url"),
+        "operation": row["operation"],
+        "format": page["format"],
+        "read_at": datetime.fromtimestamp(row["started"], UTC).isoformat(),
+        "sha256": page["version"]["digest"],
+    }
+
+
+def selected_quote(db: sqlite3.Connection, job: int) -> Data | None:
+    part = db.execute(
+        """SELECT o.job,o.body,o.kind,o.markup,q.data FROM research q
+           JOIN inbox i ON i.id=q.task
+           JOIN outbox o ON json_extract(i.payload,'$.reply_to')=o.job
+             AND json_extract(i.payload,'$.reply_part')=o.part AND o.route=i.route
+           WHERE q.task=? AND q.name='' AND i.actor='owner' AND i.status!='forgotten'
+             AND o.state='sent' AND o.kind IN ('text','plain') AND o.job<i.id""",
+        (job,),
+    ).fetchone()
+    if not part:
+        return None
+    selection = json.loads(part["data"])
+    body = visible(part)
+    if selection.pop("digest") != sha256(body.encode()).hexdigest():
+        return None
+    start = selection.pop("start")
+    length = selection.pop("length")
+    return {**selection, "event": f"event:{part['job']}", "text": body[start : start + length]}
+
+
+def openings(db: sqlite3.Connection, job: int, urls: set[str]) -> list[Data]:
+    records = []
+    for (result,) in db.execute(
+        """SELECT json_remove(c.result,'$.text') FROM turns t JOIN calls c ON c.turn=t.id
+           WHERE t.job=? AND t.problem IS NULL AND c.name='open_source'
+             AND c.state='done' AND json_valid(c.result)
+           ORDER BY t.id,c.ordinal""",
+        (job,),
+    ):
+        opened = json.loads(result)
+        if opened.get("url") in urls or opened.get("final_url") in urls:
+            records.append(opened)
+    return records
+
+
+def has_claim(proof: Data, answer: str) -> bool:
+    # Цена «8 €» не должна совпадать с окончанием «18 €».
+    claim = proof.get("claim")
+    return bool(claim and re.search(rf"(?<!\w){re.escape(claim)}(?!\w)", answer))
+
+
+def linked_claim(db: sqlite3.Connection, focus: sqlite3.Row, row: sqlite3.Row, page: Data) -> bool:
+    """Право даёт reply на доставленный тезис с одним основанием по этому URL."""
+    if (
+        focus["actor"] != "owner"
+        or row["actor"] != "owner"
+        or focus["route"] != row["route"]
+        or focus["source"] != row["origin"]
+        or not focus["source"].startswith("telegram:")
+    ):
+        return False
+    for part in db.execute(
+        """SELECT o.job,o.body,o.markup,o.kind FROM inbox i JOIN outbox o
+             ON json_extract(i.payload,'$.reply_to')=o.job
+            AND json_extract(i.payload,'$.reply_part')=o.part AND o.route=i.route
+           JOIN inbox original ON original.id=o.job AND original.source=i.source
+            AND original.route=i.route AND original.actor='owner'
+           WHERE i.source=? AND i.route=? AND i.session=? AND i.actor='owner' AND i.id<=?
+             AND i.status IN ('queued','running','done') AND i.id>o.job
+             AND o.job>=? AND original.status='done' AND o.kind IN ('text','plain')
+             AND o.state='sent' AND o.message_id IS NOT NULL""",
+        (focus["source"], focus["route"], focus["session"], focus["id"], row["job"]),
+    ):
+        urls = {
+            url for url, _ in links(part["body"]) if url in (page["url"], page.get("final_url"))
+        }
+        if not urls:
+            continue
+        shown = visible(part)
+        # Страницу могли получить раньше. Привязка нужна в журнале самого ответа.
+        proofs = [p for p in openings(db, part["job"], urls) if has_claim(p, shown)]
+        stamp = source_version(row, page)
+        if proofs and all(stamp.items() <= p.items() for p in proofs):
+            return True
+    return False
+
+
 def source_record(
     db: sqlite3.Connection, number: int, focus: sqlite3.Row | None
 ) -> tuple[sqlite3.Row, Data]:
     """Один и тот же доступ к выдержке, сохранённой версии и ссылке при правке заметки."""
     row: sqlite3.Row | None = db.execute(
-        """SELECT s.id,s.data,w.job,w.started,w.operation,i.route,i.session,i.actor
+        """SELECT s.id,s.data,w.job,w.started,w.operation,i.route,i.session,i.actor,i.source AS origin
            FROM sources s JOIN web w ON w.id=s.request JOIN inbox i ON i.id=w.job
            WHERE s.id=? AND w.state='done' AND i.status!='forgotten'
              AND i.actor IN ('owner','background','schedule') AND i.source!='timer'""",
@@ -171,7 +266,7 @@ def source_record(
            WHERE m.room IS NULL AND m.kind!='deleted' AND r.value=? LIMIT 1""",
         (f"source:{number}",),
     ).fetchone()
-    if not shared or not data.get("version"):
+    if not data.get("version"):
         raise ToolFailure("Материал недоступен в этой беседе.")
     try:
         public_url(data["url"])
@@ -179,7 +274,9 @@ def source_record(
             public_url(data["final_url"])
     except (KeyError, TypeError, ValueError):
         raise ToolFailure("Материал недоступен в этой беседе.") from None
-    data.pop("image", None)  # Ссылка в заметке открывает только текст страницы.
+    if not shared and not linked_claim(db, focus, row, data):
+        raise ToolFailure("Материал недоступен в этой беседе.")
+    data.pop("image", None)  # За пределы беседы по ссылке выходит только текст.
     return row, data
 
 
@@ -240,6 +337,51 @@ def traces(db: sqlite3.Connection, run: sqlite3.Row, job: int | None) -> Data:
     return result
 
 
+def research(db: sqlite3.Connection, job: int, answer: str, focus: sqlite3.Row | None) -> Data:
+    """Исторические основания ответа. Одна ссылка ещё не доказывает тезис."""
+    urls = {url for url, _ in links(answer)}
+    if not urls:
+        return {}
+    # Учитываем кэш и вложенные вызовы Python, включая ответ после одного Search.
+    candidates: dict[int, list[Data]] = {
+        number: []
+        for (number,) in db.execute(
+            """SELECT DISTINCT s.id FROM web w, json_each(w.refs) r
+               JOIN sources s ON s.id=json_extract(r.value,'$.source')
+               WHERE w.job=? AND w.state='done' AND (
+                 json_extract(s.data,'$.url') IN (SELECT value FROM json_each(?2))
+                 OR json_extract(s.data,'$.final_url') IN (SELECT value FROM json_each(?2)))
+               ORDER BY s.id""",
+            (job, text(sorted(urls))),
+        )
+    }
+    for opened in openings(db, job, urls):
+        candidates.setdefault(opened["source"], []).append(opened)
+    if not candidates:
+        return {}
+    sources, evidence = [], []
+    for number, proofs in candidates.items():
+        try:
+            row, page = source_record(db, number, focus)
+        except ToolFailure:
+            continue
+        if not page.get("version") or not urls.intersection((page["url"], page.get("final_url"))):
+            continue
+        stamp = source_version(row, page)
+        sources.append(stamp)
+        for proof in proofs:
+            if has_claim(proof, answer) and stamp.items() <= proof.items():
+                fields = ["source", "claim", "kind", "conditions", "quote", "quote_offset"]
+                if "quote_section" in proof:
+                    fields.append("quote_section")
+                evidence.append({key: proof[key] for key in fields})
+    return {
+        "sources": sources,
+        "closed_sources": len(candidates) - len(sources),
+        "evidence": evidence,
+    }
+
+
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     focus = access(db, job) if job is not None else None
     if address in ("guide:development", "guide:map"):
@@ -289,6 +431,11 @@ def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
                 if run["note"]:
                     record["reason"] = run["note"]
                 record["run"] = traces(db, run, job)
+        if row["actor"] == "owner" and (not focus or focus["actor"] == "owner"):
+            if selection := selected_quote(db, row["id"]):
+                record["quote"] = selection
+            if materials := research(db, row["id"], record.get("answer", ""), focus):
+                record["research"] = materials
         return record
     if focus and (room(focus) != room(row) or focus["actor"] != row["actor"]):
         raise ToolFailure("За материалами вернись в исходную беседу.")
@@ -545,7 +692,7 @@ class SearchMemory(Tool):
 
 
 class ReadMemory(Tool):
-    """Читай event:N, memo:N, media:N, artifacts:N, source:N или guide:development. N — номер из адреса, в memo:N это номер редакции, а не имя записи. У своего фонового хода в run — исход, действия и открытые адреса. previous ведёт к прошлой редакции memo:N. around — соседи event:N. История — справка. offset в символах JSON."""
+    """Читай event:N, memo:N, media:N, artifacts:N, source:N, guide:development. В memo:N номер редакции, previous ведёт к прошлой. У event:N есть соседи (around), следы фонового хода (run), основания ответа (research). История — справка. offset в символах JSON."""
 
     name = "read_memory"
     effect: ClassVar[Literal["read", "write"]] = "read"
