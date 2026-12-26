@@ -1,12 +1,14 @@
 """Следы собственного хода открываются по запросу. Синтетика R6, внешние сервисы на подменах."""
 
 import json
+from functools import partial
 from typing import Any
 
 import pytest
 import test_background
 from test_background import launch, start, worker
 from test_engine import Script, enqueue, final
+from test_memory import say
 from test_schedule import START, advance, issue
 from test_skills import call
 from test_telegram import bind
@@ -15,7 +17,7 @@ from ganesha import schedule
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
-from ganesha.forget import forget
+from ganesha.forget import forget, plan
 from ganesha.memory import MEMORY_TOOLS
 from ganesha.recall import read, text
 from ganesha.tools import ToolFailure
@@ -57,15 +59,15 @@ async def test_later_turn_and_owner_see_facts(settings: Settings, store: Databas
     run = (await trace(store, job, ask))["run"]
     assert run["plan"] == 1 and run["outcome"] == "quiet" and "delivery" not in run
     saved, refused, missing, quiet = run["calls"]
-    assert saved == {"tool": "write_memory", "state": "done", "address": saved["address"]}
-    assert saved["address"].startswith("memo:")
+    assert saved == {"tool": "write_memory", "state": "done", "memo": saved["memo"]}
+    assert saved["memo"].startswith("memo:")
     assert refused == {"tool": "write_memory", "state": "rejected"}
     assert missing["tool"] == "read_memory" and missing["state"] != "done"
     assert quiet == {"tool": "background_result", "state": "done"}
     # Только факты: ни аргументов, ни результатов вызовов.
     assert "СЕКРЕТ-АРГ" not in text(run) and LINK not in text(run)
     # По адресу можно продолжить с того же вывода.
-    assert NOTE in (await store.run(lambda c: read(c, saved["address"], ask)))["body"]
+    assert NOTE in (await store.run(lambda c: read(c, saved["memo"], ask)))["body"]
 
     listed = (await store.run(lambda c: schedule.listing(c, 1)))[0]["history"][0]
     assert listed["event"] == f"event:{job}"
@@ -177,7 +179,7 @@ async def test_owner_follows_trace_after_restart(settings: Settings) -> None:
             )
         ]
     assert f'"event":"event:{job}"' in listed
-    assert f'"address":"memo:{memo}"' in opened
+    assert f'"memo":"memo:{memo}"' in opened
     assert NOTE in note
 
 
@@ -185,3 +187,51 @@ async def test_dialog_turn_has_no_run(settings: Settings, store: Database) -> No
     await bind(store)
     ask = await enqueue(store, "ask", text="Привет")
     assert "run" not in await trace(store, ask, ask)
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["trace", "read"])
+@pytest.mark.parametrize("kind", ["chronicle", "write_memory"])
+async def test_listed_address_is_not_reading(
+    settings: Settings, store: Database, kind: str, direct: bool
+) -> None:
+    """Адрес в следах хода не делает читателя зависимым от страницы. Настоящее чтение делает.
+
+    Обычная заметка стирается вместе с написавшим её заданием, а значит и с читателями
+    этого задания. Так было и без следов.
+    """
+    settings.shorten_answers = False
+    await bind(store)
+    told = await say(store, "Секрет эпизода")
+    await start(store, settings)
+    args: dict[str, Any] = (
+        {"action": "page", "body": "Эпизод с секретом", "refs": [f"event:{told}"]}
+        if kind == "chronicle"
+        else {"key": "knowledge/secret", "previous": 0, "body": "Секрет", "refs": [f"event:{told}"]}
+    )
+    author = Script(call(kind, "save", **args), final())
+    job = await launch(worker(settings, store, author))
+    saved = (await store.rows("SELECT max(id) FROM memories"))[0][0]
+
+    ask = await enqueue(store, "ask", text="Что делал?")
+    target = f"memo:{saved}" if direct else f"event:{job}"
+    reader = Script(
+        call("read_memory", "look", address=target),
+        call(
+            "write_memory",
+            "own",
+            key="knowledge/other",
+            previous=0,
+            body="Постороннее",
+            refs=[f"event:{ask}"],
+        ),
+        final(),
+    )
+    await Engine(settings, store, reader.direct, MEMORY_TOOLS).run(ask)
+    other = (await store.rows("SELECT id FROM memories WHERE name='knowledge/other'"))[0][0]
+    if not direct:
+        seen = (await trace(store, job, ask))["run"]["calls"][0]
+        assert f"memo:{saved}" in seen.values()
+    for address in (f"memo:{saved}", f"event:{told}"):
+        record = await store.run(partial(plan, path=settings.database, address=address))
+        tied = direct or kind == "write_memory"
+        assert (other in record["revisions"]) is tied, address
