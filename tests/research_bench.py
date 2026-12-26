@@ -28,7 +28,7 @@ from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from research_budget import Ledger, identifier, require
+from research_budget import Ledger, NoReservation, identifier, require
 
 if TYPE_CHECKING:
     from ganesha.direct import Direct
@@ -55,6 +55,7 @@ ALLOWED = {
 }
 OUTPUT = 8192
 WINDOW = 400_000
+QUESTION_SECONDS = 900
 
 
 def api_price(incoming: int, cached: int, outgoing: int) -> int:
@@ -122,25 +123,19 @@ class Gate:
         )
         self.ledger, self.owner, self.attempt = ledger, identifier(owner), identifier(attempt)
         self.route, self.keys, self.wire = route, keys, wire
-        self.lock = asyncio.Lock()
         self.failed = False
         self.epoch = time.monotonic()
         self.events: list[Data] = []
 
     def client(self, kind: str) -> httpx2.AsyncClient:
         async def send(request: httpx2.Request) -> httpx2.Response:
-            async with self.lock:
-                require(not self.failed, "Стенд остановлен")
-                try:
-                    return await self.send(kind, request)
-                except BaseException:
-                    self.failed = True
-                    raise
+            require(not self.failed, "Стенд остановлен")
+            return await self.send(kind, request)
 
         return httpx2.AsyncClient(
             transport=httpx2.MockTransport(send),
             trust_env=False,
-            timeout=120,
+            timeout=35 if kind == "parallel" else 120,
             follow_redirects=False,
         )
 
@@ -167,10 +162,48 @@ class Gate:
             "originator": "pydantic-ai",
         }
 
+    async def admit(self, kind: str, action: str, upper: int) -> str | None:
+        """Резерв выдаётся атомарно. Лимит времени запрещает только новые отправки."""
+        if time.monotonic() - self.epoch >= QUESTION_SECONDS:
+            self.events.append({"action": action, "rejected": "deadline"})
+            self.failed = True
+            raise ValueError("Срок отправки истёк")
+        key = None
+        booking = None
+        try:
+            if upper:
+                booking = asyncio.create_task(
+                    asyncio.to_thread(self.ledger.start, self.owner, self.attempt, kind, upper)
+                )
+                key = await asyncio.shield(booking)
+            else:
+                await asyncio.to_thread(self.ledger.ready)
+        except NoReservation:
+            self.events.append({"action": action, "rejected": "no_reserve"})
+            raise
+        except asyncio.CancelledError:
+            if booking:
+                await asyncio.to_thread(
+                    self.ledger.settle, await booking, 0, {"ref": "cancelled_before_send"}
+                )
+            raise
+        except Exception:
+            self.failed = True
+            raise
+        if self.failed or time.monotonic() - self.epoch >= QUESTION_SECONDS:
+            self.events.append({"action": action, "id": key, "rejected": "stopped"})
+            self.failed = True
+            if key:
+                await asyncio.to_thread(
+                    self.ledger.settle, key, 0, {"ref": "cancelled_before_send"}
+                )
+            raise ValueError("Стенд остановлен до отправки")
+        return key
+
     async def send(self, kind: str, request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
         headers: dict[str, str] = {}
-        key = None
+        upper = 0
         if kind == "papers":
             require(
                 request.method == "GET"
@@ -190,17 +223,9 @@ class Gate:
             body = json.loads(request.content)
             upper, headers = self.authorize(action, body)
             headers["content-type"] = "application/json"
-            if upper:
-                key = await asyncio.to_thread(
-                    self.ledger.start, self.owner, self.attempt, kind, upper
-                )
         headers["user-agent"] = "Ganesha/0.1"
         if action == "oauth":
             headers["accept"] = "text/event-stream"
-        if not key:
-            await asyncio.to_thread(self.ledger.ready)
-        event: Data = {"action": action, "id": key, "start": time.monotonic() - self.epoch}
-        self.events.append(event)
         outgoing = httpx2.Request(
             request.method,
             url,
@@ -208,22 +233,34 @@ class Gate:
             content=request.content,
             extensions=request.extensions,
         )
-        response = await self.wire.handle_async_request(outgoing)
-        event["status"] = response.status_code
-        event["headers_at"] = time.monotonic() - self.epoch
-        if key:
-            event["request_id"] = response.headers.get("x-request-id")
-            try:
-                require(response.status_code == 200, "UNKNOWN — требуется сверка")
-                result = json.loads(await response.aread())
-                amount, proof = receipt(action, body, result)
-                require(0 < amount <= upper, "Нужна сверка цены")
-                await asyncio.to_thread(self.ledger.settle, key, amount, proof | {"action": action})
-            finally:
-                await response.aclose()
-        if action == "oauth" and response.status_code != 200:
-            self.failed = True
-        return response
+        key = await self.admit(kind, action, upper)
+        event: Data = {"action": action, "id": key, "start": time.monotonic() - self.epoch}
+        self.events.append(event)
+        try:
+            response = await self.wire.handle_async_request(outgoing)
+            event["status"] = response.status_code
+            event["headers_at"] = time.monotonic() - self.epoch
+            if key:
+                event["request_id"] = response.headers.get("x-request-id")
+                try:
+                    require(response.status_code == 200, "UNKNOWN — требуется сверка")
+                    result = json.loads(await response.aread())
+                    amount, proof = receipt(action, body, result)
+                    require(0 < amount <= upper, "Нужна сверка цены")
+                    await asyncio.to_thread(
+                        self.ledger.settle, key, amount, proof | {"action": action}
+                    )
+                finally:
+                    await response.aclose()
+            if action == "oauth" and response.status_code != 200:
+                self.failed = True
+            return response
+        except BaseException as exc:
+            event["error"] = type(exc).__name__
+            if key:
+                self.failed = True
+                await asyncio.to_thread(self.ledger.unknown, key)
+            raise
 
 
 def model(route: str, client: httpx2.AsyncClient) -> Direct:
@@ -316,8 +353,7 @@ async def question(gate: Gate, folder: Path, text: str, voice: bytes = b"") -> D
                         patch.object(papers, "transport", lambda: gate.client("papers"))
                     )
                 gate.epoch = time.monotonic()
-                async with asyncio.timeout(420):
-                    await engine.run(job)
+                await engine.run(job)
                 elapsed = time.monotonic() - gate.epoch
             (row,) = await db.rows("SELECT status,answer FROM inbox WHERE id=?", job)
             steps = await db.rows("SELECT turn,ordinal,name,state FROM calls ORDER BY turn,ordinal")

@@ -5,11 +5,21 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx2
 import pytest
-from research_bench import API, ENDPOINTS, Gate, api_price, parallel_price, question
-from research_budget import Ledger
+from research_bench import (
+    API,
+    CODEX,
+    ENDPOINTS,
+    QUESTION_SECONDS,
+    Gate,
+    api_price,
+    parallel_price,
+    question,
+)
+from research_budget import ACTIVE_SECONDS, Ledger
 from test_direct import blank, exchange
 from test_media import sample
 
@@ -37,7 +47,7 @@ def test_two_caps_across_owners_and_restarts(ledger: Ledger) -> None:
     with pytest.raises(ValueError, match="резерв"):
         reopened.start("one", "before", "api", 2_000_001)
     assert reopened.start("one", "before", "api", 1) == "a"
-    with pytest.raises(ValueError, match="UNKNOWN"):
+    with pytest.raises(ValueError, match="Отзыв"):
         ledger.release("a")
     with pytest.raises(ValueError):
         ledger.settle("a", 2_000_001, {"ref": "receipt"})
@@ -89,6 +99,124 @@ async def test_four_requests_one_available_reservation(ledger: Ledger) -> None:
         )
     assert sum(isinstance(r, httpx2.Response) for r in replies) == len(sent) == 1
     assert ledger.report()["calls"][0]["amount"] == 1000
+    assert not gate.failed
+    assert sum(e.get("rejected") == "no_reserve" for e in gate.events) == 3
+
+
+async def test_timeout_of_free_index_does_not_close_gate(ledger: Ledger) -> None:
+    def provider(req: httpx2.Request) -> httpx2.Response:
+        if req.method == "GET":
+            raise httpx2.ConnectTimeout("arxiv")
+        return httpx2.Response(200, json={"results": [], "search_id": "ok"})
+
+    ledger.reserve("one", "a", "parallel", 1000)
+    gate = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(provider))
+    async with gate.client("papers") as client:
+        with pytest.raises(httpx2.ConnectTimeout):
+            await client.get("https://export.arxiv.org/api/query")
+    assert gate.events[0]["error"] == "ConnectTimeout"
+    async with gate.client("parallel") as client:
+        await client.post(ENDPOINTS["search"], json=SEARCH)
+    assert ledger.report()["calls"][0]["amount"] == 1000
+
+
+async def test_parallel_sends_and_other_attempt_while_in_flight(ledger: Ledger) -> None:
+    ledger.reserve("one", "a", "parallel", 1000)
+    ledger.reserve("one", "b", "parallel", 1000)
+    overlap = asyncio.Barrier(3)
+    entered = asyncio.Event()
+
+    async def slow(req: httpx2.Request) -> httpx2.Response:
+        if overlap.n_waiting == 1:
+            entered.set()
+        await overlap.wait()
+        return httpx2.Response(200, json={"results": [], "search_id": "ok"})
+
+    async def fast(req: httpx2.Request) -> httpx2.Response:
+        report = await asyncio.to_thread(ledger.report)
+        assert [row["state"] for row in report["calls"]] == ["running", "running"]
+        assert report["balance"][1]["held"] == 2000
+        await asyncio.to_thread(ledger.reserve, "one", "c", "parallel", 1000)
+        await overlap.wait()
+        return httpx2.Response(200)
+
+    before = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(slow))
+    after = Gate(ledger, "one", "after", "oauth", oauth(1000), httpx2.MockTransport(fast))
+    async with (
+        asyncio.timeout(5),
+        before.client("parallel") as search,
+        after.client("oauth") as codex,
+        asyncio.TaskGroup() as group,
+    ):
+        for _ in range(2):
+            group.create_task(search.post(ENDPOINTS["search"], json=SEARCH))
+        await entered.wait()
+        body = {"store": False, "model": CODEX, "stream": True}
+        await codex.post(ENDPOINTS["oauth"], json=body)
+    assert [row["amount"] for row in ledger.report()["calls"]] == [1000, 1000, None]
+
+
+@pytest.mark.parametrize("reason", ["expired", "dead"])
+def test_unanswered_request_requires_manual_reconciliation(ledger: Ledger, reason: str) -> None:
+    ledger.reserve("one", "a", "parallel", 1000)
+    ledger.start("one", "before", "parallel", 1000)
+    simulate = (
+        patch("research_budget.os.kill", side_effect=ProcessLookupError)
+        if reason == "dead"
+        else patch("research_budget.time.time", return_value=time.time() + ACTIVE_SECONDS + 1)
+    )
+    reopened = Ledger(ledger.file.parent)
+    with simulate:
+        assert reopened.report()["calls"][0]["state"] == "unknown"
+        with pytest.raises(ValueError, match="UNKNOWN"):
+            reopened.reserve("one", "b", "api", 673_728)
+        reopened.settle("a", 1000, {"ref": "receipt"})
+        reopened.ready()
+
+
+async def test_deadline_allows_in_flight_receipt_but_no_new_send(ledger: Ledger) -> None:
+    ledger.reserve("one", "a", "parallel", 1000)
+    ledger.reserve("one", "b", "parallel", 1000)
+
+    def provider(req: httpx2.Request) -> httpx2.Response:
+        gate.epoch -= QUESTION_SECONDS + 1
+        return httpx2.Response(200, json={"results": [], "search_id": "ok"})
+
+    gate = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(provider))
+    async with gate.client("parallel") as client:
+        await client.post(ENDPOINTS["search"], json=SEARCH)
+        with pytest.raises(ValueError, match="Срок"):
+            await client.post(ENDPOINTS["search"], json=SEARCH)
+    assert [row["state"] for row in ledger.report()["calls"]] == ["closed", "reserved"]
+    assert gate.events[-1]["rejected"] == "deadline"
+    ledger.ready()
+
+
+async def test_failure_blocks_new_sends_but_other_receipt_can_settle(ledger: Ledger) -> None:
+    for key in ("first", "second", "unused"):
+        ledger.reserve("one", key, "parallel", 1000)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def provider(req: httpx2.Request) -> httpx2.Response:
+        if started.is_set():
+            raise TimeoutError
+        started.set()
+        await finish.wait()
+        return httpx2.Response(200, json={"results": [], "search_id": "ok"})
+
+    gate = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(provider))
+    async with asyncio.timeout(5), gate.client("parallel") as client, asyncio.TaskGroup() as group:
+        group.create_task(client.post(ENDPOINTS["search"], json=SEARCH))
+        await started.wait()
+        with pytest.raises(TimeoutError):
+            await client.post(ENDPOINTS["search"], json=SEARCH)
+        with pytest.raises(ValueError, match="UNKNOWN"):
+            await asyncio.to_thread(ledger.ready)
+        finish.set()
+    report = ledger.report()
+    assert [row["state"] for row in report["calls"]] == ["closed", "unknown", "reserved"]
+    assert report["balance"][1]["held"] == 2000
+    assert report["balance"][1]["spent"] == 1000
 
 
 @pytest.mark.parametrize("reason", ["cancel", "timeout", "malformed", "5xx", "redirect"])
@@ -172,7 +300,7 @@ async def test_sdk_no_retry_or_overspend(
         ledger.reserve("one", "second", "api", limit)
     gate = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(provider))
     result = await question(gate, tmp_path, "Проверка")
-    assert result["status"] == "failed" and gate.failed
+    assert result["status"] == "failed" and gate.failed is (code != 200)
     assert len(sent) == int(code != 200)
     rows = ledger.report()["calls"]
     assert sum(r["started"] is not None for r in rows) == len(sent)
@@ -246,7 +374,7 @@ async def test_voice_oauth_through_engine_without_stt(ledger: Ledger, tmp_path: 
     assert result["status"] == "done" and result["telegram"][0][0] == "Готово"
 
 
-def api_result(number: int, output: dict[str, Any]) -> httpx2.Response:
+def api_result(number: int, output: dict[str, Any], *extra: dict[str, Any]) -> httpx2.Response:
     return httpx2.Response(
         200,
         json={
@@ -256,7 +384,7 @@ def api_result(number: int, output: dict[str, Any]) -> httpx2.Response:
             "service_tier": "default",
             "created_at": 1_800_000_000,
             "status": "completed",
-            "output": [output],
+            "output": [output, *extra],
             "usage": {
                 "input_tokens": 10,
                 "input_tokens_details": {"cached_tokens": 4},
@@ -267,9 +395,11 @@ def api_result(number: int, output: dict[str, Any]) -> httpx2.Response:
     )
 
 
+@pytest.mark.parametrize("shortage", [False, True])
 async def test_engine_search_and_telegram_without_real_profile(
     ledger: Ledger,
     tmp_path: Path,
+    shortage: bool,
 ) -> None:
     (tmp_path / ".env").write_text("GANESHA_MODEL=forbidden\nLANGFUSE_TRACING_ENABLED=true")
     ledger.reserve("one", "first", "api", 673_728)
@@ -297,17 +427,20 @@ async def test_engine_search_and_telegram_without_real_profile(
         assert "x-api-key" not in req.headers
         assert body["model"] == API and body["max_output_tokens"] <= 8192
         if len(sent) == 1:
-            return api_result(
-                1,
+            calls = [
                 {
-                    "id": "fc_1",
+                    "id": f"fc_{i}",
                     "type": "function_call",
                     "name": "search",
-                    "arguments": json.dumps({"objective": "Проверка", "search_queries": ["test"]}),
-                    "call_id": "call_1",
+                    "arguments": json.dumps(
+                        {"objective": "Проверка", "search_queries": [f"test{i}"]}
+                    ),
+                    "call_id": f"call_{i}",
                     "status": "completed",
-                },
-            )
+                }
+                for i in range(2 if shortage else 1)
+            ]
+            return api_result(1, *calls)
         return api_result(
             2,
             {
@@ -322,7 +455,11 @@ async def test_engine_search_and_telegram_without_real_profile(
     gate = Gate(ledger, "one", "before", "api", KEYS, httpx2.MockTransport(provider))
     result = await question(gate, tmp_path, "Проверь пример")
     assert sent == [ENDPOINTS["api"], ENDPOINTS["search"], ENDPOINTS["api"]]
-    assert result["status"] == "done" and result["calls"][0]["state"] == "done"
+    assert result["status"] == "done" and not gate.failed
+    assert sorted(row["state"] for row in result["calls"]) == (
+        ["done", "failed"] if shortage else ["done"]
+    )
+    assert sum(e.get("rejected") == "no_reserve" for e in gate.events) == int(shortage)
     assert "bold" in result["telegram"][0][1]
     assert [call["amount"] for call in ledger.report()["calls"]] == [23, 1000, 23]
     await asyncio.to_thread(check_files, tmp_path)
