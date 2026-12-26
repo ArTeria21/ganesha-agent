@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,8 @@ import httpx2
 import pytest
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
+from test_schedule import START, advance, issue
+from test_telegram import bind
 
 from ganesha import direct
 from ganesha.config import Settings
@@ -817,3 +820,152 @@ async def test_no_implicit_codex_retry_or_headers(
             await model.request([ModelRequest([UserPromptPart("Вопрос")])], [])
     assert len(seen) == 1
     assert "other" not in str(dict(seen[0])) and seen[0]["authorization"] == "Bearer synthetic"
+
+
+RESPONSES = count(10)
+
+
+def exchange(*items: list[Event], end: str = "completed") -> str:
+    """Один ответ Codex из готовых элементов, итоговый список пуст, как в живой записи."""
+    info: Event = {
+        **CODEX,
+        "id": f"resp_{next(RESPONSES)}",
+        "created_at": 1797854348,
+        "object": "response",
+        "model": "test",
+        "output": [],
+    }
+    events: list[Event] = [
+        {"type": "response.created", "response": dict(info, status="in_progress")}
+    ]
+    events += [e for item in items for e in item]
+    if end == "length":
+        last = dict(info, status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+        events.append({"type": "response.incomplete", "response": last})
+    elif end == "completed":
+        events.append({"type": "response.completed", "response": dict(info, status="completed")})
+    elif end == "error":
+        events.append({"type": "error", "code": "server_error", "message": "x", "param": None})
+    return "".join(
+        f"event: {e['type']}\ndata: {json.dumps(dict(e, sequence_number=i))}\n\n"
+        for i, e in enumerate(events)
+    )
+
+
+def blank(slot: int = 0, *, short: bool = False, parts: int = 1) -> list[Event]:
+    item: Event = {
+        "type": "message",
+        "id": f"msg_{slot}",
+        "role": "assistant",
+        "status": "in_progress",
+        "content": [],
+    }
+    part: Event = {"type": "output_text", "text": "", "annotations": []}
+    events: list[Event] = [
+        {"type": "response.output_item.added", "output_index": slot, "item": item}
+    ]
+    for index in range(parts):
+        where: Event = {"item_id": item["id"], "output_index": slot, "content_index": index}
+        if short:
+            events.append(
+                {"type": "response.output_text.delta", **where, "delta": "", "logprobs": []}
+            )
+        else:
+            events += [
+                {"type": "response.content_part.added", **where, "part": part},
+                {"type": "response.output_text.done", **where, "text": "", "logprobs": []},
+                {"type": "response.content_part.done", **where, "part": part},
+            ]
+    done = dict(item, status="completed", content=[part] * parts)
+    return [*events, {"type": "response.output_item.done", "output_index": slot, "item": done}]
+
+
+def decision(slot: int = 0, outcome: str = "found") -> list[Event]:
+    args = json.dumps({"outcome": outcome, "reason": "Мысль", "findings": [{"body": "Ритм"}]})
+    item: Event = {
+        "type": "function_call",
+        "id": f"fc_{slot}",
+        "call_id": f"call_{slot}",
+        "name": "background_result",
+        "status": "completed",
+        "arguments": args,
+    }
+    where: Event = {"item_id": item["id"], "output_index": slot}
+    return [
+        {
+            "type": "response.output_item.added",
+            "output_index": slot,
+            "item": dict(item, status="in_progress", arguments=""),
+        },
+        {"type": "response.function_call_arguments.delta", **where, "delta": args},
+        {"type": "response.function_call_arguments.done", **where, "arguments": args},
+        {"type": "response.output_item.done", "output_index": slot, "item": item},
+    ]
+
+
+RECEIPT = exchange(decision())
+REASONING: list[Event] = [
+    {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "x"},
+    },
+    {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "x"},
+    },
+]
+EMPTY = {
+    "explicit": [RECEIPT, exchange(blank())],
+    "short": [RECEIPT, exchange(blank(short=True))],
+    "no-receipt": [exchange(blank())],
+    "rejected-receipt": [exchange(decision(outcome="quiet")), exchange(blank())],
+    "two-calls": [exchange(decision(), decision(1)), exchange(blank())],
+    "two-parts": [RECEIPT, exchange(blank(parts=2))],
+    "two-messages": [RECEIPT, exchange(blank(), blank(1))],
+    "with-reasoning": [RECEIPT, exchange(REASONING, blank(1))],
+    "with-call": [RECEIPT, exchange(blank(), decision(1))],
+    "length": [RECEIPT, exchange(blank(), end="length")],
+    "cut": [RECEIPT, exchange(blank(), end="cut")],
+    "error": [RECEIPT, exchange(blank(), end="error")],
+}
+
+
+@pytest.mark.parametrize("case", EMPTY)
+async def test_codex_empty_stop_only_closes_background_receipt(
+    settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    settings.background_model = "openai-codex:test"
+    await CodexProfile(settings.home / "codex.json").save(
+        OpenAICodexCredentials(access_token="synthetic", refresh_token="refresh", account_id="test")
+    )
+    replies = list(EMPTY[case])
+    sent = 0
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal sent
+        sent += 1
+        headers = {"content-type": "text/event-stream"}
+        return httpx2.Response(200, headers=headers, text=replies[sent - 1])
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(
+        direct,
+        "OpenAICodexProvider",
+        lambda credential_source: OpenAICodexProvider(
+            credential_source=credential_source, http_client=client
+        ),
+    )
+    await bind(store)
+    await issue(store, settings, kind="wake", rule="every 1h", body="Свободное время", job=None)
+    [work] = await advance(store, START + 3600)
+    async with Router(settings, store) as model:
+        await Engine(settings, store, model).run_claimed(*work)
+
+    published = case in ("explicit", "short")
+    assert sent == len(replies)
+    [(status,)] = await store.rows("SELECT status FROM inbox WHERE source='background'")
+    assert status == ("done" if published else "failed")
+    assert len(await store.rows("SELECT 1 FROM findings")) == published
+    assert len(await store.rows("SELECT 1 FROM outbox")) == published

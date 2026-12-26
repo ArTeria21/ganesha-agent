@@ -493,9 +493,24 @@ class CheckedStream(OpenAIResponsesStreamedResponse):
                 actual.append((part.id, part.content, part.signature, raw))
             else:
                 raise AmbiguousStream
-        if actual != expected:
+        if actual != expected and (response.parts or not self.blank(response)):
             raise AmbiguousStream
         return response
+
+    def blank(self, response: ModelResponse) -> bool:
+        """Законченный stop из одного пустого text: Direct не создаёт для него части.
+
+        Действием это не становится. Пустой ответ по-прежнему принимает только
+        turns.record после отдельной успешной квитанции фона.
+        """
+        end = self.items[0].final if len(self.items) == 1 else None
+        return (
+            response.finish_reason == "stop"
+            and end is not None
+            and end["type"] == "message"
+            and [(p["type"], p["text"], p.get("annotations", [])) for p in end["content"]]
+            == [("output_text", "", [])]
+        )
 
 
 class CodexModel(OpenAICodexModel):
