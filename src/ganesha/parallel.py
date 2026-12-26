@@ -18,22 +18,23 @@ MAX_TEXT = 250_000
 
 
 class Query(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
     _filter_hint: ClassVar[str] = (
-        "Нужен домен или расширение без схемы, порта, ? и #. "
+        "В include_domains и exclude_domains укажи домен или расширение без схемы, порта, ? и #. "
         "Например, example.org, *.example.org, .org или example.org/docs."
     )
     _date_hint: ClassVar[str] = "Укажи существующую дату в формате YYYY-MM-DD."
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        hide_input_in_errors=True,
+        json_schema_extra={"description": _filter_hint},
+    )
     objective: str = Field(min_length=1, max_length=1500)
     search_queries: list[str] = Field(min_length=1, max_length=6)
     mode: Literal["fast", "basic", "advanced"] = "fast"
     max_results: int = Field(default=10, ge=1, le=20)
-    include_domains: list[str] = Field(
-        default_factory=list, max_length=20, description=_filter_hint
-    )
-    exclude_domains: list[str] = Field(
-        default_factory=list, max_length=20, description=_filter_hint
-    )
+    include_domains: list[str] = Field(default_factory=list, max_length=20)
+    exclude_domains: list[str] = Field(default_factory=list, max_length=20)
     after_date: str | None = Field(
         default=None, pattern=r"^\d{4}-\d\d-\d\d$", description=_date_hint
     )

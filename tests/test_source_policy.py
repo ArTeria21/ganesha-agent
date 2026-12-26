@@ -35,9 +35,12 @@ async def test_bad_filter_stops_before_reservation(
     reply = script.requests[-1][-1].parts[0]
     assert isinstance(reply, ToolReturnPart) and field in str(reply.content)
     assert "invalidword" not in str(reply.content)
-    hint = Search.definition().parameters_json_schema["properties"][field]["description"]
+    schema = Search.definition().parameters_json_schema
     expected = "YYYY-MM-DD" if field == "after_date" else "*.example.org"
-    assert expected in hint
+    if field == "after_date":
+        assert expected in schema["properties"][field]["description"]
+    else:
+        assert field in schema["description"] and expected in schema["description"]
     if nested:
         assert expected in str(reply.content)
 
