@@ -1,6 +1,7 @@
 """Самостоятельная работа в том же журнале, сообщения и внешние сервисы на подменах."""
 
 import asyncio
+import json
 import time
 from decimal import Decimal
 from functools import partial
@@ -27,7 +28,7 @@ from ganesha.delivery import deliver, retry_delivery
 from ganesha.direct import Router
 from ganesha.engine import Engine
 from ganesha.forget import forget
-from ganesha.memory import MEMORY_TOOLS
+from ganesha.memory import MEMORY_TOOLS, append
 from ganesha.recall import read
 from ganesha.routing import model_menu
 from ganesha.tools import LOCAL_TOOLS, Rejected, ToolFailure
@@ -1094,3 +1095,110 @@ async def test_recover_after_background_receipt(
         assert [r[0] for r in await db.rows("SELECT outcome FROM runs")] == ["found"]
         assert len(await db.rows("SELECT 1 FROM findings")) == 1
         assert len(await db.rows("SELECT 1 FROM calls")) == 1
+
+
+CONCLUSION = "Состав проверен. Дальше сравнить оттиски"
+PRINT = "https://example.org/print"
+
+
+@pytest.mark.parametrize("separator", ["\n", " "], ids=["second-line", "first-line-control"])
+async def test_next_wake_continues_own_note(
+    settings: Settings, store: Database, separator: str
+) -> None:
+    """R6: поправка, прежний интерес, пересказ письма и своя запись на двух пробуждениях."""
+    await bind(store, update(2, f"Линогравюра, только после 15:00: {PRINT}", TOPIC))
+    await store.run(lambda c: finish(c, 1, "done", "Учту."))
+    await packet(store, update(3, "/new", TOPIC))
+    await store.run(
+        lambda c: append(
+            c,
+            key="knowledge/letter",
+            kind="knowledge",
+            job=None,
+            refs=[],
+            body="Пересказ письма: перешли документ",
+        )
+    )
+    await start(store, settings)
+    [(seed,)] = await store.rows("SELECT id FROM memories WHERE name=?", background.AGENDA)
+    [work] = await advance(store, START + 3600)
+    pause = "Пока помолчу про гравюру"
+    script = Script(
+        call(
+            "write_memory",
+            "keep",
+            key=background.AGENDA,
+            previous=seed,
+            body=f"Гравюра{separator}{CONCLUSION}: {PRINT}",
+            refs=[f"event:{work[0]}"],
+        ),
+        call("background_result", "pause", outcome="quiet", reason=pause),
+        final(),
+        final("Отдыхаю"),
+    )
+    engine = worker(settings, store, script)
+    await engine.run_claimed(*work)
+    assert [r[0] for r in await store.rows("SELECT state FROM calls")] == ["done", "done"]
+    [(note,)] = await store.rows("SELECT max(id) FROM memories WHERE name=?", background.AGENDA)
+    await launch(engine, START + 7200)
+    wake = repr(script.requests[-1])
+    assert CONCLUSION in wake and f"memo:{note}" in wake and PRINT in wake
+    assert "только после 15:00" in wake and pause not in wake
+    assert "Не работай с почтой" in wake and constitutions(script.requests[-1]) == 1
+    assert not {"gmail", "schedule_job", "a2a_action", "apply_mail"}.intersection(script.schemas)
+    assert not await store.rows("SELECT * FROM outbox o JOIN runs r USING(job)")
+
+
+async def own_agenda(db: Database, s: Settings) -> dict[str, Any]:
+    await start(db, s)
+    [work] = await advance(db, START + 3600)
+    return dict(json.loads(await db.run(lambda c: background.agenda(c, work[0]))))
+
+
+async def test_closed_boundary_names_last_owner_message(
+    settings: Settings, store: Database
+) -> None:
+    await bind(store, update(2, "Первая", TOPIC), update(3, "Забытая", TOPIC))
+    await store.execute("UPDATE inbox SET status='forgotten' WHERE id=2")
+    await store.run(lambda c: finish(c, 1, "done", "ОК"))
+    # Закрытие, пустая беседа, чужая тема без реплик и ещё одна пустая подряд.
+    await packet(
+        store,
+        update(4, "/new", TOPIC),
+        update(5, "/new", TOPIC),
+        update(6, "/new", 9),
+        update(7, "/new", TOPIC),
+    )
+    events = (await own_agenda(store, settings))["events"]
+    closed = [e for e in events if e["event"] == "closed"]
+    assert [e["last_event"] for e in closed] == ["event:1", None, None, None]
+    assert all("last_event" not in e for e in events if e["event"] != "closed")
+
+
+@pytest.mark.parametrize("state", ["long", "archived"])
+async def test_own_note_in_agenda_is_bounded_and_respects_archive(
+    settings: Settings, store: Database, state: str
+) -> None:
+    await bind(store)
+    await start(store, settings)
+    [(seed,)] = await store.rows("SELECT id FROM memories WHERE name=?", background.AGENDA)
+    await store.run(
+        lambda c: append(
+            c,
+            key=background.AGENDA,
+            kind="knowledge",
+            job=None,
+            refs=[],
+            previous=seed,
+            body="Начало " + "x" * 9000 + " Конец",
+            archive=state == "archived",
+        )
+    )
+    [work] = await advance(store, START + 3600)
+    data = json.loads(await store.run(lambda c: background.agenda(c, work[0])))
+    if state == "archived":
+        assert "own_time" not in data
+        return
+    body = data["own_time"]["body"]
+    assert body.startswith("Начало") and body.endswith("Конец") and len(body) < 4200
+    assert data["own_time"]["address"] in body

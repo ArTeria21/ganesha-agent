@@ -91,6 +91,21 @@ def calendar(zone: str) -> Data:
     }
 
 
+def own_note(db: sqlite3.Connection) -> Data | None:
+    """Своя запись для wake. В общих знаниях от неё видна только первая строка."""
+    row = db.execute(
+        "SELECT id,body FROM current_memory WHERE name=? AND archived=0 AND room IS NULL",
+        (AGENDA,),
+    ).fetchone()
+    if not row:
+        return None
+    address, body = f"memo:{row['id']}", row["body"]
+    if len(body) > 4000:
+        # Начало с замыслом и свежий хвост. Целиком запись читается по адресу.
+        body = f"{body[:1000]}\n[пропуск, целиком {address}]\n{body[-3000:]}"
+    return {"address": address, "body": body}
+
+
 def agenda(db: sqlite3.Connection, job: int) -> str:
     """Часы и повестка действующего запуска. Постоянные правила отдельно в GUIDE."""
     from .scheduler import RUN
@@ -126,19 +141,27 @@ def agenda(db: sqlite3.Connection, job: int) -> str:
             )
         ],
     }
+    if run["kind"] == "wake" and (note := own_note(db)):
+        data["own_time"] = note
     if run["frontier"] is not None:
         data["from"] = run["cursor"]
         data["through"] = run["frontier"]
-        data["events"] = [
+        events = data["events"] = [
             dict(row)
             for row in db.execute(
                 """SELECT a.seq,i.route,i.session,CASE WHEN i.actor='control' THEN 'closed'
-               ELSE 'event:'||i.id END AS event,i.id AS through_id
+               ELSE 'event:'||i.id END AS event,i.id AS through_id,
+               (SELECT 'event:'||max(p.id) FROM inbox p WHERE p.route=i.route AND p.session=i.session
+                AND p.actor='owner' AND p.status!='forgotten' AND p.id<i.id) AS last_event
                FROM activity a JOIN inbox i ON i.id=a.job
                WHERE a.seq>? AND a.seq<=? AND i.status!='forgotten' ORDER BY a.seq""",
                 (run["cursor"], run["frontier"]),
             )
         ]
+        for item in events:
+            # through_id это граница беседы, читать по нему нечего.
+            if item["event"] != "closed":
+                del item["last_event"]
     return text(data)
 
 
