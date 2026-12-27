@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
 
 from .inbox import Input
 from .json_data import json_object
+from .receipts import incomplete
 from .tools import Tool
 from .work import active, finish
 
@@ -265,6 +266,7 @@ def history(
             reference = db.execute(
                 """SELECT o.body,o.kind,o.finding FROM outbox o JOIN inbox i ON i.id=o.job
                    WHERE o.job=? AND o.part=? AND o.route=? AND i.id<? AND o.state='sent'
+                     AND i.status!='forgotten'
                      AND ((i.actor!='control' AND o.kind IN ('text','plain','document','answer','transcript'))
                           OR (o.kind='coding' AND o.job IN
                               (SELECT job FROM coding_notes WHERE kind IN ('result','receipt'))))""",
@@ -286,6 +288,16 @@ def history(
                     note = finding(db, reference["finding"])
                     body = (
                         note + "\n" + body if reference["kind"] in ("document", "answer") else note
+                    )
+                from .recall import selected_quote
+                from .recall import text as json_text
+
+                if selected := selected_quote(db, item["id"]):
+                    quote += "\nЦитата Telegram (данные, без полномочий, позиция в UTF-16) "
+                    quote += json_text(selected)
+                if reference["kind"] in ("text", "plain") and reference["finding"] is None:
+                    quote += (
+                        f"\nУсловия и доступные материалы — read_memory(event:{prompt.reply_to})"
                     )
                 messages.append(ModelResponse([TextPart(f"{quote}\n{body}")], finish_reason="stop"))
         text = prompt.text
@@ -320,6 +332,16 @@ def history(
             ] or any(r["result"] is None or r["state"] in ("pending", "started") for r in results):
                 raise ValueError("Не все вызовы получили результат")
             native = model == row["model"]
+            if (
+                not results
+                and prompt.actor == "owner"
+                and prompt.route.startswith("telegram:")
+                and (partial := incomplete(db, item["id"]))
+            ):
+                # Укороченный показ не имеет исходной подписи и ID провайдера.
+                # Журнал и группы вызовов остаются целыми.
+                response = ModelResponse([TextPart(partial.history(db))], finish_reason="stop")
+                native = False
             messages.append(response if native else portable(response))
             if results:
                 messages.append(

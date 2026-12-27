@@ -1,41 +1,46 @@
 """Один явный getUpdates. Владелец и команды проверяются до запуска модели."""
 
 import asyncio
+import json
 import logging
 import re
 import secrets
 import sqlite3
-import sys
 import time
 from collections.abc import Buffer as BytesLike
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (
     AiogramError,
+    ClientDecodeError,
     TelegramConflictError,
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
     TelegramUnauthorizedError,
 )
+from aiogram.methods import GetFile, GetMe, GetUpdates, Response, TelegramMethod
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
     BotFullInfo,
     MenuButtonCommands,
     Message,
+    TextQuote,
     Update,
 )
 
 from . import tracing
 from .config import Settings
-from .consent import click
+from .consent import click, visible
 from .costs import Unavailable
 from .db import Database
 from .inbox import Input
@@ -43,8 +48,31 @@ from .media import Upload
 from .media_codec import MAX_INPUT
 from .progress import save_click
 from .telegram_sessions import COMMANDS, receive
+from .telegram_status import PollState
 
 log = logging.getLogger(__name__)
+
+
+class TelegramSession(AiohttpSession):
+    """Сохранить класс HTTP-ошибки чтения при нестандартном теле ответа."""
+
+    def check_response[T](
+        self, bot: Bot, method: TelegramMethod[T], status_code: int, content: str
+    ) -> Response[T]:
+        try:
+            return super().check_response(bot, method, status_code, content)
+        except (ClientDecodeError, TypeError):
+            # aiogram разбирает JSON до статуса, а при 5xx ищет строку в
+            # description, которое может отсутствовать. Запись не переоцениваем.
+            reading = isinstance(method, GetUpdates | GetMe | GetFile)
+            if reading:
+                if 500 <= status_code < 600:
+                    raise TelegramServerError(method, f"HTTP {status_code}") from None
+                if status_code == 401:
+                    raise TelegramUnauthorizedError(method, "HTTP 401") from None
+                if status_code == 409:
+                    raise TelegramConflictError(method, "HTTP 409") from None
+            raise
 
 
 @dataclass(frozen=True)
@@ -107,6 +135,7 @@ class Text:
     owner_reply: int | None = None
     sent_at: int | None = None
     unquoted: bool = True
+    quote: TextQuote | None = None
 
 
 def attachment(message: Message) -> Upload | None:
@@ -137,6 +166,8 @@ def _download_delay(error: Exception, attempt: int) -> int | None:
         (
             TelegramNetworkError,
             TelegramServerError,
+            ClientDecodeError,
+            UnicodeDecodeError,
             TimeoutError,
             ConnectionError,
             aiohttp.ClientConnectionError,
@@ -238,7 +269,13 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
     ):
         reply = None
     previous = 0 if reply or message.external_reply else None
-    if reply and reply.from_user and reply.from_user.id == bot and reply.chat.id == message.chat.id:
+    if (
+        reply
+        and not message.external_reply
+        and personal(reply, bot=bot)
+        and reply.chat.id == message.chat.id
+        and reply.message_thread_id in (None, message.message_thread_id)
+    ):
         previous = reply.message_id
     upload = attachment(message)
     body = (message.caption if upload else message.text) or ""
@@ -255,6 +292,7 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         previous,
         upload=upload,
         sent_at=int(message.date.timestamp()),
+        quote=message.quote,
         unquoted=not any(
             e.type in ("blockquote", "expandable_blockquote", "code", "pre")
             for e in message.entities or ()
@@ -262,6 +300,39 @@ def extract(update: Update, bot: int, username: str) -> Text | None:
         owner_reply=reply.message_id
         if reply and personal(reply) and reply.chat.id == message.chat.id
         else None,
+    )
+
+
+def selection(quote: TextQuote | None, ref: sqlite3.Row | None) -> str | None:
+    """Проверяем выделение по доставленной части. Смещение Telegram приблизительное."""
+    if (
+        not quote
+        or not quote.text
+        or not ref
+        or ref["actor"] == "control"
+        or ref["kind"] not in ("text", "plain")
+    ):
+        return None
+    body = visible(ref)
+    start = body.find(quote.text)
+    if start < 0:
+        return None
+    if body.find(quote.text, start + 1) >= 0:
+        # У повторяющегося фрагмента нужна точная позиция после снятия разметки.
+        encoded = body.encode("utf-16-le")
+        offset = 2 * quote.position
+        if offset < 0 or not encoded.startswith(quote.text.encode("utf-16-le"), offset):
+            return None
+        start = len(encoded[:offset].decode("utf-16-le"))
+    # Не оставляем второй копии сообщения даже для старой версии research_python.
+    return json.dumps(
+        {
+            "start": start,
+            "length": len(quote.text),
+            "digest": sha256(body.encode()).hexdigest(),
+            "position": quote.position,
+            "is_manual": bool(quote.is_manual),
+        }
     )
 
 
@@ -331,7 +402,9 @@ def save_packet(
         route = address.route(event.topic)
         ref = (
             db.execute(
-                "SELECT job,part,kind FROM outbox WHERE route=? AND message_id=? AND state='sent'",
+                """SELECT o.job,o.part,o.kind,o.body,o.markup,i.actor FROM outbox o
+                   JOIN inbox i ON i.id=o.job
+                   WHERE o.route=? AND o.message_id=? AND o.state='sent' AND i.status!='forgotten'""",
                 (route, str(event.reply)),
             ).fetchone()
             if event.reply
@@ -366,7 +439,9 @@ def save_packet(
             settings=settings,
             upload=event.upload,
             unquoted=event.unquoted,
-            is_reply=event.reply is not None,
+            has_quote=event.quote is not None,
+            verified_quote=selection(event.quote, ref),
+            is_reply=event.reply is not None or event.quote is not None,
             to_menu=bool(ref and ref["kind"] == "menu"),
             closed=closed,
         )
@@ -400,6 +475,9 @@ async def poll(
     )
     offset = int(rows[0][0]) if rows else None
     received = int(rows[0]["received"]) if rows else 0
+    path = store.path.with_name("telegram-poll.json")
+    health = PollState()
+    await asyncio.to_thread(health.save, path)
     while True:
         if not 0 <= time.time() - received < 6 * 86400:
             offset = None
@@ -410,15 +488,22 @@ async def poll(
                 request_timeout=35,
                 allowed_updates=["message", "callback_query"],
             )
-        except TelegramRetryAfter as limited:
-            await asyncio.sleep(limited.retry_after)
+        except (
+            TelegramRetryAfter,
+            TelegramNetworkError,
+            TelegramServerError,
+            ClientDecodeError,
+            UnicodeDecodeError,
+            TimeoutError,
+        ) as exc:
+            # При обрыве декодирования в клиенте статус может быть потерян.
+            delay = max(1, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 3
+            await health.observe(path, exc, delay)
+            await asyncio.sleep(delay)
             continue
-        except (TelegramNetworkError, TelegramServerError, TimeoutError):
-            print("Временная ошибка приёма Telegram. Повтор через 3 с.", file=sys.stderr)
-            await asyncio.sleep(3)
-            continue
-        except (TelegramUnauthorizedError, TelegramConflictError) as exc:
-            raise RuntimeError("Проверьте токен и отсутствие второго получателя Telegram") from exc
+        except (TelegramUnauthorizedError, TelegramConflictError):
+            raise RuntimeError("Проверьте токен и отсутствие второго получателя Telegram") from None
+        await health.observe(path)
         if not updates:
             continue
         fresh = [u for u in updates if offset is None or u.update_id >= offset]
@@ -464,7 +549,7 @@ async def answer_click(
         return
     try:
         await bot.answer_callback_query(query, text=rows[0][0], show_alert=True, request_timeout=3)
-    except (AiogramError, TimeoutError):
+    except (AiogramError, TimeoutError, UnicodeDecodeError):
         # Запрос мог устареть. Ответ доступен повторно с самой карточки.
         return
 
@@ -519,7 +604,7 @@ async def command_menu(bot: Bot, owner: int) -> None:
         await bot.set_chat_menu_button(
             chat_id=owner, menu_button=MenuButtonCommands(), request_timeout=4
         )
-    except (AiogramError, OSError):
+    except (AiogramError, OSError, UnicodeDecodeError):
         log.warning("Не удалось настроить меню Telegram. Повтор при следующем запуске.")
 
 

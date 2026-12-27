@@ -351,7 +351,7 @@ class Wizard:
                     "image_model": "Полный платный маршрут openrouter:автор/модель. Минус выключит.",
                     "background_budget_usd": "USD за 24 часа. Ноль запрещает платный фон.",
                     "tariffs": 'Заменит таблицу. JSON по образцу {"openai:ID":{"context":64000,"input":1,"output":5}}. Укажите проверенные пределы и ставки за миллион токенов.',
-                    "parallel_rates": 'Заменит таблицу. Укажите верхние ставки USD за запрос Search и страницу Extract. Формат JSON, например {"search:fast":"0.02","extract:fast":"0.01"}.',
+                    "parallel_rates": 'Заменит таблицу. В USD за Search до 10 результатов, каждый результат сверх 10 и один URL Extract. Например {"search:fast":"0.001","search:extra":"0.001","extract:fast":"0.001"}. Сверьте текущий тариф.',
                 }
                 self.edit(name, hints[name])
 

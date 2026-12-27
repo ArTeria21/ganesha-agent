@@ -398,6 +398,7 @@ def tools(available: tuple[type[Tool], ...]) -> dict[str, type[Tool]]:
         skills.RunSkillScript,
         OpenSource,
         research.Search,
+        research.SearchPapers,
         research.Extract,
         research.ResearchPython,
         research.ReadPage,

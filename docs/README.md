@@ -43,6 +43,7 @@
 | Реальное использование | [Telegram за март–декабрь](scenarios.md) и [действующая установка Hermes](references/deployed-hermes.md). Это два среза с разными периодами и счётчиками |
 | Личность, конституция, Chronicle, собственное время, смена версии | [Ouroboros 7.13.3](references/ouroboros.md) |
 | Поисковые программы, вложенные вызовы, кэш и Parallel | [Hermes на ревизии рабочего сервера](references/hermes-search.md) |
+| Методика глубокого поиска и её оценка | [Научные работы и открытые проекты](research-science.md) с числами, границами и порядком проверки |
 | Установка, шлюз, поиск, история, модели, минимальный цикл и RPC | [Hermes и Pi](references/hermes-pi.md) |
 | Проактивность и минимализм | [OpenAI dots, Claude Duet, Meta Muse, FreeHand, Go-Bot, Obol, OpenCrayfish, OpenDot, Hermes Proactive, nanobot и OpenClaw](references/background.md) |
 | Практический опыт и исследования | [Подборка с таймкодами и ссылками](references/engineering.md) из Podlodka, «Даров Прометея», статей и обсуждений |

@@ -143,24 +143,28 @@ def test_bad_callbacks_rejected_before_receipt() -> None:
         assert extract(event, 321, "bot") is None
 
 
-async def test_card_edit_after_restart_and_stop(settings: Settings) -> None:
+async def test_card_edit_after_restart_and_stop(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     wire = ProgressWire()
     route = ADDRESS.route(17)
     async with Database(settings.database, create=True) as db:
         await bind(db, update(2, "долго", 17))
         await db.run(lambda c: claim(c, 1))
         await db.execute("UPDATE inbox SET received=received-10")
+        now = (await db.rows("SELECT received FROM inbox WHERE id=1"))[0][0] + 10
+        monkeypatch.setattr("time.time", lambda: now)
         await deliver(wire.bot, db, ADDRESS, route)
         assert wire.sent.qsize() == 1
     async with Database(settings.database) as db:
         await db.run(recover)
         await db.run(lambda c: claim(c, 1))
-        assert await deliver(wire.bot, db, ADDRESS, route) is None
+        assert await deliver(wire.bot, db, ADDRESS, route) == 5 and wire.edits.empty()
         await packet(db, update(3, "уточняю", 17))
         await db.run(lambda c: settle(c, 1))
         await db.run(lambda c: claim(c, 3))
         await db.execute("UPDATE outbox SET retry_at=0")
-        assert await deliver(wire.bot, db, ADDRESS, route) is None
+        assert await deliver(wire.bot, db, ADDRESS, route) == 5 and wire.edits.empty()
         for address, ident, data in (
             (ADDRESS.route(18), 1001, "progress:1"),
             (route, 1002, "progress:1"),

@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from decimal import Decimal
@@ -17,7 +18,47 @@ from .schema import VERSION
 from .work import recover, resolve
 
 
-def status(db: sqlite3.Connection) -> str:
+def check_build(root: Path) -> str:
+    """По запросу владельца повторить проверку с диска, не запуская код сборки."""
+    from . import releases
+
+    try:
+        build = releases.current(root)
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", build.revision):
+            raise ValueError
+    except (OSError, ValueError, TypeError, releases.Invalid):
+        raise RuntimeError("Проверьте указатель current и манифест сборки.") from None
+    try:
+        build.verify(root)
+    except (OSError, KeyError, TypeError, ValueError, releases.Invalid) as exc:
+        reason = str(exc) if isinstance(exc, releases.Invalid) else type(exc).__name__
+        # Имена незарегистрированных файлов и их содержимое могут быть приватными.
+        try:
+            actual = releases.tree(build.folder(root))
+            expected = releases.export(root, build.revision)
+        except (OSError, ValueError, releases.Invalid):
+            reason += ". Не удалось сверить дерево с локальной историей Git"
+        else:
+            changed = {k for k in expected if k in actual and actual[k] != expected[k]}
+            missing = expected.keys() - actual.keys()
+            extra = actual.keys() - expected.keys()
+            if changed or missing or extra:
+                reason += (
+                    f". Относительно Git изменено {len(changed)}, отсутствует {len(missing)}, "
+                    f"лишних {len(extra)}"
+                )
+                for name in ("uv.lock", "pyproject.toml"):
+                    if name in changed or name in missing:
+                        reason += f" · проверьте {name}"
+        raise RuntimeError(f"Сборка {build.key} · {reason}") from None
+    if build.schema != VERSION:
+        raise RuntimeError(f"Схема сборки {build.schema} не совпадает с версией CLI {VERSION}.")
+    return f"Сборка {build.key} · исходники, uv.lock и окружение совпадают с манифестом"
+
+
+def status(db: sqlite3.Connection, *, busy: bool | None = None) -> str:
+    from .telegram_status import describe
+
     if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
         raise RuntimeError("Ошибка проверки SQLite")
     counts = db.execute("SELECT status,count(*) FROM inbox GROUP BY status")
@@ -72,10 +113,21 @@ def status(db: sqlite3.Connection) -> str:
         queue += f" · ближайшее №{number} · {local(due, zone)} {zone}"
     seen = db.execute("""SELECT received,position FROM telegram JOIN offsets
                         ON source='telegram:'||bot""").fetchone()
+    waiting, delivered = db.execute(
+        """SELECT count(*) FILTER (WHERE state NOT IN ('sent','verified','cancelled')),
+                  max(delivered) FILTER (WHERE state='sent')
+           FROM outbox WHERE route LIKE 'telegram:%' AND kind NOT IN ('progress','summary')"""
+    ).fetchone()
+    last = (
+        f"последняя квитанция {int(time.time() - delivered)} с назад"
+        if delivered
+        else "квитанций нет"
+    )
     return (
         f"Ganesha {package_version()} · SQLite {sqlite3.sqlite_version} · "
         f"схема {VERSION} · FTS5 OK\nЗадания: {jobs} · Без подтверждения доставки: {pending}"
-        f"\n{queue}"
+        f"\n{queue}\n{describe(db, busy=busy)}"
+        f"\nДоставка Telegram · без подтверждения {waiting} · {last}"
         + ("\nПоследние входящие A2A · " + ", ".join(incoming) if incoming else "")
         + ("\nПоручения CLI (ganesha inspect) · " + ", ".join(coding) if coding else "")
         + ("\nНужна сверка (ganesha inspect): " + ", ".join(unknown) if unknown else "")
@@ -385,7 +437,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
             await login(settings, print)
             print("Профиль Codex сохранён.")
         else:
-            print(await store.run(status))
+            print(await store.run(lambda db: status(db, busy=False)))
             print(settings.tracing_status())
             print(f"Рабочая папка: {settings.workspace}")
 
@@ -423,7 +475,10 @@ def main() -> None:
     restore.add_argument("destination", type=Path)
     restore.add_argument("--journal", type=Path, help="актуальный каталог удалений при утрате базы")
     commands.add_parser("serve").add_argument("--build", help=argparse.SUPPRESS)
-    for command in ("init", "status", "login", "pair"):
+    commands.add_parser("status").add_argument(
+        "--build", action="store_true", help="сверить файлы и окружение выбранной сборки"
+    )
+    for command in ("init", "login", "pair"):
         commands.add_parser(command)
     chat = commands.add_parser("chat")
     chat.add_argument("text")
@@ -503,6 +558,8 @@ def main() -> None:
         elif args.command == "status":
             from contextlib import closing
 
+            if args.build:
+                print(check_build(home / "releases"))
             if not (home / snapshots.HOLD).exists():
                 try:
                     asyncio.run(run(args, config.settings()))
@@ -513,7 +570,7 @@ def main() -> None:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 snapshots.inspect(db, VERSION)
-                print(status(db))
+                print(status(db, busy=not (home / snapshots.HOLD).exists()))
                 if (home / snapshots.HOLD).exists():
                     print("Восстановленная копия. Исполнение, доставка и таймеры выключены.")
         elif args.command == "service":

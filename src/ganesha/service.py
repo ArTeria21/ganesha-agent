@@ -11,6 +11,7 @@ from functools import partial
 from aiogram import Bot
 from aiogram.exceptions import (
     AiogramError,
+    ClientDecodeError,
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
@@ -35,7 +36,7 @@ from .media import OpenMedia, RememberVoice
 from .media_api import GenerateImage
 from .memory import MEMORY_TOOLS
 from .skills import SKILL_TOOLS
-from .telegram import Address, download, identify, poll
+from .telegram import Address, TelegramSession, download, identify, poll
 from .tools import LOCAL_TOOLS, Tool
 from .tracing import exporting
 from .work import finish, recover
@@ -119,7 +120,9 @@ async def serve(engine: Engine, bot: Bot, address: Address, username: str) -> No
 async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
     if not settings.telegram_bot_token:
         raise RuntimeError("Укажите GANESHA_TELEGRAM_BOT_TOKEN отдельного бота")
-    async with Bot(token=settings.telegram_bot_token.get_secret_value()) as bot:
+    async with Bot(
+        token=settings.telegram_bot_token.get_secret_value(), session=TelegramSession()
+    ) as bot:
         if pair:
             await identify(bot, store, settings, True)
             return
@@ -147,6 +150,8 @@ async def telegram(store: Database, settings: Settings, *, pair: bool) -> None:
                     TelegramNetworkError,
                     TelegramServerError,
                     TelegramRetryAfter,
+                    ClientDecodeError,
+                    UnicodeDecodeError,
                     TimeoutError,
                 ) as exc:
                     wait = exc.retry_after if isinstance(exc, TelegramRetryAfter) else delay

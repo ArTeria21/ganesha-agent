@@ -156,6 +156,10 @@ def links(db: sqlite3.Connection) -> dict[str, dict[str, int]]:
 
 def whole(db: sqlite3.Connection) -> set[str]:
     """Задания с планами, файлами, поручениями и расширениями не стираются наполовину."""
+    from .skills import original_research
+
+    # Чтение штатной инструкции, как и общего промпта, само по себе
+    # не повод стирать вопрос владельца. Неизвестная редакция остаётся защищённой.
     return {
         f"event:{job}"
         for (job,) in db.execute(
@@ -171,10 +175,11 @@ def whole(db: sqlite3.Connection) -> set[str]:
             UNION SELECT job FROM delegations
             UNION SELECT root FROM delegations
             UNION SELECT job FROM skill_versions
-            UNION SELECT job FROM skill_bindings WHERE opened=1
+            UNION SELECT job FROM skill_bindings WHERE opened=1 AND (version IS NULL OR version IS NOT ?)
             UNION SELECT source FROM mcp_servers
             UNION SELECT source FROM mcp_bindings
-            UNION SELECT job FROM mcp_bindings WHERE opened=1"""
+            UNION SELECT job FROM mcp_bindings WHERE opened=1""",
+            (original_research(db),),
         )
     }
 
@@ -308,13 +313,16 @@ def clear_progress(db: sqlite3.Connection, keep: list[int] | None = None) -> Non
     # граф удаления на чужие задания через служебные события и их ответы.
     controls = db.execute(
         """WITH erased AS (
-               SELECT DISTINCT task,route FROM inbox WHERE actor='owner'
+               SELECT id,task,route FROM inbox WHERE actor='owner'
                  AND (status='forgotten' OR id IN (SELECT value FROM json_each(?)))
            )
            SELECT id FROM inbox i WHERE actor='control' AND status!='forgotten' AND (
                (source='progress' AND (task,route) IN (SELECT task,route FROM erased))
                OR (external_id GLOB 'callback:*' AND (json_extract(payload,'$.text'),route)
-                   IN (SELECT 'progress:'||task,route FROM erased)))""",
+                   IN (SELECT 'progress:'||task,route FROM erased))
+               OR (external_id GLOB 'callback:*' AND EXISTS (
+                   SELECT 1 FROM erased e WHERE i.route=e.route
+                   AND json_extract(i.payload,'$.text') GLOB 'delivery:'||e.id||':*')))""",
         (text(keep or []),),
     ).fetchall()
     for (job,) in controls:

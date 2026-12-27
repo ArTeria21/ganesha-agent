@@ -366,10 +366,12 @@ async def test_cli_old_error_does_not_swallow_new_input(
     job = await enqueue(store)
     await store.run(lambda c: finish(c, job, "failed", "Ошибка"))
     await local_chat(store, settings, "дальше")
-    assert [r["status"] for r in await store.rows("SELECT status FROM inbox ORDER BY id")] == [
-        "failed",
-        "done",
-    ]
+    messages = await store.rows(
+        """SELECT status FROM inbox
+           WHERE NOT (source='bundled-skill' AND external_id='research' AND actor='control')
+           ORDER BY id"""
+    )
+    assert [r["status"] for r in messages] == ["failed", "done"]
     out = capsys.readouterr().out
     assert "Ошибка" in out and "Готово" in out
 

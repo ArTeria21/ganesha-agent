@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ from .artifacts import AttachFile, document_info
 from .consent import BUTTONS, button
 from .db import Database
 from .formatting import formatted, markup
-from .progress import EDIT_INTERVAL, Card, take_card
+from .progress import EDIT_INTERVAL, LIFETIME, Card, take_card
 from .telegram import Address
 
 
@@ -245,12 +246,20 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
     topic = address.topic(route)
     message_id, error = None, None
     state, delay = "sent", EDIT_INTERVAL
+    keyboard = None
+    if card.buttons:
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=name, callback_data=data) for name, data in card.buttons]
+            ]
+        )
     try:
         if card.message_id:
             result = await bot.edit_message_text(
                 chat_id=address.owner,
                 message_id=card.message_id,
                 text=card.text,
+                reply_markup=keyboard,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
                 parse_mode=None,
                 request_timeout=5,
@@ -260,6 +269,7 @@ async def show_card(bot: Bot, store: Database, address: Address, route: str, car
                 chat_id=address.owner,
                 message_thread_id=topic,
                 text=card.text,
+                reply_markup=keyboard,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
                 disable_notification=True,
                 parse_mode=None,
@@ -466,8 +476,20 @@ def retry_delivery(
         raise RuntimeError("Часть отклонена. Для повтора не нужна сверка.")
     db.execute(
         """UPDATE outbox SET state='pending',error=NULL,retry_at=0
-           WHERE job=? AND part>=? AND state IN ('failed','unknown','cancelled')""",
+           WHERE job=?1 AND part>=?2 AND state IN ('failed','unknown','cancelled')
+             AND NOT EXISTS (SELECT 1 FROM outbox next
+                WHERE next.job=?1 AND next.part>?2 AND next.part<=outbox.part
+                  AND next.state IN ('failed','unknown'))""",
         (job, part),
+    )
+    # Карточку редактируем только по известному номеру и после обычной очереди.
+    # Отзываем выбор уже сейчас, в том числе при сверке из CLI.
+    db.execute(
+        """UPDATE outbox SET state='pending',markup=NULL WHERE kind='summary'
+           AND state='sent' AND message_id IS NOT NULL AND job=(
+              SELECT id FROM inbox WHERE source='progress' AND status!='forgotten'
+              AND external_id=CAST((SELECT task FROM inbox WHERE id=?) AS TEXT))""",
+        (job,),
     )
     # За время сверки другого сообщения находку могли уже передать, в том числе
     # с новой ценой. Не восстанавливаем ни прежний текст, ни его документы.
@@ -481,6 +503,49 @@ def retry_delivery(
         )""",
         (job, job),
     )
+
+
+def delivery_click(db: sqlite3.Connection, route: str, message: int, data: str) -> str:
+    """Обработать решение владельца под тем же замком, что и приём callback."""
+    stale = "Кнопка устарела. Сверьте доставку через /delivery в исходной теме."
+    match = re.fullmatch(
+        r"delivery:([1-9][0-9]{0,17}):([1-9][0-9]{0,5}):[a-f0-9]{16}:(miss|ok|retry)", data
+    )
+    if not match:
+        return stale
+    job, part, choice = int(match[1]), int(match[2]), match[3]
+    if not db.execute(
+        """SELECT 1 FROM inbox i JOIN routes r USING(route,session,generation)
+           JOIN inbox card USING(route,session,generation,task)
+           JOIN outbox o ON o.job=card.id JOIN outbox answer ON answer.job=i.id
+           WHERE i.id=? AND i.route=? AND i.actor='owner' AND i.status IN ('done','failed')
+           AND card.source='progress' AND card.status='done'
+           AND o.kind='summary' AND o.route=i.route AND o.message_id=? AND o.state='sent'
+           AND o.markup=? AND o.delivered>=unixepoch()-?
+           AND answer.route=i.route AND answer.part=? AND answer.state=?""",
+        (
+            job,
+            route,
+            str(message),
+            data.rsplit(":", 1)[0],
+            LIFETIME,
+            part - 1,
+            "failed" if choice == "retry" else "unknown",
+        ),
+    ).fetchone():
+        return stale
+    try:
+        retry_delivery(
+            db,
+            job,
+            received=part if choice == "ok" else None,
+            missing=part if choice == "miss" else None,
+        )
+    except RuntimeError:
+        return stale
+    if choice == "ok":
+        return f"Получение части {part} отмечено. Дошлю только оставшиеся части."
+    return f"Продолжу доставку с части {part}."
 
 
 async def sender(bot: Bot, store: Database, address: Address, route: str) -> None:

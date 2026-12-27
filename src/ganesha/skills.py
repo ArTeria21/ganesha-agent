@@ -11,8 +11,9 @@ from typing import Annotated, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import packages, sandbox
+from .inbox import Input, insert
 from .packages import Files
-from .recall import text
+from .recall import prompt, text
 from .skill_check import inspect_skill, skill_files
 from .skill_request import Order, history_request, order
 from .tools import Context, Rejected, Tool, TransactionTool
@@ -38,6 +39,8 @@ Version = Annotated[int, Field(gt=0, lt=2**63)]
 
 
 def options(db: sqlite3.Connection, job: int, tools: dict[str, type[Tool]]) -> None:
+    if "open_source" in tools:
+        seed_research(db)
     request = order(db, job)
     if not request or request.action not in ("install", "update"):
         tools.pop("install_skill", None)
@@ -266,6 +269,51 @@ class Package:
         )
 
 
+def research_files() -> Files:
+    return {"SKILL.md": prompt("research/SKILL")}
+
+
+def original_research(db: sqlite3.Connection) -> int | None:
+    """Только текст этой поставки. Даже местная правка может содержать скрипты."""
+    row = db.execute(
+        """SELECT v.id,v.files,v.digest FROM skill_versions v JOIN inbox i ON i.id=v.job
+           WHERE i.source='bundled-skill' AND i.external_id='research' AND i.actor='control'
+             AND v.skill='research' AND v.origin='bundled' AND v.parent IS NULL
+             AND v.files=v.original AND v.digest=v.ref"""
+    ).fetchone()
+    if row:
+        files = research_files()
+        if row["files"] == text(files) and row["digest"] == packages.digest(files):
+            return int(row["id"])
+    return None
+
+
+def seed_research(db: sqlite3.Connection) -> None:
+    """Привязать текст из поставки к отдельному служебному событию один раз."""
+    name = "research"
+    # Не привязываем общую редакцию к случайной реплике, которую можно забыть.
+    # Событие остаётся и после удаления навыка, защищая выбор владельца.
+    job, fresh = insert(
+        db, "bundled-skill", Input(actor="control", route="skills", external_id=name, text=name)
+    )
+    if not fresh:
+        return
+    db.execute("UPDATE inbox SET status='done' WHERE id=?", (job,))
+    if db.execute(
+        """SELECT 1 FROM skills WHERE skill=?1
+           UNION ALL SELECT 1 FROM skill_bindings WHERE skill=?1 LIMIT 1""",
+        (name,),
+    ).fetchone():
+        return
+    files = research_files()
+    if skill_files(files).name != name:
+        raise Rejected("Имя встроенного навыка не совпадает с каталогом.")
+    report = text(
+        {"review": "Инструкция из поставки Ganesha. Проверены формат и имя, без скриптов."}
+    )
+    Package(name, "bundled", packages.digest(files), files, files, report).activate(db, job, None)
+
+
 class InstallSkill(Tool):
     """Установить skill. Ссылка GitHub берётся из сообщения владельца. Для создания или местной правки передай полный skill_md с YAML и новые или изменённые resources. Для обновления укажи base, текущую версию из skill_info. Для загрузки обновления с GitHub не передавай файлы."""
 
@@ -296,12 +344,10 @@ class InstallSkill(Tool):
             if not current or self.base != current["version"] or not request.names(self.skill):
                 raise Rejected("Сверь имя в запросе на обновление и base через skill_info.")
             if not url and request.refresh:
-                if current["origin"] != "author":
+                if current["origin"] not in ("author", "bundled"):
                     url = current["origin"]
                 elif "github" in request.instruction.lower():
-                    raise Rejected(
-                        "У авторского навыка нет источника GitHub. Нужна ссылка владельца."
-                    )
+                    raise Rejected("У этого навыка нет источника GitHub. Нужна ссылка владельца.")
         elif self.base is not None or current:
             raise Rejected("Имя уже занято. Обновить навык можно по отдельной просьбе владельца.")
         return request, url
@@ -330,7 +376,7 @@ class InstallSkill(Tool):
             # правки и не платим за проверку того же пакета.
             if (
                 base
-                and base["origin"] != "author"
+                and base["origin"] not in ("author", "bundled")
                 and packages.source(base["origin"]) == packages.source(url)
                 and original == json.loads(base["original"])
             ):

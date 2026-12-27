@@ -163,6 +163,8 @@ def receive(
     is_reply: bool,
     to_menu: bool,
     unquoted: bool = True,
+    has_quote: bool = False,
+    verified_quote: str | None = None,
     settings: Settings | None = None,
     upload: Upload | None = None,
     closed: list[int] | None = None,
@@ -184,7 +186,7 @@ def receive(
         item.reply_to
         and not upload
         and text not in ("/new", "/resume", "/check")
-        and not text.startswith(("/stop", "/release", "/update"))
+        and not text.startswith(("/stop", "/release", "/update", "/delivery"))
         and db.execute(
             """SELECT 1 FROM coding_notes n JOIN outbox o ON n.job=o.job
             WHERE n.job=? AND o.kind='coding' AND o.route=?
@@ -221,10 +223,17 @@ def receive(
         reply_to_coder(db, job, item)
         return
     if item.actor == "owner":
-        if unquoted and not upload and (not is_reply or item.reply_to):
-            from .consent import capture
+        if verified_quote:
+            # Пустое имя недоступно программе. Привязка к конкретному входу
+            # сохраняет Input старых версий и стирается вместе с этим входом.
+            db.execute("INSERT INTO research VALUES (?,'',?)", (job, verified_quote))
+        if item.unquoted:
+            # Собственные слова могут быть прямым поручением. Любое выделение,
+            # даже если его не удалось сверить, исключает согласие на предложение.
+            if not has_quote:
+                from .consent import capture
 
-            capture(db, job, item)
+                capture(db, job, item)
             if settings:
                 from . import a2a
 
@@ -265,6 +274,14 @@ def receive(
         )
     elif settings and re.match(r"^/model(?:\s|$)", text):
         answer = model_menu(db, settings, text[6:].strip())
+    elif match := re.fullmatch(r"/delivery(?: ([1-9][0-9]{0,17}))?", text):
+        from .progress import offer_delivery
+
+        if item.unquoted and not is_reply:
+            target = int(match[1]) if match[1] else None
+            finish(db, job, "done", offer_delivery(db, target, route=route))
+            return
+        answer = "Отправьте /delivery в нужной теме отдельным сообщением без цитаты."
     elif match := re.fullmatch(r"/retry ([1-9][0-9]{0,17})", text):
         if retry_input(db, item, job, int(match[1])):
             return
