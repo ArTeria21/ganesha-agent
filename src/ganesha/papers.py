@@ -96,6 +96,17 @@ def arxiv_expression(query: str) -> str:
                 expression.append(operator)
             expression.append("all:" + term)
             operator = "AND"
+    if "OR" in expression and "AND" in expression and "ANDNOT" not in expression:
+        # Делим по токенам, чтобы сохранить OR внутри точной фразы.
+        groups: list[list[str]] = [[]]
+        for token in expression:
+            if token == "OR":
+                groups.append([])
+            else:
+                groups[-1].append(token)
+        return " OR ".join(
+            group[0] if len(group) == 1 else f"({' '.join(group)})" for group in groups
+        )
     if expression:
         return " ".join(expression)
     if skipped:
