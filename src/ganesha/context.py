@@ -16,6 +16,7 @@ from .memory import chronicles
 from .recall import EVENTS, Data, beginning, entry, event, prompt, room, text
 from .receipts import incomplete
 from .turns import Span, history
+from .wake import in_agenda
 
 # Адаптация Ouroboros 7.13.3, см. prompts/LICENSE-Ouroboros и ADR 002.
 BASE = "\n\n".join(prompt(p) for p in ("system", "constitution", "map", "safety"))
@@ -199,12 +200,17 @@ def capture(
             ).fetchone()
         )
 
+    own_time = bool(agenda and json.loads(agenda).get("kind") == "wake")
     groups: dict[str, list[Data]] = {}
     for row in db.execute(
         """SELECT * FROM current_memory WHERE archived=0 AND kind NOT IN ('page','part','account')
             AND (room IS NULL OR room=?) ORDER BY name""",
         (current,),
     ):
+        # В wake эти основания идут вместе с текущим статусом, без второй копии
+        # из каталога, где отменённое поручение могло бы выглядеть действующим.
+        if own_time and in_agenda(row):
+            continue
         note = entry(row)
         if row["kind"] == "knowledge":
             note["body"] = note["body"].splitlines()[0][:300]

@@ -742,6 +742,7 @@ async def test_migrate_consumed_groups(settings: Settings) -> None:
     with sqlite3.connect(settings.database) as old:
         old.executescript(
             "ALTER TABLE telegram DROP COLUMN findings_topic;"
+            "DROP INDEX wake_ideas; DROP INDEX owner_contact; DROP INDEX published_time; DROP INDEX unknown_time;"
             "DROP TRIGGER index_publication; DROP INDEX publication;"
             "ALTER TABLE outbox DROP COLUMN finding; ALTER TABLE outbox DROP COLUMN attempted;"
             "DROP TABLE activity; DROP TABLE findings;"

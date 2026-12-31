@@ -497,5 +497,17 @@ CREATE UNIQUE INDEX coding_project ON coding(identity)
 -- NULL — мастер не создавал тему, 0 — запрос начат, но нет квитанции.
 ALTER TABLE telegram ADD COLUMN findings_topic INTEGER CHECK(findings_topic>=0);
 """,
+    """
+CREATE INDEX owner_contact ON inbox(coalesce(json_extract(payload,'$.sent_at'),received),id)
+    WHERE actor='owner' AND status!='forgotten' AND source NOT IN ('timer','background');
+CREATE INDEX published_time ON outbox(coalesce(delivered,attempted),job)
+    WHERE finding IS NOT NULL AND kind IN ('text','plain') AND state IN ('sent','verified');
+CREATE INDEX unknown_time ON outbox(attempted,job)
+    WHERE finding IS NOT NULL AND kind IN ('text','plain') AND state='unknown';
+CREATE INDEX wake_ideas ON memories(id)
+    WHERE name GLOB 'knowledge/intent-*' AND kind='knowledge' AND room IS NULL
+    AND archived=0 AND cue IN ('decision','promise','hypothesis','joint');
+CREATE INDEX open_plans ON plans(id) WHERE state IN ('on','paused') AND kind!='wake';
+""",
 )
 VERSION = len(MIGRATIONS)

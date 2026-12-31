@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import routing
+from . import routing, wake
 from .config import Settings
 from .costs import Unavailable
 from .formatting import formatted, links, units
@@ -79,8 +79,8 @@ def frontier(db: sqlite3.Connection, cursor: int) -> int:
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 
 
-def calendar(zone: str) -> Data:
-    now = datetime.now(ZoneInfo(zone))
+def calendar(zone: str, now: datetime | None = None) -> Data:
+    now = now.astimezone(ZoneInfo(zone)) if now else datetime.now(ZoneInfo(zone))
     # Малые модели ошибаются в дне недели даже при известной дате.
     return {
         "now": now.isoformat(timespec="minutes"),
@@ -110,15 +110,18 @@ def own_note(db: sqlite3.Connection) -> Data | None:
     return {"address": address, "body": body}
 
 
-def agenda(db: sqlite3.Connection, job: int) -> str:
+def agenda(db: sqlite3.Connection, job: int, now: datetime | None = None, cached: str = "") -> str:
     """Часы и повестка действующего запуска. Постоянные правила отдельно в GUIDE."""
     from .scheduler import RUN
 
     run = db.execute(RUN + " WHERE r.job=? AND r.ended IS NULL", (job,)).fetchone()
-    if not run or not run["current"]:
+    if not run or not run["current"] or not active(db, job):
         raise Rejected("Нет действующего фонового запуска.")
+    if cached:
+        return cached
+    now = now or datetime.now(ZoneInfo(run["zone"]))
     data: Data = {
-        **calendar(run["zone"]),
+        **calendar(run["zone"], now),
         "kind": run["kind"],
         "plan": run["plan"],
         "due": run["due"],
@@ -141,12 +144,19 @@ def agenda(db: sqlite3.Connection, job: int) -> str:
             for row in db.execute(
                 """SELECT substr(f.subject,1,240) AS subject,f.venue,f.facts,o.state
                FROM findings f JOIN outbox o ON o.finding=f.id
-               WHERE o.kind IN ('text','plain') AND o.state NOT IN ('cancelled','failed') ORDER BY f.id DESC LIMIT 16"""
+               JOIN inbox i ON i.id=f.job
+               WHERE i.id<=? AND i.status!='forgotten' AND o.kind IN ('text','plain')
+               AND o.state NOT IN ('cancelled','failed') ORDER BY f.id DESC LIMIT 16""",
+                (job,),
             )
         ],
     }
-    if run["kind"] == "wake" and (note := own_note(db)):
-        data["own_time"] = note
+    if run["kind"] == "wake":
+        data["contact"] = wake.contact(db, job, now)
+        for section in ("plans", "ideas"):
+            data[section] = wake.page(db, job, section)
+        if note := own_note(db):
+            data["own_time"] = note
     if run["frontier"] is not None:
         data["from"] = run["cursor"]
         data["through"] = run["frontier"]
