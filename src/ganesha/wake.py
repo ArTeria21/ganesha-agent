@@ -95,12 +95,13 @@ PLANS = """SELECT id,revision,state,kind,rule,zone FROM plans
 
 
 def in_agenda(note: sqlite3.Row) -> bool:
+    name: str = note["name"]
     match = CUE.fullmatch(note["cue"])
     if not match:
         return False
     if match[2]:
-        return bool(re.fullmatch(r"knowledge/plan-[1-9][0-9]*", note["name"]))
-    return note["name"].startswith("knowledge/intent-")
+        return bool(re.fullmatch(r"knowledge/plan-[1-9][0-9]*", name))
+    return name.startswith("knowledge/intent-")
 
 
 def basis(note: sqlite3.Row, origin: str) -> Data:
