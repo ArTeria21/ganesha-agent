@@ -331,7 +331,9 @@ async def test_wake_agenda_is_fixed_in_its_header(
     ticks = count()
     real = background.calendar
     monkeypatch.setattr(
-        background, "calendar", lambda zone: {**real(zone), "now": f"тик {next(ticks)}"}
+        background,
+        "calendar",
+        lambda zone, now=None: {**real(zone, now), "now": f"тик {next(ticks)}"},
     )
     settings.background_model = settings.model
     await bind(store)
@@ -346,7 +348,7 @@ async def test_wake_agenda_is_fixed_in_its_header(
     first, second = sent
     assert second.input[: len(first.input)] == first.input
     agenda = first.header("Свободное время")["agenda"]
-    assert agenda["kind"] == "wake" and agenda["now"] == "тик 0" and next(ticks) > 1
+    assert agenda["kind"] == "wake" and agenda["now"] == "тик 0" and next(ticks) == 1
     assert prompt("background") in first.stable and agenda["now"] not in first.stable
 
 
