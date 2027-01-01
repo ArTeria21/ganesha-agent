@@ -146,6 +146,7 @@ async def test_cancel_during_packet_and_reuse_list(tmp_path: Path) -> None:
 async def test_broken_schema(tmp_path: Path, sql: str) -> None:
     path = tmp_path / "db"
     async with Database(path, create=True) as db:
+        await db.execute("DROP INDEX owner_contact")
         await db.run(lambda c: c.execute(sql).fetchall())
     with pytest.raises((RuntimeError, sqlite3.Error)):
         async with Database(path):

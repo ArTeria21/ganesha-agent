@@ -468,6 +468,8 @@ async def test_whole_constitution_in_chat_and_wake(
     await launch(engine)
     # Чат, три запроса фонового хода и помощник между двумя последними.
     assert [constitutions(m) for m in script.requests] == [1, 1, 1, 0, 1]
+    for i, request in enumerate(script.requests):
+        assert ("last_incoming" in repr(request)) == (i in (1, 2, 4))
     helper = script.requests[3]
     # Помощнику не попадает и отдельный абзац, а материалы доходят.
     assert "Кино" in repr(helper)
@@ -1262,7 +1264,8 @@ async def test_task_does_not_receive_own_note(settings: Settings, store: Databas
     seen = set()
     for job, _ in await advance(store, START + 3600):
         data = json.loads(await store.run(partial(background.agenda, job=job)))
-        assert ("own_time" in data) == (data["kind"] == "wake")
+        for field in ("own_time", "contact", "plans", "ideas"):
+            assert (field in data) == (data["kind"] == "wake")
         seen.add(data["kind"])
     assert seen == {"wake", "task"}
 

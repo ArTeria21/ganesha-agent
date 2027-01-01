@@ -384,6 +384,10 @@ def research(db: sqlite3.Connection, job: int, answer: str, focus: sqlite3.Row |
 
 def read(db: sqlite3.Connection, address: str, job: int | None) -> Data:
     focus = access(db, job) if job is not None else None
+    if focus and focus["actor"] == "background" and address.startswith("wake:"):
+        from .wake import continuation
+
+        return continuation(db, focus["id"], address)
     if address in ("guide:development", "guide:map"):
         return {
             "address": address,

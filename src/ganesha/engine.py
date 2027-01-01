@@ -548,12 +548,12 @@ class Engine:
                 rules = rules.replace(f"\n{work}", "", 1)
             if wake:
                 # Проверяет действующий запуск перед каждым запросом.
-                pulse = await self.store.run(lambda db: background.agenda(db, job))
+                agenda = await self.store.run(
+                    partial(background.agenda, job=job, now=now, cached=agenda if ordered else "")
+                )
                 guide += "\n\n" + background.GUIDE
-                if ordered:
-                    agenda = agenda or pulse
-                else:
-                    guide += "\n\n" + pulse
+                if not ordered:
+                    guide += "\n\n" + agenda
             snap = await self.store.run(
                 partial(
                     snapshot,
