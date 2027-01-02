@@ -116,22 +116,29 @@ async def session(settings: Settings, server: Connection) -> AsyncIterator[tuple
         yield client, token
 
 
+class UnsupportedSchema(ValueError):
+    """Только локальная причина отказа, без фрагментов ответа сервера."""
+
+
 def validate_schema(spec: dict[str, Any]) -> None:
     from jsonschema import Draft202012Validator
 
     def plain(data: object, depth: int) -> None:
         if depth > 12:
-            raise ValueError
+            raise UnsupportedSchema("глубина схемы больше 12")
         if isinstance(data, dict):
-            if data.keys() & {
-                "$ref",
-                "$dynamicRef",
-                "$id",
-                "$recursiveRef",
-                "pattern",
-                "patternProperties",
-            }:
-                raise ValueError
+            for key in ("$ref", "$dynamicRef", "$id", "$recursiveRef", "patternProperties"):
+                if key in data:
+                    raise UnsupportedSchema(f"не поддерживается {key}")
+            # Один класс символов с якорями. Проверка строки линейна, даже при отказе.
+            if "pattern" in data:
+                pattern = data["pattern"]
+                if not isinstance(pattern, str) or not re.fullmatch(
+                    r"\^\[[a-zA-Z0-9._ -]{1,128}\][+*?]?\$", pattern
+                ):
+                    raise UnsupportedSchema(
+                        "неподдерживаемый pattern, нужен один класс символов с ^ и $"
+                    )
             for key, value in data.items():
                 if key in ("properties", "$defs", "dependentSchemas") and isinstance(value, dict):
                     for schema in value.values():
@@ -143,16 +150,24 @@ def validate_schema(spec: dict[str, Any]) -> None:
                 plain(value, depth + 1)
 
     if spec.get("type") != "object":
-        raise ValueError
+        raise UnsupportedSchema("нужен объект верхнего уровня")
     plain(spec, 0)
     Draft202012Validator.check_schema(spec)
 
 
 def check_schema(tools: Catalog) -> None:
-    for item in tools.values():
-        validate_schema(item["inputSchema"])
-        if "outputSchema" in item:
-            validate_schema(item["outputSchema"])
+    from jsonschema.exceptions import SchemaError
+
+    for name, item in tools.items():
+        for field in ("inputSchema", "outputSchema"):
+            if field == "outputSchema" and field not in item:
+                continue
+            try:
+                validate_schema(item[field])
+            except SchemaError:
+                raise Rejected(f"MCP {name} · {field} · некорректная JSON Schema.") from None
+            except UnsupportedSchema as exc:
+                raise Rejected(f"MCP {name} · {field} · {exc}.") from None
 
 
 async def inventory(client: Client, secret: str) -> Catalog:
@@ -189,23 +204,32 @@ def fingerprint(protocol: str, tools: Catalog) -> str:
     ).hexdigest()
 
 
-def failure(exc: Exception) -> Rejected:
+def failure(exc: Exception, stage: str) -> Rejected:
     # AnyIO может завернуть прикладной отказ в несколько ExceptionGroup.
     while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]
     if isinstance(exc, Rejected):
         return exc
-    return Rejected("Не удалось проверить адрес, доступ, запуск или схему MCP. Вызов не отправлен.")
+    reason = (
+        "истекло время ожидания"
+        if isinstance(exc, (TimeoutError, httpx2.TimeoutException))
+        else "сбой"
+    )
+    return Rejected(f"MCP · {stage} · {reason}. Инструмент не вызывался.")
 
 
 async def discover(settings: Settings, server: Connection) -> tuple[str, Catalog]:
+    stage = "открытие сессии"
     try:
         async with asyncio.timeout(35), session(settings, server) as (client, secret):
+            stage = "чтение tools/list"
             catalog = await inventory(client, secret)
+            stage = "проверка схем"
             await asyncio.to_thread(check_schema, catalog)
+            stage = "закрытие сессии"
             return str(client.protocol_version), catalog
     except Exception as exc:  # noqa: BLE001 — SDK и транспорт не поставляют текст в чат
-        raise failure(exc) from None
+        raise failure(exc, stage) from None
 
 
 def valid(schema: dict[str, Any], value: Any) -> bool:
@@ -223,9 +247,12 @@ async def call(
     authorize: Callable[[bool], Awaitable[None]],
 ) -> str:
     sent = False
+    stage = "открытие сессии"
     try:
         async with asyncio.timeout(40), session(settings, server) as (client, secret):
+            stage = "чтение tools/list"
             tools = await inventory(client, secret)
+            stage = "сверка каталога и аргументов"
             changed = fingerprint(str(client.protocol_version), tools) != expected
             if changed:
                 await authorize(False)
@@ -256,7 +283,7 @@ async def call(
             raise ToolFailure(
                 "Не удалось получить подтверждённый ответ MCP. Вызов не повторялся."
             ) from None
-        raise failure(exc) from None
+        raise failure(exc, stage) from None
     if error:
         raise ToolFailure("Ошибка инструмента MCP. Внешние данные · " + payload[:1200])
     return text({"tool": name, "external": payload[:24000], "length": len(payload)})

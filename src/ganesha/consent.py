@@ -184,9 +184,9 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
     ):
         return
     choice = explicit(item.text)
-    if not choice and len(item.text) > 48:
+    if not choice:
         return
-    shown = candidate(db, item, job, mail=bool(choice and choice.kind in ("send", "draft")))
+    shown = candidate(db, item, job, mail=choice.kind in ("send", "draft"))
     before = (
         int(item.external_id)
         if item.route.startswith("telegram:") and item.external_id.isdigit()
@@ -209,15 +209,6 @@ def capture(db: sqlite3.Connection, job: int, item: Input) -> None:
             (item.route, seen.first, seen.first, shown, shown),
         ).fetchone()
     ):
-        return
-    from .mcp_tools import proposal as mcp_proposal
-    from .skill_request import proposal
-
-    if proposal(item.text, seen.text):
-        choice = Choice("skill")
-    elif mcp_proposal(item.text, seen.text):
-        choice = Choice("mcp")
-    if not choice:
         return
     db.execute(
         """INSERT INTO decisions(job,shown,kind,choice,amount,digest,expires)

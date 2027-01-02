@@ -299,7 +299,7 @@ async def test_edits_pin_and_revoke_bundled_version(
         first = await enqueue(db, text="Переведи на английский «исследуй два источника».")
         translation = Script(final("Research two sources."))
         await engine(settings, db, translation).run(first)
-        assert not {"install_skill", "change_skill"}.intersection(translation.schemas)
+        assert {"install_skill", "change_skill"}.issubset(translation.schemas)
         assert not await db.rows("SELECT 1 FROM skill_bindings WHERE opened=1")
         old = await pinned(settings, db, "pinned")
         original = json.loads(await reader.execute(old))["text"]
@@ -310,7 +310,14 @@ async def test_edits_pin_and_revoke_bundled_version(
         updated = original + "\nПри запросе кода выставки укажи K7."
         edit = Script(
             call("read_skill", "method", skill="research"),
-            call("install_skill", "edit", skill="research", skill_md=updated, base=1),
+            call(
+                "install_skill",
+                "edit",
+                skill="research",
+                purpose="Добавить код",
+                skill_md=updated,
+                base=1,
+            ),
             opinion(CHECK),
             opinion(TRIAL),
             final(),

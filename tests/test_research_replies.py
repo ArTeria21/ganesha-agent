@@ -20,7 +20,7 @@ from ganesha.formatting import formatted, units
 from ganesha.inbox import Input
 from ganesha.recall import ReadMemory, read
 from ganesha.research import Extract, ResearchPython, Search, checkpoint, tools
-from ganesha.skill_request import order
+from ganesha.skill_request import owner_request
 from ganesha.sources import OpenSource
 from ganesha.tools import Context, ToolFailure
 from ganesha.turns import history
@@ -108,7 +108,6 @@ async def test_quote_has_no_authority_and_is_forgotten(store: Database) -> None:
     item = Input.model_validate_json(payload)
     assert item.text == "Да, установи" and item.unquoted
     assert not await store.rows("SELECT * FROM decisions")
-    assert not await store.run(lambda c: order(c, 2))
     assert await store.run(lambda c: checkpoint(c, 2)) == (2, {})
     (saved,) = await store.rows("SELECT data FROM research")
     assert "Да, установи" not in saved[0] and json.loads(saved[0])["start"] == 0
@@ -133,9 +132,8 @@ async def test_reply_preserves_direct_request_but_not_consent(
     request = f"Установи навык {url}"
     await packet(store, reply(12, body, selection, question=request, position=0))
     await store.run(lambda c: claim(c, 3))
-    instruction = await store.run(lambda c: order(c, 3))
-    assert instruction and instruction.action == "install" and instruction.url == url
-    assert instruction.instruction == request
+    instruction = await store.run(lambda c: owner_request(c, 3))
+    assert instruction and instruction.text == request
     assert not await store.rows("SELECT * FROM decisions")
 
 

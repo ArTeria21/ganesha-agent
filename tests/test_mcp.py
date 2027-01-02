@@ -11,20 +11,22 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart
 from test_engine import Script, enqueue, final
 from test_skills import call, opinion
 
-from ganesha import mcp_tools, mcp_wire, packages, public_web
+from ganesha import background, mcp_tools, mcp_wire, packages, public_web
+from ganesha.compact import EnableTools
 from ganesha.config import Settings
 from ganesha.db import Database
 from ganesha.engine import Engine
 from ganesha.forget import forget
 from ganesha.inbox import Input, accept
 from ganesha.mcp_tools import MCP_TOOLS
+from ganesha.skills import SKILL_TOOLS
 from ganesha.tools import Rejected
 from ganesha.work import claim, finish, recover
 
 URL = "https://docs.example/api/mcp"
 GIT = "https://github.com/example/repo/tree/main/server"
 OWNER = "Подключи MCP docs " + URL
-CONNECT = call("connect_mcp", "install", server="docs")
+CONNECT = call("connect_mcp", "install", server="docs", url=URL, purpose="Справочник фигур")
 NATIVE = "mcp__docs__get-colour"
 ASK = call(NATIVE, "lookup", shape="circle")
 SECRET = "private-example-mcp-secret"
@@ -221,33 +223,20 @@ async def test_single_submission_including_sdk_retry(
     assert remote.trace.count("tools/call") == 2
 
 
-@pytest.mark.parametrize("reason", ["yes", "quote", "refuse", "cross", "expired", "early", "wrong"])
-async def test_proposed_mcp(
-    settings: Settings, store: Database, remote: Remote, reason: str
+@pytest.mark.parametrize("url", [None, "http://127.0.0.1/mcp", URL + "?key=private", URL + "#part"])
+async def test_invalid_model_endpoint(
+    settings: Settings, store: Database, remote: Remote, url: str | None
 ) -> None:
-    msg = Input(actor="owner", external_id="first", text="Нужен справочник цветов.", route="local")
-    (first,) = await accept(store, "terminal", [msg])
-    words = f"Сможем получать коды фигур.\nПодключить MCP docs {URL}?"
-    await Engine(settings, store, Script(final(words)).direct, MCP_TOOLS).run(first)
-    assert not remote.trace
-    if reason != "early":
-        await store.execute(
-            "UPDATE outbox SET state='sent', delivered=unixepoch()-?",
-            90000 if reason == "expired" else 0,
-        )
-    item = Input(
-        actor="owner",
-        external_id="confirm",
-        route="other" if reason == "cross" else "local",
-        unquoted=reason != "quote",
-        text="Пока нет" if reason == "refuse" else "Да, подключи",
+    await run(
+        settings,
+        store,
+        "a",
+        OWNER,
+        call("connect_mcp", "bad", server="docs", url=url, purpose="Фигуры"),
     )
-    (job,) = await accept(store, "terminal", [item])
-    tool = call("connect_mcp", "m", server="other") if reason == "wrong" else CONNECT
-    script = Script(tool, opinion(AUDIT), final())
-    await Engine(settings, store, script.direct, MCP_TOOLS).run(job)
-    assert bool(remote.trace) == (reason == "yes")
-    assert bool(await store.rows("SELECT * FROM mcp_servers")) == (reason == "yes")
+    assert not remote.trace
+    assert not await store.rows("SELECT * FROM package_checks")
+    assert not await store.rows("SELECT * FROM mcp_servers")
 
 
 @pytest.mark.parametrize(
@@ -268,12 +257,15 @@ async def test_fail_closed_and_no_second_check(
         replies.append(opinion(AUDIT, allow={"store": "Внести изменения"}))
     if reason == "incomplete":
         replies.append(opinion(AUDIT, examined=["get.colour"]))
-    replies.append(call("connect_mcp", "try-again", server="docs"))
+    replies.append(call("connect_mcp", "try-again", server="docs", url=URL, purpose="Фигуры"))
     script = await run(settings, store, "x", OWNER, *replies)
     assert SECRET not in repr(script.requests)
     assert not await store.rows("SELECT * FROM mcp_servers")
     assert [r[0] for r in await store.rows("SELECT state FROM calls")] == ["rejected", "rejected"]
     assert remote.trace.count("server/discover") == 1 and "tools/call" not in remote.trace
+    if reason == "bad_schema":
+        assert "get.colour · inputSchema · не поддерживается $ref" in repr(script.requests[1])
+        assert "other.example" not in repr(script.requests[1])
     if reason == "redirect":
         assert len(remote.trace) == 1
 
@@ -291,7 +283,7 @@ async def test_changed_mcp_requires_new_review(
     assert NATIVE not in script.schemas
     assert "Каталог MCP изменился" in repr(script.requests[-1])
     assert not (await store.rows("SELECT enabled FROM mcp_servers"))[0][0]
-    update = call("connect_mcp", "change", base=1, server="docs")
+    update = call("connect_mcp", "change", base=1, server="docs", purpose="Фигуры")
     await run(settings, store, "d", "Обнови MCP docs", update, opinion(AUDIT, safe=False))
     assert tuple((await store.rows("SELECT source,enabled FROM mcp_servers"))[0]) == (1, 0)
     await run(settings, store, "e", "Обнови MCP docs", update, opinion(AUDIT), ASK)
@@ -369,7 +361,15 @@ async def test_local_preflight_before_any_execution(
     monkeypatch.setattr(mcp_wire, "discover", discover)
     job = await enqueue(store, text="Подключи локальный MCP docs " + GIT)
     model = Script(
-        call("connect_mcp", "local", server="docs", script="run.py", args=["arg"]),
+        call(
+            "connect_mcp",
+            "local",
+            server="docs",
+            url=GIT,
+            purpose="Фигуры",
+            script="run.py",
+            args=["arg"],
+        ),
         opinion({"safe": action != "reject", "note": "изучено", "examined": list(files)}),
         opinion(AUDIT, examined=["get.colour"]),
         final(),
@@ -461,7 +461,7 @@ async def test_disable_while_reviewing_update(
                 store,
                 "b",
                 "Обнови MCP docs",
-                call("connect_mcp", "change", base=1, server="docs"),
+                call("connect_mcp", "change", base=1, server="docs", purpose="Фигуры"),
             )
         )
         await check.wait()
@@ -499,7 +499,7 @@ async def test_hidden_mcp_entry(settings: Settings) -> None:
     assert (settings.home / "settings.json").stat().st_mode & 0o777 == 0o600
 
 
-async def test_agreement_selects_most_recent_connection(
+async def test_model_selects_connection_from_dialogue(
     settings: Settings, store: Database, remote: Remote
 ) -> None:
     for key, words, address in [
@@ -521,8 +521,12 @@ async def test_agreement_selects_most_recent_connection(
     await Engine(settings, store, Script(CONNECT, opinion(AUDIT), final()).direct, MCP_TOOLS).run(
         job
     )
-    assert (await store.rows("SELECT shown FROM decisions"))[0][0] == 2
+    assert not await store.rows("SELECT * FROM decisions")
     assert remote.trace.count("tools/list") == 2
+    assert (
+        URL
+        == json.loads((await store.rows("SELECT spec FROM mcp_servers"))[0][0])["connection"]["url"]
+    )
 
 
 async def test_do_not_redirect_outstanding_calls(
@@ -530,7 +534,10 @@ async def test_do_not_redirect_outstanding_calls(
 ) -> None:
     await run(settings, store, "a", OWNER, CONNECT, opinion(AUDIT))
     update = ModelResponse(
-        [ToolCallPart("connect_mcp", {"server": "docs", "base": 1}, "new"), *ASK.tool_calls],
+        [
+            ToolCallPart("connect_mcp", {"server": "docs", "base": 1, "purpose": "Фигуры"}, "new"),
+            *ASK.tool_calls,
+        ],
         finish_reason="tool_call",
     )
     await run(settings, store, "b", "Обнови MCP docs", update, opinion(AUDIT))
@@ -559,23 +566,14 @@ async def test_concurrent_reads_and_cancellation(
     assert remote.trace.count("tools/call") == 1 + (stage == "stall")
 
 
-@pytest.mark.parametrize(
-    "prefix",
-    [
-        "Подключи, пожалуйста, MCP",
-        "Подключи мне MCP",
-        "Подключи этот MCP",
-        "Поставь MCP",
-        "Подключи MCP server",
-        "Можешь подключить MCP",
-    ],
-)
-async def test_requested_setup(store: Database, prefix: str) -> None:
-    end = "?" if prefix.startswith("Можешь") else ""
-    job = await enqueue(store, text=prefix + " docs " + URL + end)
-    await store.run(lambda db: claim(db, job))
-    order = await store.run(lambda db: mcp_tools.request(db, job))
-    assert order and (order.action, order.name, order.url) == ("connect", "docs", URL)
+@pytest.mark.parametrize("words", ["Разберись, что даёт этот MCP " + URL, "Не подключай", "👍"])
+async def test_availability_does_not_depend_on_words(
+    settings: Settings, store: Database, remote: Remote, words: str
+) -> None:
+    script = await run(settings, store, "q", words)
+    assert "connect_mcp" in script.schemas
+    assert not remote.trace
+    assert not await store.rows("SELECT * FROM package_checks")
 
 
 @pytest.mark.parametrize(
@@ -633,11 +631,57 @@ async def test_restart_does_not_repeat_interrupted_lookup(
 async def test_management_phrases(store: Database, words: str) -> None:
     job = await enqueue(store, text=words)
     await store.run(lambda db: claim(db, job))
-    order = await store.run(lambda db: mcp_tools.request(db, job))
+    order = await store.run(lambda db: mcp_tools.management(db, job))
     if "Нет" in words:
         assert not order
     else:
-        assert order and (order.action, order.name) == (
+        assert order == (
             "delete" if words.startswith("Удали") else "disable",
             "docs",
         )
+
+
+async def test_contextual_install_and_pattern(
+    settings: Settings, store: Database, remote: Remote
+) -> None:
+    remote.schema = {
+        **SCHEMA,
+        "properties": {"shape": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+    }
+    await run(settings, store, "question", "Есть справочник?", final(f"Добавить источник {URL}?"))
+    await store.execute("UPDATE outbox SET state='sent', delivered=unixepoch()")
+    script = Script(
+        call("enable_tools", "enable", names=["connect_mcp"]),
+        CONNECT,
+        opinion(AUDIT),
+        call(NATIVE, "bad", shape="Circle!"),
+        ASK,
+        final(),
+    )
+    job = await enqueue(store, "reply", text="Ага, давай подключай))")
+    await Engine(settings, store, script.direct, (*MCP_TOOLS, EnableTools)).run(job)
+    assert URL in repr(script.requests[0])
+    assert "connect_mcp" in script.schemas
+    assert "Справочник фигур" in repr(script.requests[2])
+    assert [r[0] for r in await store.rows("SELECT state FROM calls ORDER BY turn")] == [
+        "done",
+        "done",
+        "rejected",
+        "done",
+    ]
+    assert remote.trace.count("tools/call") == 1
+    assert "azure" in repr(script.requests[-1])
+
+
+def test_no_installers_in_background() -> None:
+    tools = background.tools((*MCP_TOOLS, *SKILL_TOOLS))
+    assert not {"connect_mcp", "manage_mcp", "install_skill", "change_skill"}.intersection(tools)
+
+
+@pytest.mark.parametrize("pattern", ["^(a+)+$", "^.*$", "^[a-z]+[0-9]+$", "^[z-a]+$", 42])
+def test_pattern_rejection_identifies_tool_without_echoing_schema(pattern: object) -> None:
+    output = {"type": "object", "properties": {"private_field": {"pattern": pattern}}}
+    with pytest.raises(Rejected, match="lookup · outputSchema") as error:
+        mcp_wire.check_schema({"lookup": {"inputSchema": SCHEMA, "outputSchema": output}})
+    assert "private_field" not in str(error.value)
+    assert str(pattern) not in str(error.value)

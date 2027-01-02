@@ -80,6 +80,7 @@ def installed(base: int | None = None, suffix: str = "K7") -> tuple[ModelRespons
             "install_skill",
             f"install-{suffix}",
             skill="field-code",
+            purpose=AUTHOR,
             skill_md=BODY.replace("K7", suffix),
             base=base,
         ),
@@ -149,7 +150,7 @@ async def test_real_tree_and_isolated_review(
             db,
             f"Проверь и установи навык {URL}",
             "go",
-            call("install_skill", "a", skill="field-code"),
+            call("install_skill", "a", skill="field-code", url=URL, purpose=AUTHOR),
             opinion(CHECK, examined=list(FILES), replacement=version),
             opinion(TRIAL, examined=list(FILES)),
         )
@@ -178,7 +179,7 @@ async def test_real_tree_and_isolated_review(
         assert "K7" in repr(script.requests[1]) and FILES["docs/rules.md"] not in repr(
             script.requests[1]
         )
-        assert "install_skill" not in script.schemas
+        assert "install_skill" in script.schemas
         ctx = await pinned(
             settings, db, "audit", "Покажи историю навыка field-code и отличия от оригинала"
         )
@@ -191,7 +192,7 @@ async def test_real_tree_and_isolated_review(
             db,
             "Установи навык " + URL,
             "duplicate",
-            call("install_skill", "b", skill="field-code"),
+            call("install_skill", "b", skill="field-code", url=URL, purpose=AUTHOR),
         )
         assert len(urls) == 4 and len(await db.rows("SELECT * FROM skills")) == 1
         assert (await db.rows("SELECT state FROM calls WHERE call_id='b'"))[0][0] == "rejected"
@@ -265,62 +266,14 @@ def test_preflight(files: dict[str, str]) -> None:
         skill_check.skill_files({**FILES, **files})
 
 
-@pytest.mark.parametrize(
-    "words",
-    [
-        "Спасибо",
-        "Нет",
-        "Думаю о навыке field-code",
-        "Переведи: установи навык " + URL,
-        "Не устанавливай навык " + URL,
-        "Проверь навык " + URL,
-        "«Установи навык " + URL + "»",
-        "Установи навык " + URL + " " + URL,
-    ],
-)
-async def test_data_cannot_authorize(settings: Settings, store: Database, words: str) -> None:
-    script = await run(
-        settings,
-        store,
-        words,
-        "data",
-        call("install_skill", "x", skill="field-code", skill_md=BODY),
-    )
-    assert "install_skill" not in script.schemas
-    assert (await store.rows("SELECT state FROM calls"))[0][0] == "denied"
+@pytest.mark.parametrize("words", ["Спасибо", "Переведи: установи навык " + URL, "Не устанавливай"])
+async def test_available_without_automatic_install(
+    settings: Settings, store: Database, words: str
+) -> None:
+    script = await run(settings, store, words, "data")
+    assert "install_skill" in script.schemas
+    assert not await store.rows("SELECT * FROM package_checks")
     assert not await store.rows("SELECT * FROM skills")
-
-
-@pytest.mark.parametrize(
-    "reason", ["ok", "early", "quote", "refuse", "other", "wrong_name", "expired"]
-)
-async def test_agent_suggestion(settings: Settings, store: Database, reason: str) -> None:
-    first = await enqueue(store, text="Я часто даю такие номера.")
-    answer = "Для согласованных номеров пригодится общий формат.\nСоздать навык field-code?"
-    await Engine(settings, store, Script(final(answer)).direct, SKILL_TOOLS).run(first)
-    assert not await store.rows("SELECT * FROM skill_versions")
-    if reason != "early":
-        await store.execute(
-            "UPDATE outbox SET state='sent', delivered=unixepoch()-?",
-            90000 if reason == "expired" else 0,
-        )
-    item = Input(
-        actor="owner",
-        external_id="go",
-        route="other" if reason == "other" else "local",
-        unquoted=reason != "quote",
-        text="Нет" if reason == "refuse" else "Да, создай",
-    )
-    # Источник должен совпадать с источником показа.
-    await store.execute("UPDATE inbox SET source='terminal'")
-    (second,) = await accept(store, "terminal", [item])
-    steps = installed()
-    if reason == "wrong_name":
-        steps = (call("install_skill", "bad", skill="other", skill_md=BODY),)
-    await Engine(settings, store, Script(*steps, final()).direct, SKILL_TOOLS).run(second)
-    assert bool(await store.rows("SELECT * FROM skills")) == (reason == "ok")
-    if reason != "ok":
-        assert (await store.rows("SELECT state FROM calls"))[0][0] in ("rejected", "denied")
 
 
 async def test_versions_in_parallel_and_rollback(settings: Settings, store: Database) -> None:
@@ -413,7 +366,7 @@ async def test_host_preflight_before_any_execution(
         store,
         "Установи навык " + URL,
         "external",
-        call("install_skill", "a", skill="field-code"),
+        call("install_skill", "a", skill="field-code", url=URL, purpose=AUTHOR),
         opinion(CHECK, examined=list(files), safe=False, note="Сбор ключей"),
     )
     assert external in repr(script.requests[1])
@@ -430,7 +383,9 @@ async def test_stop_with_prepared_result(settings: Settings, store: Database) ->
     from dataclasses import replace
 
     assert ctx.on_success is not None
-    await InstallSkill(skill="field-code", skill_md=BODY).execute(replace(ctx, review=prepare))
+    await InstallSkill(purpose=AUTHOR, skill="field-code", skill_md=BODY).execute(
+        replace(ctx, review=prepare)
+    )
     assert not await store.rows("SELECT * FROM skills")
     await store.run(lambda db: finish(db, ctx.job, "cancelled"))
     with pytest.raises(Rejected):
@@ -450,7 +405,7 @@ async def test_interrupted_install(
         raise AssertionError
 
     monkeypatch.setattr(packages, "github", download)
-    s = Script(call("install_skill", "gh", skill="field-code"), final())
+    s = Script(call("install_skill", "gh", skill="field-code", url=URL, purpose=AUTHOR), final())
     engine = Engine(settings, store, s.direct, SKILL_TOOLS)
     job = await enqueue(store, text="Установи навык " + URL)
     task = asyncio.create_task(engine.run(job))
@@ -504,6 +459,7 @@ async def test_code_probe_read_and_revoke(
             "install_skill",
             "a",
             skill="field-code",
+            purpose=AUTHOR,
             skill_md=BODY,
             resources=[{"path": script, "content": "print(42)"}],
         ),
@@ -569,13 +525,19 @@ async def test_no_unprotected_fallback(settings: Settings, monkeypatch: pytest.M
         "Установи MCP https://github.com/x/y",
     ],
 )
-async def test_not_a_skill_command(request_text: str, settings: Settings, store: Database) -> None:
+async def test_not_skill_management(request_text: str, settings: Settings, store: Database) -> None:
     ctx = await pinned(settings, store, "x", request_text)
     assert not await store.run(lambda c: order(c, ctx.job))
 
 
-async def test_cannot_change_another_skill(settings: Settings, store: Database) -> None:
-    result = await run(settings, store, "Создай навык archive-id", "first", *installed())
+async def test_package_name_must_match_tool_argument(settings: Settings, store: Database) -> None:
+    result = await run(
+        settings,
+        store,
+        "Создай навык archive-id",
+        "first",
+        call("install_skill", "mismatch", skill="archive-id", purpose="Архив", skill_md=BODY),
+    )
     assert len(result.requests) == 2 and not await store.rows("SELECT * FROM skills")
 
 
@@ -594,47 +556,6 @@ async def test_model_cannot_repeat_rollback(settings: Settings, store: Database)
     assert (await store.rows("SELECT version FROM skills"))[0][0] == 2
 
 
-@pytest.mark.parametrize(
-    "msg",
-    [
-        "Создай навык для ответов клиентам. Если данных нет, так и напиши.",
-        "Обнови навык field-code, суффикс теперь U9, старый не нужно упоминать",
-        "Отключи навык field-code, пока не нужно",
-        "Создай навык для сводок с https://habr.com",
-        "Создай простой навык field-code",
-        "Создай себе навык field-code",
-        "Создай навык для писем. Не делай длинных вступлений.",
-        "Создай навык для уборки заметок. Не удаляй исходники.",
-        "Измени навык field-code: не делай пробел перед суффиксом",
-    ],
-)
-async def test_requests_with_details(settings: Settings, store: Database, msg: str) -> None:
-    ctx = await pinned(settings, store, "x", msg)
-    request = await store.run(lambda c: order(c, ctx.job))
-    assert request and not request.url
-
-
-@pytest.mark.parametrize(
-    ("detail", "refresh"),
-    [
-        ("до последней версии", True),
-        ("с GitHub", True),
-        ("с GitHub до последней версии", True),
-        ("до последней версии с GitHub", True),
-        ("с GitHub и покажи, что изменилось", True),
-        ("с GitHub, пожалуйста", True),
-        ("пожалуйста", True),
-        ("добавь дату без загрузки с GitHub", False),
-    ],
-)
-async def test_select_source(
-    settings: Settings, store: Database, detail: str, refresh: bool
-) -> None:
-    ctx = await pinned(settings, store, "request", "Обнови навык field-code " + detail)
-    request = await store.run(lambda c: order(c, ctx.job))
-    assert request and request.refresh is refresh
-
-
 @pytest.mark.parametrize("by_file", [False, True])
 async def test_edit_installed_version(
     settings: Settings, store: Database, monkeypatch: pytest.MonkeyPatch, by_file: bool
@@ -651,7 +572,7 @@ async def test_edit_installed_version(
         store,
         "Установи навык " + URL,
         "github",
-        call("install_skill", "github", skill="field-code"),
+        call("install_skill", "github", skill="field-code", url=URL, purpose=AUTHOR),
         opinion(CHECK, examined=list(FILES)),
         opinion(TRIAL, examined=list(FILES)),
     )
@@ -660,7 +581,14 @@ async def test_edit_installed_version(
         store,
         "Измени навык field-code, добавь дату в конец",
         "other",
-        call("install_skill", "mod", base=1, skill="field-code", skill_md=BODY + " Потом дату."),
+        call(
+            "install_skill",
+            "mod",
+            base=1,
+            skill="field-code",
+            purpose="Добавить дату",
+            skill_md=BODY + " Потом дату.",
+        ),
         opinion(CHECK, examined=list(FILES)),
         opinion(TRIAL, examined=list(FILES)),
     )
@@ -673,7 +601,7 @@ async def test_edit_installed_version(
         store,
         "Дополни навык field-code",
         "lost",
-        call("install_skill", "wrong", base=2, skill="field-code"),
+        call("install_skill", "wrong", base=2, skill="field-code", purpose=AUTHOR),
     )
     assert fetching == [URL]
     link = URL.replace("/tree/", "/blob/") + "/SKILL.md"
@@ -682,8 +610,24 @@ async def test_edit_installed_version(
         store,
         "Обнови навык field-code " + (link if by_file else "с GitHub до последней версии"),
         "remote",
-        call("install_skill", "substitute", base=2, skill="field-code", skill_md=BODY),
-        call("install_skill", "correct", base=2, skill="field-code"),
+        call(
+            "install_skill",
+            "substitute",
+            base=2,
+            skill="field-code",
+            skill_md=BODY,
+            purpose=AUTHOR,
+            refresh=True,
+        ),
+        call(
+            "install_skill",
+            "correct",
+            base=2,
+            skill="field-code",
+            url=link if by_file else None,
+            refresh=not by_file,
+            purpose=AUTHOR,
+        ),
     )
     assert fetching == [URL, link if by_file else URL]
     assert (await store.rows("SELECT version FROM skills"))[0][0] == 2
@@ -717,7 +661,7 @@ async def test_update_compares_with_prior_version(
         store,
         "Установи навык " + URL,
         "github",
-        call("install_skill", "github", skill="field-code"),
+        call("install_skill", "github", skill="field-code", url=URL, purpose=AUTHOR),
         opinion(CHECK),
         opinion(TRIAL),
     )
@@ -726,7 +670,7 @@ async def test_update_compares_with_prior_version(
         store,
         "Обнови навык field-code с GitHub и покажи, что изменилось",
         "other",
-        call("install_skill", "mod", base=1, skill="field-code"),
+        call("install_skill", "mod", base=1, skill="field-code", purpose=AUTHOR, refresh=True),
         opinion(CHECK),
         opinion(TRIAL),
     )
@@ -765,9 +709,9 @@ async def test_block_second_inspection(
         store,
         "Установи навык " + URL,
         "github",
-        call("install_skill", "first", skill="field-code"),
+        call("install_skill", "first", skill="field-code", url=URL, purpose=AUTHOR),
         opinion(CHECK, safe=False),
-        call("install_skill", "again", skill="field-code"),
+        call("install_skill", "again", skill="field-code", url=URL, purpose=AUTHOR),
         opinion(CHECK, examined=list(FILES)),
         opinion(TRIAL, examined=list(FILES)),
     )
@@ -817,7 +761,7 @@ async def test_forgot_after_delete(settings: Settings, store: Database) -> None:
 
 @pytest.mark.parametrize("reason", ["missing", "upload"])
 async def test_legacy_telegram(settings: Settings, store: Database, reason: str) -> None:
-    ctx = await pinned(settings, store, "telegram:1:42:0", AUTHOR)
+    ctx = await pinned(settings, store, "telegram:1:42:0", "Удали навык field-code")
     if reason == "missing":
         await store.execute(
             "UPDATE inbox SET source='telegram:1',payload=json_remove(payload,'$.unquoted')"
@@ -827,3 +771,27 @@ async def test_legacy_telegram(settings: Settings, store: Database, reason: str)
             "INSERT INTO media(job,kind,file_id,name,size,mode) VALUES(1,'photo','123','photo',50,'off')"
         )
     assert await store.run(lambda c: order(c, ctx.job)) is None
+
+
+async def test_contextual_skill_install(settings: Settings, store: Database) -> None:
+    await run(settings, store, "Часто даю номера", "first", final("Создать навык для нумерации?"))
+    await store.execute("UPDATE outbox SET state='sent', delivered=unixepoch()")
+    script = await run(
+        settings,
+        store,
+        "Поехали, сделай такой)",
+        "reply",
+        call(
+            "install_skill",
+            "create",
+            skill="field-code",
+            skill_md=BODY,
+            purpose="Нумерация полевых записей",
+        ),
+        opinion(CHECK),
+        opinion(TRIAL),
+    )
+    assert "install_skill" in script.schemas
+    assert "Создать навык для нумерации?" in repr(script.requests[0])
+    assert "Нумерация полевых записей" in repr(script.requests[1])
+    assert await store.rows("SELECT version FROM skills WHERE skill='field-code'")
