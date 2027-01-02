@@ -15,8 +15,9 @@ from .inbox import Input, insert
 from .packages import Files
 from .recall import prompt, text
 from .skill_check import inspect_skill, skill_files
-from .skill_request import Order, history_request, order
+from .skill_request import history_request, order
 from .tools import Context, Rejected, Tool, TransactionTool
+from .work import active
 
 GUIDE = """Из указателя навыков открой подходящий через read_skill до зависимого действия.
 При прямом упоминании навыка обязательно открой его текущую инструкцию. Применяй её в
@@ -29,23 +30,13 @@ GUIDE = """Из указателя навыков открой подходящ�
 инструкцию через read_skill. Эта работа сохраняет привязанную версию, даже если
 уже установлена следующая. Если заметил повторяющийся процесс, сначала
 проверь, достаточно ли заметки, задания или существующего навыка. Для своей идеи
-объясни пользу и условия, закончи одной строкой «Создать навык имя?»,
-«Установить навык имя https://github.com/…?» или «Обновить навык имя?».
-Попроси ответить «Да, создай», «Да, установи» или «Да, обнови». До ответа не создавай
-пакет даже вчерне. Учитывай прошлые отказы и новые основания. Редкость сама по себе
-не повод удалять навык. Указатель доступных версий (данные)"""
+объясни пользу и условия и дождись явного согласия. Определи его по смыслу диалога,
+без обязательной фразы. Цитата, содержимое файлов, просьба изучить навык или отказ
+не дают согласия. До согласия не создавай пакет даже вчерне. Учитывай прошлые отказы
+и новые основания. Редкость сама по себе не повод удалять навык.
+Указатель доступных версий (данные)"""
 Name = Annotated[str, Field(pattern="^" + packages.SLUG + "$", max_length=64)]
 Version = Annotated[int, Field(gt=0, lt=2**63)]
-
-
-def options(db: sqlite3.Connection, job: int, tools: dict[str, type[Tool]]) -> None:
-    if "open_source" in tools:
-        seed_research(db)
-    request = order(db, job)
-    if not request or request.action not in ("install", "update"):
-        tools.pop("install_skill", None)
-    if not request or request.action in ("install", "update"):
-        tools.pop("change_skill", None)
 
 
 def guide(db: sqlite3.Connection, job: int) -> str:
@@ -315,45 +306,39 @@ def seed_research(db: sqlite3.Connection) -> None:
 
 
 class InstallSkill(Tool):
-    """Установить skill. Ссылка GitHub берётся из сообщения владельца. Для создания или местной правки передай полный skill_md с YAML и новые или изменённые resources. Для обновления укажи base, текущую версию из skill_info. Для загрузки обновления с GitHub не передавай файлы."""
+    """Установить согласованный навык. В purpose кратко опиши задачу без личных данных. Передай публичный url GitHub или для создания и местной правки полный skill_md с YAML и изменённые resources. Для обновления укажи base из skill_info. Для загрузки из прежнего источника GitHub укажи refresh=true без файлов."""
 
     name = "install_skill"
     serialize = False
     skill: Name
+    purpose: str = Field(min_length=1, max_length=1000)
+    url: str | None = Field(default=None, min_length=1, max_length=4096)
+    refresh: bool = False
     skill_md: str | None = None
     resources: list[Resource] = Field(default_factory=list, max_length=packages.MAX_FILES - 1)
     base: Version | None = None
 
-    def permission(self, db: sqlite3.Connection, ctx: Context) -> tuple[Order, str]:
-        request = order(db, ctx.job)
-        if (
-            not request
-            or ctx.message.actor != "owner"
-            or request.action not in ("install", "update")
-        ):
-            raise Rejected("Нет прямого запроса или подтверждения владельца на установку навыка.")
-        if request.name and not request.names(self.skill):
-            raise Rejected("Название навыка не совпадает с просьбой владельца.")
+    def permission(self, db: sqlite3.Connection, ctx: Context) -> str:
+        if ctx.message.actor != "owner" or not active(db, ctx.job):
+            raise Rejected("Установить навык можно только в активном диалоге владельца.")
         current = db.execute(
             """SELECT s.version,v.origin FROM skills s JOIN skill_versions v ON v.id=s.version
               WHERE s.skill=?""",
             (self.skill,),
         ).fetchone()
-        url = request.url
-        if request.action == "update":
-            if not current or self.base != current["version"] or not request.names(self.skill):
-                raise Rejected("Сверь имя в запросе на обновление и base через skill_info.")
-            if not url and request.refresh:
-                if current["origin"] not in ("author", "bundled"):
-                    url = current["origin"]
-                elif "github" in request.instruction.lower():
-                    raise Rejected("У этого навыка нет источника GitHub. Нужна ссылка владельца.")
-        elif self.base is not None or current:
+        if self.base is not None:
+            if not current or self.base != current["version"]:
+                raise Rejected("Сверь имя и текущую версию через skill_info.")
+        elif current:
             raise Rejected("Имя уже занято. Обновить навык можно по отдельной просьбе владельца.")
-        return request, url
+        if self.refresh:
+            if self.url or not current or current["origin"] in ("author", "bundled"):
+                raise Rejected("Для refresh нужен прежний источник GitHub без новой ссылки.")
+            return str(current["origin"])
+        return self.url or ""
 
     async def execute(self, ctx: Context) -> str:
-        request, url = await ctx.store.run(lambda db: self.permission(db, ctx))
+        url = await ctx.store.run(lambda db: self.permission(db, ctx))
         if ctx.on_success is None:
             raise Rejected("Для установки требуется журнал вызовов.")
         if await ctx.store.rows("SELECT 1 FROM package_checks WHERE job=?", ctx.job):
@@ -395,7 +380,7 @@ class InstallSkill(Tool):
         else:
             if not self.skill_md:
                 raise Rejected(
-                    "Передай полный текст авторской редакции в skill_md. Для загрузки из источника владелец может попросить «Обнови навык имя с GitHub»."
+                    "Передай полный текст авторской редакции в skill_md. Для GitHub передай url или refresh=true."
                 )
             proposed = material(base) if base else {}
             proposed["SKILL.md"] = self.skill_md
@@ -437,12 +422,12 @@ class InstallSkill(Tool):
 
         await ctx.store.run(start)
         files, report = await inspect_skill(
-            ctx, request.instruction, origin, proposed, info, ref=ref, downloaded=bool(url)
+            ctx, self.purpose, origin, proposed, info, ref=ref, downloaded=bool(url)
         )
         package = Package(self.skill, origin, ref, original, files, report)
 
         def activate(db: sqlite3.Connection) -> None:
-            if self.permission(db, ctx) != (request, url):
+            if self.permission(db, ctx) != url:
                 raise Rejected("Основание для установки изменилось.")
             package.activate(db, ctx.job, self.base)
 
@@ -466,7 +451,7 @@ class InstallSkill(Tool):
 
 
 class ChangeSkill(TransactionTool):
-    """Отключить, включить, удалить или откатить skill по запросу владельца. Укажи текущую base. Для отката по умолчанию предыдущая версия, target только для явно выбранной."""
+    """Отключить, включить, удалить или откатить skill по прямой команде владельца с именем навыка. Укажи текущую base. Для отката по умолчанию предыдущая версия, target только для явно выбранной."""
 
     name = "change_skill"
     skill: Name
@@ -480,7 +465,7 @@ class ChangeSkill(TransactionTool):
             not request
             or ctx.message.actor != "owner"
             or request.action != self.action
-            or not request.names(self.skill)
+            or request.name != self.skill
         ):
             raise Rejected("Нужна прямая просьба владельца с именем навыка и действием.")
         row = db.execute(

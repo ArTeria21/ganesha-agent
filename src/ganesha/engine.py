@@ -457,8 +457,8 @@ class Engine:
         if "shell" in tools:
             # Без переменной HOME домашняя папка читается из базы пользователей системы.
             instructions += "\n\n" + await asyncio.to_thread(shell_guide, self.settings)
-        if "read_skill" in tools:
-            await self.store.run(lambda db: skills.options(db, job, tools))
+        if "read_skill" in tools and "open_source" in tools:
+            await self.store.run(skills.seed_research)
         if "gmail" in tools:
             from .office import GUIDE
 
@@ -491,7 +491,7 @@ class Engine:
 
             instructions += "\n\n" + evolution_guide
         if "mcp_info" in tools:
-            await self.store.run(lambda db: mcp_tools.options(db, job, tools))
+            await self.store.run(lambda db: mcp_tools.bind(db, job))
             instructions += "\n\n" + mcp_tools.GUIDE
         base = tools
         agenda = ""
